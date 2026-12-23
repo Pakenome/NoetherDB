@@ -6,6 +6,12 @@
 //!
 //! Keys and values are user data. Nothing in this crate prints or logs them.
 
+/// Compiles the examples of the READMEs with the tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+#[doc = include_str!("../../../README.pt-BR.md")]
+mod readme {}
+
 mod alloc;
 #[cfg(test)]
 #[allow(dead_code)]
