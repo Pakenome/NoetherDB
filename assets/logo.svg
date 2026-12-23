@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 14 292 180" role="img" aria-label="Logo do shannon">
+  <mask id="m" maskUnits="userSpaceOnUse" x="-16" y="14" width="292" height="180">
+    <path fill="#fff" d="M-16 14H276V194H-16Z"/>
+    <path fill="#000" stroke="#000" stroke-width="13" stroke-linejoin="round" d="M99 190C99 164 118 152 118 132C118 124 116 119 112 115L95 113L110 103C113 95 120 91 128 91C139 91 146 99 146 110C146 134 161 156 161 190Z"/>
+  </mask>
+  <path mask="url(#m)" fill="none" stroke="#c4501f" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M130.0 172.0L77.4 139.1M77.4 139.1L23.7 147.4M77.4 139.1L36.8 117.5M77.4 139.1L56.3 91.9M130.0 172.0L130.0 110.0M130.0 110.0L97.8 67.9M130.0 110.0L130.0 64.0M130.0 110.0L162.2 67.9M130.0 172.0L182.6 139.1M182.6 139.1L203.7 91.9M182.6 139.1L223.2 117.5M182.6 139.1L236.3 147.4"/>
+  <path transform="translate(5.9 150.1) rotate(-98.7)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(20.9 109.0) rotate(-61.9)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(49.0 75.5) rotate(-24.0)" fill="#17968f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(86.9 53.6) rotate(-37.4)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(130.0 46.0) rotate(0.0)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(173.1 53.6) rotate(37.4)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(211.0 75.5) rotate(24.0)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(239.1 109.0) rotate(61.9)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path transform="translate(254.1 150.1) rotate(98.7)" fill="#c4501f" fill-rule="evenodd" d="M0 24C-9 12-17 6-17-4A17 17 0 0 1 17-4C17 6 9 12 0 24ZM0 4A8 8 0 1 0 0-12A8 8 0 1 0 0 4Z"/>
+  <path fill="#c4501f" fill-rule="evenodd" d="M99 190C99 164 118 152 118 132C118 124 116 119 112 115L95 113L110 103C113 95 120 91 128 91C139 91 146 99 146 110C146 134 161 156 161 190ZM126 109A3.5 3.5 0 1 0 126 102A3.5 3.5 0 1 0 126 109Z"/>
+</svg>

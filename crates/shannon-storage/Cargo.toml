@@ -1,0 +1,11 @@
+[package]
+name = "shannon-storage"
+description = "B+ tree paginada em arquivo, com cache de páginas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

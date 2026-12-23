@@ -1,0 +1,36 @@
+# Rust
+target/
+**/*.rs.bk
+*.pdb
+
+# IDE e sistema
+.idea/
+.vscode/
+.vs/
+*.iml
+*.swp
+.DS_Store
+Thumbs.db
+
+# Segredos
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+*.der
+*.crt
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*senha*.txt
+*password*.txt
+*.token
+
+# Dados do banco e logs
+/data/
+*.db
+*.wal
+*.log
