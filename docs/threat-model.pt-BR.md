@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1 e ainda não estão implementadas. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL (D7 e D8) estão implementadas. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
 
 ## O que protegemos
 
@@ -53,7 +53,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Scan abusivo | `limit` obrigatório, com teto (D11) | Muitos scans válidos ainda consomem I/O |
 | Vazamento por logs | Tipos sensíveis sem `Debug`; só metadados (D14) | Tamanhos e horários revelam padrões de uso |
 | Segredo residual na memória | `zeroize` (D14) | Swap, dumps e cópias do sistema operacional |
-| Corrupção acidental em disco | CRC32 em páginas e WAL; recusa em iniciar (D1, D8) | Casos não detectados pelo CRC32; corrupção no último lote do WAL perde esse lote, com aviso |
+| Corrupção acidental em disco | CRC32 em páginas e WAL; recusa em iniciar (D1, D8) | Casos não detectados pelo CRC32; corrupção no último lote do WAL perde esse lote, ou os últimos se todos os cabeçalhos deles estiverem danificados, com aviso; o fim do WAL apagado pode não ser percebido (D8) |
 | Dependência vulnerável | `Cargo.lock`, `cargo audit`, `cargo deny` | Falha ainda não divulgada |
 
 CRC32 detecta **acidentes**, não ataques. Quem consegue escrever no arquivo também consegue recalcular o checksum.

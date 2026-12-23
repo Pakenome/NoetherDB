@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. Nothing described here is implemented yet.
+Status: **proposal under review**. Only the WAL (D7, D8, and the disk interface of D16) is implemented.
 
 shannon is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -97,14 +97,19 @@ There is no global tree lock. Two shared points remain: the cache table, which i
 Log format:
 
 - The WAL is split into numbered segments, which are never reused.
-- Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the whole batch.
+- Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the header and records. The exact layout is in `crates/shannon-wal/src/format.rs`.
+- A record holds up to 1 MiB and a batch up to 4 MiB. When the next batch is full, new writes wait.
 
 Recovery:
 
-- **Decision:** reading stops at the first invalid batch and then searches the following multiples of 4 KiB and segments for a valid batch from the same database with a higher sequence number. If it finds one, the database refuses to start.
-- **Reason:** a batch is written only after the previous one is durable (D7). A later valid batch therefore proves that the invalid section had already been acknowledged. Silent truncation would lose data.
-- **Incomplete tail:** with no later valid batch, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
-- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost.
+- **Decision:** reading stops at the first invalid batch. The database refuses to start if anything shows that it is not a single interrupted write: another segment after it, more bytes than the batch would take, or the header of a later batch at one of the following multiples of 4 KiB.
+- **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
+- **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
+- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point.
+- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage must check that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start.
+
+- **Secret identifier:** the database identifier never leaves the server. Without it, a user cannot store bytes that recovery would mistake for a batch.
+- **After a failed `fsync`:** the last batch may exist only in the system's cache. Recovery writes it again before accepting new writes.
 
 The alignment makes it possible to find the next batch even when the length is corrupted. The cost is padding in small batches.
 

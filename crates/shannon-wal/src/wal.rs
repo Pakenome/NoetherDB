@@ -1,0 +1,380 @@
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use crate::format::{self, HEADER, Header, MAX_PAYLOAD, MAX_RECORD, RECORD_PREFIX};
+use crate::recovery::{self, Discarded, Segment};
+use crate::{Dir, Error, LogFile, Lsn, Result};
+
+/// Settings of the log.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Options {
+    /// Size at which a new segment is started. A single batch can exceed it.
+    pub segment_size: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            segment_size: 64 << 20,
+        }
+    }
+}
+
+/// Write-ahead log of one database.
+///
+/// Can be shared between threads. Dropping it writes what is still pending.
+pub struct Wal<D: Dir> {
+    shared: Arc<Shared<D>>,
+    writer: Option<JoinHandle<()>>,
+    discarded: Option<Discarded>,
+}
+
+struct Shared<D> {
+    dir: D,
+    database: [u8; 16],
+    queue: Mutex<Queue>,
+    /// The writer waits here for records.
+    work: Condvar,
+    /// Callers wait here for durability or for room in the queue.
+    progress: Condvar,
+    /// Every LSN below this one is durable.
+    durable_end: AtomicU64,
+    segments: Mutex<Vec<Segment>>,
+    /// Held while segments are removed, so that `segments` is not locked during I/O.
+    /// True while a removal was not made durable yet.
+    removal: Mutex<bool>,
+}
+
+struct Queue {
+    /// Next batch: room for the header, then the payload.
+    buf: Vec<u8>,
+    records: u32,
+    next_lsn: u64,
+    closing: bool,
+    failed: Option<io::ErrorKind>,
+}
+
+impl<D: Dir> Wal<D> {
+    /// Opens the log, or creates it if the directory has none.
+    ///
+    /// `database` is the random identifier of the database. It must stay secret:
+    /// recovery uses it to tell log batches from user data. `redo` is the position
+    /// recorded by the last completed checkpoint, or [`Lsn::FIRST`].
+    ///
+    /// Refuses to open, without changing anything, if acknowledged data is
+    /// damaged or missing. Damage to the very last batch cannot be told apart
+    /// from an interrupted write: it is cut and reported by [`Wal::discarded`].
+    /// If the log lost whole batches or segments at its end and `redo` still fits,
+    /// nothing in it shows the loss.
+    pub fn open(dir: D, database: [u8; 16], redo: Lsn, options: Options) -> Result<Self> {
+        if options.segment_size < format::ALIGNMENT {
+            return Err(Error::InvalidOption("segment_size is too small"));
+        }
+        if redo < Lsn::FIRST {
+            return Err(Error::UnknownLsn(redo));
+        }
+        let recovered = recovery::recover(&dir, &database, redo)?;
+        let shared = Arc::new(Shared {
+            dir,
+            database,
+            queue: Mutex::new(Queue {
+                buf: vec![0; HEADER],
+                records: 0,
+                next_lsn: recovered.next_lsn,
+                closing: false,
+                failed: None,
+            }),
+            work: Condvar::new(),
+            progress: Condvar::new(),
+            durable_end: AtomicU64::new(recovered.next_lsn),
+            segments: Mutex::new(recovered.segments),
+            removal: Mutex::new(false),
+        });
+        let writer = Writer {
+            shared: Arc::clone(&shared),
+            file: recovered.active,
+            sequence: recovered.next_sequence,
+            segment_size: options.segment_size,
+        };
+        let writer = thread::Builder::new()
+            .name("shannon-wal".into())
+            .spawn(move || writer.run())?;
+        Ok(Wal {
+            shared,
+            writer: Some(writer),
+            discarded: recovered.discarded,
+        })
+    }
+
+    /// Incomplete end of the log that was cut when it was opened, if any.
+    ///
+    /// Positions from [`Wal::next_lsn`] on will be assigned again. If a data page
+    /// already has one of them, the cut batch was acknowledged and the data file
+    /// must not be used.
+    pub fn discarded(&self) -> Option<Discarded> {
+        self.discarded
+    }
+
+    /// Adds a record and returns its position. It is **not** durable yet.
+    ///
+    /// Waits for the current batch to finish if the next one is already full.
+    /// After an error, the record may still show up when the log is reopened.
+    pub fn append(&self, record: &[u8]) -> Result<Lsn> {
+        if record.is_empty() || record.len() > MAX_RECORD {
+            return Err(Error::InvalidRecordSize(record.len()));
+        }
+        let needed = RECORD_PREFIX + record.len();
+        let mut queue = lock(&self.shared.queue);
+        loop {
+            if let Some(kind) = queue.failed {
+                return Err(Error::Failed(kind));
+            }
+            if queue.buf.len() - HEADER + needed <= MAX_PAYLOAD {
+                break;
+            }
+            queue = wait(&self.shared.progress, queue);
+        }
+        let lsn = queue.next_lsn;
+        queue
+            .buf
+            .extend_from_slice(&(record.len() as u32).to_le_bytes());
+        queue.buf.extend_from_slice(record);
+        queue.records += 1;
+        queue.next_lsn += 1;
+        drop(queue);
+        self.shared.work.notify_one();
+        Ok(Lsn(lsn))
+    }
+
+    /// Waits until the record at `lsn`, and all before it, are durable.
+    pub fn wait_durable(&self, lsn: Lsn) -> Result<()> {
+        if self.is_durable(lsn) {
+            return Ok(());
+        }
+        let mut queue = lock(&self.shared.queue);
+        if lsn.0 >= queue.next_lsn {
+            return Err(Error::UnknownLsn(lsn));
+        }
+        loop {
+            if self.is_durable(lsn) {
+                return Ok(());
+            }
+            if let Some(kind) = queue.failed {
+                return Err(Error::Failed(kind));
+            }
+            queue = wait(&self.shared.progress, queue);
+        }
+    }
+
+    /// Whether the record at `lsn` is durable. Never waits.
+    pub fn is_durable(&self, lsn: Lsn) -> bool {
+        lsn < self.durable_end()
+    }
+
+    /// Position right after the last durable record.
+    pub fn durable_end(&self) -> Lsn {
+        Lsn(self.shared.durable_end.load(Ordering::Acquire))
+    }
+
+    /// Position the next record will get.
+    pub fn next_lsn(&self) -> Lsn {
+        Lsn(lock(&self.shared.queue).next_lsn)
+    }
+
+    /// Calls `visit` with each durable record from `from` on, in order.
+    pub fn replay(&self, from: Lsn, visit: impl FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
+        // Read before the list, so that the list covers everything up to it.
+        let end = self.durable_end().0;
+        let segments = lock(&self.shared.segments).clone();
+        let first = segments.iter().find_map(|s| s.first_lsn);
+        if from.0 > end || from.0 < first.unwrap_or(Lsn::FIRST.0) {
+            return Err(Error::UnknownLsn(from));
+        }
+        let Shared { dir, database, .. } = &*self.shared;
+        recovery::replay(dir, database, &segments, from.0, end, visit)
+    }
+
+    /// Removes the segments that only hold records before `redo`.
+    ///
+    /// Call it only after `redo` was durably recorded as the point where recovery
+    /// starts. Returns how many segments were removed.
+    pub fn remove_before(&self, redo: Lsn) -> Result<usize> {
+        if redo > self.durable_end() {
+            return Err(Error::UnknownLsn(redo));
+        }
+        let mut unsynced = lock(&self.shared.removal);
+        if *unsynced {
+            // A sync failed last time. Removing more now could leave a gap.
+            self.shared.dir.sync()?;
+            *unsynced = false;
+        }
+        let mut removed = 0;
+        // Oldest first, each made durable, so a crash here never leaves a gap.
+        while let Some(oldest) = self.oldest_before(redo) {
+            self.shared.dir.remove(&format::segment_name(oldest))?;
+            *unsynced = true;
+            lock(&self.shared.segments).remove(0);
+            removed += 1;
+            self.shared.dir.sync()?;
+            *unsynced = false;
+        }
+        Ok(removed)
+    }
+
+    /// Oldest segment, if it only has records before `redo`.
+    fn oldest_before(&self, redo: Lsn) -> Option<u64> {
+        match lock(&self.shared.segments)[..] {
+            [oldest, next, ..] if next.first_lsn.is_some_and(|lsn| lsn <= redo.0) => {
+                Some(oldest.number)
+            }
+            _ => None,
+        }
+    }
+
+    /// Bytes the segments take on disk.
+    pub fn disk_size(&self) -> u64 {
+        lock(&self.shared.segments).iter().map(|s| s.size).sum()
+    }
+
+    /// Writes what is pending and closes the log.
+    pub fn close(mut self) -> Result<()> {
+        self.shut_down();
+        match lock(&self.shared.queue).failed {
+            Some(kind) => Err(Error::Failed(kind)),
+            None => Ok(()),
+        }
+    }
+
+    fn shut_down(&mut self) {
+        lock(&self.shared.queue).closing = true;
+        self.shared.work.notify_one();
+        if let Some(writer) = self.writer.take() {
+            // A panic there was already recorded as a failure.
+            let _ = writer.join();
+        }
+    }
+}
+
+impl<D: Dir> Drop for Wal<D> {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+struct Writer<D: Dir> {
+    shared: Arc<Shared<D>>,
+    file: D::File,
+    sequence: u64,
+    segment_size: u64,
+}
+
+impl<D: Dir> Writer<D> {
+    fn run(mut self) {
+        // If the disk code panics, callers must get an error, not wait forever.
+        let shared = Arc::clone(&self.shared);
+        let _guard = FailOnPanic(&shared);
+        let mut buf = vec![0; HEADER];
+        while let Some((first_lsn, records)) = self.next_batch(&mut buf) {
+            if let Err(e) = self.commit(&mut buf, first_lsn, records) {
+                // Never retried: after a failed sync the system may have dropped
+                // the data and report success the next time.
+                self.shared.fail(e.kind());
+                return;
+            }
+            let end = first_lsn + u64::from(records);
+            {
+                let _queue = lock(&self.shared.queue);
+                self.shared.durable_end.store(end, Ordering::Release);
+            }
+            self.shared.progress.notify_all();
+        }
+    }
+
+    /// Takes everything queued. Returns `None` when closing with nothing left.
+    fn next_batch(&self, buf: &mut Vec<u8>) -> Option<(u64, u32)> {
+        buf.clear();
+        buf.resize(HEADER, 0);
+        let mut queue = lock(&self.shared.queue);
+        while queue.records == 0 {
+            if queue.closing {
+                return None;
+            }
+            queue = wait(&self.shared.work, queue);
+        }
+        std::mem::swap(&mut queue.buf, buf);
+        let records = std::mem::take(&mut queue.records);
+        let first_lsn = queue.next_lsn - u64::from(records);
+        drop(queue);
+        // There is room again.
+        self.shared.progress.notify_all();
+        Some((first_lsn, records))
+    }
+
+    fn commit(&mut self, buf: &mut Vec<u8>, first_lsn: u64, records: u32) -> io::Result<()> {
+        let mut segment = self.active();
+        let len = (buf.len() as u64).next_multiple_of(format::ALIGNMENT);
+        if segment.size > 0 && segment.size + len > self.segment_size {
+            segment = Segment {
+                number: segment.number + 1,
+                first_lsn: None,
+                size: 0,
+            };
+            self.file = self
+                .shared
+                .dir
+                .create(&format::segment_name(segment.number))?;
+            self.shared.dir.sync()?;
+            lock(&self.shared.segments).push(segment);
+        }
+        let header = Header {
+            segment: segment.number,
+            sequence: self.sequence,
+            first_lsn,
+            records,
+        };
+        format::seal(buf, &self.shared.database, header);
+        self.file.write_all_at(buf, segment.size)?;
+        self.file.sync()?;
+        self.sequence += 1;
+        if let Some(active) = lock(&self.shared.segments).last_mut() {
+            active.first_lsn.get_or_insert(first_lsn);
+            active.size += buf.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn active(&self) -> Segment {
+        let segments = lock(&self.shared.segments);
+        *segments.last().expect("the log always has a segment")
+    }
+}
+
+impl<D> Shared<D> {
+    fn fail(&self, kind: io::ErrorKind) {
+        lock(&self.queue).failed.get_or_insert(kind);
+        self.progress.notify_all();
+    }
+}
+
+struct FailOnPanic<'a, D>(&'a Shared<D>);
+
+impl<D> Drop for FailOnPanic<'_, D> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fail(io::ErrorKind::Other);
+        }
+    }
+}
+
+/// The data under these locks is consistent at every point where a panic can
+/// happen, so a poisoned lock is still usable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar.wait(guard).unwrap_or_else(PoisonError::into_inner)
+}

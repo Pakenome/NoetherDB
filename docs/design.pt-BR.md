@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. Nada descrito aqui está implementado ainda.
+Status: **proposta em revisão**. Só o WAL (D7, D8 e a interface de disco de D16) está implementado.
 
 O shannon é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -97,14 +97,19 @@ Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do 
 Formato do log:
 
 - O WAL é dividido em segmentos numerados, que não são reutilizados.
-- Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do lote inteiro.
+- Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do cabeçalho e dos registros. O layout exato está em `crates/shannon-wal/src/format.rs`.
+- Um registro tem até 1 MiB e um lote, até 4 MiB. Quando o próximo lote está cheio, novas escritas esperam.
 
 Recuperação:
 
-- **Decisão:** a leitura para no primeiro lote inválido e procura, nos próximos múltiplos de 4 KiB e segmentos, um lote válido do mesmo banco com sequência maior. Se encontrar, o banco se recusa a iniciar.
-- **Motivo:** um lote só é gravado depois que o anterior está durável (D7). Portanto, um lote válido posterior prova que o trecho inválido já tinha sido confirmado. Truncar em silêncio perderia dados.
-- **Final incompleto:** sem lote válido posterior, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
-- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote.
+- **Decisão:** a leitura para no primeiro lote inválido. O banco se recusa a iniciar se algo mostrar que não foi uma única escrita interrompida: outro segmento depois dele, mais bytes do que o lote ocuparia ou o cabeçalho de um lote posterior em um dos próximos múltiplos de 4 KiB.
+- **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
+- **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
+- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo.
+- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage precisa verificar que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar.
+
+- **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
+- **Depois de um `fsync` com falha:** o último lote pode existir só no cache do sistema. A recuperação o grava de novo antes de aceitar escritas.
 
 O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O custo é o espaço de preenchimento em lotes pequenos.
 

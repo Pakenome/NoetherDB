@@ -9,7 +9,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
 > **Status: under development, do not use in production.**
-> Today the repository holds only the workspace skeleton and the design documents. There is no working database yet.
+> The write-ahead log is implemented and tested. The storage and the server do not exist yet, so there is no working database.
 
 ## Documents
 
@@ -20,12 +20,12 @@
 
 ## Crates
 
-| Crate | Planned role |
-| --- | --- |
-| `shannon-storage` | File-backed paged B+ tree with a page cache |
-| `shannon-wal` | Write-ahead log with CRC32 and batched fsync |
-| `shannon-server` | Binary TCP protocol and TLS via rustls |
-| `shannon-bench` | Constant-rate load generator |
+| Crate | Role | State |
+| --- | --- | --- |
+| `shannon-storage` | File-backed paged B+ tree with a page cache | Planned |
+| `shannon-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
+| `shannon-server` | Binary TCP protocol and TLS via rustls | Planned |
+| `shannon-bench` | Constant-rate load generator | Planned |
 
 ## License
 

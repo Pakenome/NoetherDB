@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> Hoje o repositório tem só o esqueleto do workspace e os documentos de design. Ainda não há banco funcional.
+> O write-ahead log está implementado e testado. O storage e o servidor ainda não existem, então não há banco funcional.
 
 ## Documentos
 
@@ -20,12 +20,12 @@
 
 ## Crates
 
-| Crate | Papel planejado |
-| --- | --- |
-| `shannon-storage` | B+ tree paginada em arquivo, com cache de páginas |
-| `shannon-wal` | Write-ahead log com CRC32 e fsync em lote |
-| `shannon-server` | Protocolo TCP binário e TLS via rustls |
-| `shannon-bench` | Gerador de carga em taxa constante |
+| Crate | Papel | Estado |
+| --- | --- | --- |
+| `shannon-storage` | B+ tree paginada em arquivo, com cache de páginas | Planejado |
+| `shannon-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
+| `shannon-server` | Protocolo TCP binário e TLS via rustls | Planejado |
+| `shannon-bench` | Gerador de carga em taxa constante | Planejado |
 
 ## Licença
 
