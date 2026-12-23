@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Logo do shannon" width="200">
+  <img src="assets/logo.svg" alt="Logo do ShannonDB" width="200">
 </p>
 
-<h1 align="center">shannon</h1>
+<h1 align="center">ShannonDB</h1>
 
 <p align="center">Banco key-value ordenado em Rust, focado em latência p99 baixa e segurança desde o início.</p>
 

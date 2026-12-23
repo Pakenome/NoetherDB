@@ -1,4 +1,4 @@
-# shannon threat model
+# ShannonDB threat model
 
 **English** · [Português](threat-model.pt-BR.md)
 

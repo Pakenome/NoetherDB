@@ -2,14 +2,14 @@
 
 [English](SECURITY.md) · **Português**
 
-O shannon está em desenvolvimento e **não deve ser usado em produção**. Ainda não há versões lançadas; correções entram somente na branch `main`.
+O ShannonDB está em desenvolvimento e **não deve ser usado em produção**. Ainda não há versões lançadas; correções entram somente na branch `main`.
 
 ## Como reportar uma vulnerabilidade
 
 Não abra uma issue pública. Use o canal privado do GitHub:
 
 1. Abra a aba **Security** do repositório.
-2. Clique em **Report a vulnerability**, ou acesse o [formulário](https://github.com/Pakenome/shannon/security/advisories/new).
+2. Clique em **Report a vulnerability**, ou acesse o [formulário](https://github.com/Pakenome/ShannonDB/security/advisories/new).
 
 Inclua, se possível, o commit afetado, os passos para reproduzir e o impacto. Não envie dados reais de terceiros.
 

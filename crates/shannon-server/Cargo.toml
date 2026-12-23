@@ -1,6 +1,6 @@
 [package]
 name = "shannon-server"
-description = "shannon TCP server, with TLS via rustls"
+description = "ShannonDB TCP server, with TLS via rustls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

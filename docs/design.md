@@ -1,10 +1,10 @@
-# shannon design
+# ShannonDB design
 
 **English** · [Português](design.pt-BR.md)
 
 Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing).
 
-shannon is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
+ShannonDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
 ## Phase 1 scope
 

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="shannon logo" width="200">
+  <img src="assets/logo.svg" alt="ShannonDB logo" width="200">
 </p>
 
-<h1 align="center">shannon</h1>
+<h1 align="center">ShannonDB</h1>
 
 <p align="center">Ordered key-value database in Rust, focused on low p99 latency and security from the start.</p>
 
