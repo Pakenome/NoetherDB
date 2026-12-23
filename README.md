@@ -9,7 +9,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
 > **Status: under development, do not use in production.**
-> The write-ahead log is implemented and tested. The storage and the server do not exist yet, so there is no working database.
+> The write-ahead log and the storage are implemented and tested. The server does not exist yet, so nothing can connect to the database.
 
 ## Documents
 
@@ -22,7 +22,7 @@
 
 | Crate | Role | State |
 | --- | --- | --- |
-| `shannon-storage` | File-backed paged B+ tree with a page cache | Planned |
+| `shannon-storage` | File-backed paged B+ tree with a page cache | Implemented, with [parts missing](docs/design.md#storage-parts-still-missing) |
 | `shannon-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
 | `shannon-server` | Binary TCP protocol and TLS via rustls | Planned |
 | `shannon-bench` | Constant-rate load generator | Planned |

@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> O write-ahead log está implementado e testado. O storage e o servidor ainda não existem, então não há banco funcional.
+> O write-ahead log e o storage estão implementados e testados. O servidor ainda não existe, então nada consegue se conectar ao banco.
 
 ## Documentos
 
@@ -22,7 +22,7 @@
 
 | Crate | Papel | Estado |
 | --- | --- | --- |
-| `shannon-storage` | B+ tree paginada em arquivo, com cache de páginas | Planejado |
+| `shannon-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
 | `shannon-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
 | `shannon-server` | Protocolo TCP binário e TLS via rustls | Planejado |
 | `shannon-bench` | Gerador de carga em taxa constante | Planejado |
