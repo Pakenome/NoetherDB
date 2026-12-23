@@ -1,83 +1,85 @@
-# Modelo de ameaças do shannon
+# shannon threat model
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1 e ainda não estão implementadas. As decisões citadas (D1 a D16) estão em [design.md](design.md).
+**English** · [Português](threat-model.pt-BR.md)
 
-## O que protegemos
+Status: **proposal under review**. The defenses below are phase 1 requirements and are not implemented yet. The decisions cited (D1 to D16) are in [design.md](design.md).
 
-1. **Confidencialidade** das chaves, dos valores e das credenciais.
-2. **Integridade** dos dados: só quem tem permissão altera, e corrupção acidental é detectada.
-3. **Durabilidade** das escritas confirmadas.
-4. **Disponibilidade** diante de clientes defeituosos ou abusivos, dentro dos limites descritos aqui.
+## What we protect
 
-Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
+1. **Confidentiality** of keys, values, and credentials.
+2. **Integrity** of the data: only those with permission can change it, and accidental corruption is detected.
+3. **Durability** of acknowledged writes.
+4. **Availability** in the face of faulty or abusive clients, within the limits described here.
 
-## Fronteiras de confiança
+Key names are treated as sensitive data, just like values.
 
-- **Rede e servidor:** todo byte recebido é hostil, inclusive depois da autenticação.
-- **Usuário autenticado e namespaces:** autenticar não dá acesso a nada por si só.
-- **Servidor e disco:** o conteúdo do disco pode estar corrompido por acidente, mas não é tratado como adulterado por um atacante.
-- **Operador e administrador do servidor:** são confiáveis. A separação entre administrar e ler dados evita acidentes e deixa registro, mas não impede um administrador mal-intencionado (D13).
+## Trust boundaries
 
-## De quem protegemos
+- **Network and server:** every byte received is hostile, even after authentication.
+- **Authenticated user and namespaces:** authenticating does not grant access to anything by itself.
+- **Server and disk:** disk contents may be corrupted by accident, but are not treated as tampered with by an attacker.
+- **Operator and server administrator:** they are trusted. Separating administration from reading data prevents accidents and leaves a record, but does not stop a malicious administrator (D13).
 
-| Ator | Capacidade |
+## Who we protect against
+
+| Actor | Capability |
 | --- | --- |
-| Observador na rede | Lê e altera o tráfego |
-| Cliente anônimo | Abre conexões e envia qualquer sequência de bytes |
-| Usuário autenticado | Tenta ultrapassar suas permissões ou esgotar recursos |
-| Outro usuário da mesma máquina | Acessa `127.0.0.1` e tenta ler os arquivos |
-| Dependência comprometida | Entra no projeto pela cadeia de suprimentos |
+| Network observer | Reads and alters traffic |
+| Anonymous client | Opens connections and sends any sequence of bytes |
+| Authenticated user | Tries to exceed their permissions or exhaust resources |
+| Another user on the same machine | Reaches `127.0.0.1` and tries to read the files |
+| Compromised dependency | Enters the project through the supply chain |
 
-## Ameaças e defesas
+## Threats and defenses
 
-| Ameaça | Defesa planejada | Risco que permanece |
+| Threat | Planned defense | Remaining risk |
 | --- | --- | --- |
-| Interceptação do tráfego | TLS obrigatório fora de localhost (D12) | O cliente precisa validar o certificado |
-| Exposição acidental na rede | Só `127.0.0.1` por padrão; flag explícita e TLS para o resto (D12) | Proxy ou túnel criado pelo operador contorna isso |
-| Credencial padrão | Não existe; a criação é obrigatória (D12) | Senha fraca escolhida pelo operador |
-| Força bruta de senha | Argon2id e espera crescente por usuário e IP (D13); teto de conexões por IP (D11) | Ataque distribuído por muitos IPs |
-| Descoberta de nomes de usuário | Mesmo erro e mesmo trabalho para usuário inexistente (D13) | Diferenças pequenas de tempo |
-| Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano |
-| Frame malicioso | Limites antes de alocar, parser sem `unsafe`, fuzzing (D11, D15) | Falhas ainda não encontradas |
-| Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
-| Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local ainda pode atrasar logins |
-| Um usuário ocupa toda a fila | Parte máxima da fila por usuário (D10) | Várias contas combinadas |
-| Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas no mesmo disco |
-| Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto |
-| Outro usuário lê a pasta de dados | Acesso só do dono, verificado ao iniciar (D12) | No Windows não há verificação na fase 1 |
-| Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina |
-| Descoberta de chaves ou namespaces por quem não pode ler | `delete` não informa se a chave existia; mesmo erro para namespace inexistente ou negado (D11) | Diferenças de tempo |
-| Conexões lentas ou ociosas | Prazos de login, leitura, escrita e ociosidade (D11) | IPs compartilhados podem atingir o limite juntos |
-| Scan abusivo | `limit` obrigatório, com teto (D11) | Muitos scans válidos ainda consomem I/O |
-| Vazamento por logs | Tipos sensíveis sem `Debug`; só metadados (D14) | Tamanhos e horários revelam padrões de uso |
-| Segredo residual na memória | `zeroize` (D14) | Swap, dumps e cópias do sistema operacional |
-| Corrupção acidental em disco | CRC32 em páginas e WAL; recusa em iniciar (D1, D8) | Casos não detectados pelo CRC32; corrupção no último lote do WAL perde esse lote, com aviso |
-| Dependência vulnerável | `Cargo.lock`, `cargo audit`, `cargo deny` | Falha ainda não divulgada |
+| Traffic interception | TLS required outside localhost (D12) | The client must validate the certificate |
+| Accidental network exposure | Only `127.0.0.1` by default; explicit flag and TLS for the rest (D12) | A proxy or tunnel created by the operator bypasses this |
+| Default credential | None exists; creating one is mandatory (D12) | Weak password chosen by the operator |
+| Password brute force | Argon2id and increasing delay per user and IP (D13); connection cap per IP (D11) | Attack distributed across many IPs |
+| Username discovery | Same error and same work for a nonexistent user (D13) | Small timing differences |
+| Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake |
+| Malicious frame | Limits before allocation, parser without `unsafe`, fuzzing (D11, D15) | Flaws not yet found |
+| Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
+| Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can still delay logins |
+| One user fills the whole queue | Maximum queue share per user (D10) | Several accounts combined |
+| Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs on the same disk |
+| Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
+| Another user reads the data directory | Owner-only access, checked at startup (D12) | No check on Windows in phase 1 |
+| Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine |
+| Discovery of keys or namespaces by someone who cannot read | `delete` does not report whether the key existed; same error for a nonexistent or denied namespace (D11) | Timing differences |
+| Slow or idle connections | Login, read, write, and idle deadlines (D11) | Shared IPs may hit the limit together |
+| Abusive scan | Required `limit`, with a maximum (D11) | Many valid scans still consume I/O |
+| Leak through logs | Sensitive types without `Debug`; metadata only (D14) | Sizes and times reveal usage patterns |
+| Secret left in memory | `zeroize` (D14) | Swap, dumps, and copies made by the operating system |
+| Accidental disk corruption | CRC32 on pages and WAL; refusal to start (D1, D8) | Cases CRC32 does not detect; corruption in the last WAL batch loses that batch, with a warning |
+| Vulnerable dependency | `Cargo.lock`, `cargo audit`, `cargo deny` | Flaw not yet disclosed |
 
-CRC32 detecta **acidentes**, não ataques. Quem consegue escrever no arquivo também consegue recalcular o checksum.
+CRC32 detects **accidents**, not attacks. Anyone who can write to the file can also recompute the checksum.
 
-## Fora do escopo da fase 1
+## Out of scope for phase 1
 
-- **Atacante com acesso aos arquivos ou ao disco.** Os dados ficam sem criptografia até a fase 2. Até lá, use criptografia de disco do sistema e restrinja as permissões da pasta de dados.
-- **Administrador da máquina malicioso** ou sistema operacional comprometido.
-- **Captura do tráfego local.** TLS não é exigido em `127.0.0.1`. Quem consegue capturar o tráfego de loopback já tem privilégios elevados. Se passar pelo servidor não exige privilégio, e por isso está na tabela acima.
-- **Negação de serviço volumétrica**, que deve ser tratada na rede.
-- **Canais laterais de hardware**, como ataques de cache.
-- **Auditoria à prova de adulteração** e proteção contra restauração de uma cópia antiga dos arquivos.
+- **Attacker with access to the files or the disk.** Data is not encrypted until phase 2. Until then, use the system's disk encryption and restrict the permissions of the data directory.
+- **Malicious machine administrator** or compromised operating system.
+- **Capture of local traffic.** TLS is not required on `127.0.0.1`. Anyone able to capture loopback traffic already has elevated privileges. Impersonating the server requires no privilege, which is why it is in the table above.
+- **Volumetric denial of service**, which must be handled in the network.
+- **Hardware side channels**, such as cache attacks.
+- **Tamper-proof auditing** and protection against restoring an old copy of the files.
 
-## Regras verificáveis
+## Verifiable rules
 
-Cada regra precisa de um teste que falhe se ela deixar de valer:
+Each rule needs a test that fails if the rule stops holding:
 
-1. Usuário sem permissão recebe erro em todas as operações, e nenhum dado é lido ou alterado.
-2. Conceder, retirar ou criar qualquer acesso exige o papel de administração correspondente e gera um registro.
-3. O servidor não inicia fora de localhost sem a flag explícita e sem TLS.
-4. O servidor não inicia sem credencial criada nem, no Linux e no macOS, com a pasta de dados aberta a outros usuários.
-5. Frame acima do limite é recusado antes da alocação; chave ou valor acima do limite, antes da cópia.
-6. Chave vazia e scan sem `limit` são recusados.
-7. Disco cheio ou fila cheia devolvem erro, sem perder dado confirmado.
-8. Chaves, valores e credenciais não aparecem nos logs, nem em mensagens de erro.
+1. A user without permission receives an error on every operation, and no data is read or changed.
+2. Granting, revoking, or creating any access requires the corresponding administration role and leaves a record.
+3. The server does not start outside localhost without the explicit flag and without TLS.
+4. The server does not start without a credential nor, on Linux and macOS, with a data directory open to other users.
+5. A frame above the limit is rejected before allocation; a key or value above the limit, before the copy.
+6. An empty key and a scan without `limit` are rejected.
+7. A full disk or a full queue returns an error, without losing acknowledged data.
+8. Keys, values, and credentials do not appear in logs or in error messages.
 
-## Revisão
+## Review
 
-Este documento deve ser revisto sempre que mudar uma fronteira de confiança, o protocolo, a autenticação ou o formato em disco.
+This document must be reviewed whenever a trust boundary, the protocol, authentication, or the on-disk format changes.

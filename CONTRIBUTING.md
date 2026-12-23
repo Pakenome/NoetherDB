@@ -1,8 +1,10 @@
-# Como contribuir
+# Contributing
 
-## Rodar as verificações
+**English** · [Português](CONTRIBUTING.pt-BR.md)
 
-Instale o Rust estável com [rustup](https://rustup.rs) e rode:
+## Running the checks
+
+Install stable Rust with [rustup](https://rustup.rs) and run:
 
 ```sh
 cargo fmt --all --check
@@ -10,19 +12,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-O CI também roda `cargo audit` e `cargo deny check`.
+CI also runs `cargo audit` and `cargo deny check`.
 
-## Abrir um PR
+## Opening a PR
 
-1. Para mudanças grandes, abra uma issue antes.
-2. Crie uma branch a partir da `main`.
-3. Inclua testes e atualize os documentos afetados.
-4. Abra o PR explicando o que mudou e por quê. O CI precisa passar antes do merge.
+1. For large changes, open an issue first.
+2. Create a branch from `main`.
+3. Include tests and update the affected documents, in English and Portuguese.
+4. Open the PR explaining what changed and why. CI must pass before the merge.
 
-Todo bloco `unsafe` precisa de um comentário `SAFETY` com a justificativa e a invariante. Mudanças de arquitetura devem atualizar [docs/design.md](docs/design.md).
+Issues and PRs are welcome in either language.
 
-Vulnerabilidades não vão em issue nem em PR: siga o [SECURITY.md](SECURITY.md).
+Every `unsafe` block needs a `SAFETY` comment with the justification and the invariant. Architecture changes must update [docs/design.md](docs/design.md).
 
-## Licença
+Vulnerabilities do not go in issues or PRs: follow [SECURITY.md](SECURITY.md).
 
-Salvo indicação explícita em contrário, toda contribuição enviada para inclusão no projeto, conforme definido na licença Apache-2.0, será licenciada sob MIT OR Apache-2.0, sem termos adicionais.
+## License
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the project, as defined in the Apache-2.0 license, shall be dual licensed under MIT OR Apache-2.0, without any additional terms.

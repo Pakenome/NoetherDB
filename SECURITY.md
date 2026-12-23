@@ -1,16 +1,18 @@
-# Política de segurança
+# Security policy
 
-O shannon está em desenvolvimento e **não deve ser usado em produção**. Ainda não há versões lançadas; correções entram somente na branch `main`.
+**English** · [Português](SECURITY.pt-BR.md)
 
-## Como reportar uma vulnerabilidade
+shannon is under development and **must not be used in production**. There are no releases yet; fixes go only into the `main` branch.
 
-Não abra uma issue pública. Use o canal privado do GitHub:
+## How to report a vulnerability
 
-1. Abra a aba **Security** do repositório.
-2. Clique em **Report a vulnerability**, ou acesse o [formulário](https://github.com/Pakenome/shannon/security/advisories/new).
+Do not open a public issue. Use GitHub's private channel:
 
-Inclua, se possível, o commit afetado, os passos para reproduzir e o impacto. Não envie dados reais de terceiros.
+1. Open the repository's **Security** tab.
+2. Click **Report a vulnerability**, or go to the [form](https://github.com/Pakenome/shannon/security/advisories/new).
 
-Combinaremos a data de divulgação com você e daremos o crédito, se quiser.
+If possible, include the affected commit, the steps to reproduce, and the impact. Do not send real data belonging to other people.
 
-O [modelo de ameaças](docs/threat-model.md) explica o que está dentro e fora do escopo.
+We will agree on a disclosure date with you and give you credit, if you want it.
+
+The [threat model](docs/threat-model.md) explains what is in and out of scope.

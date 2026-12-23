@@ -1,22 +1,22 @@
 ---
-name: Relatar um bug
-about: Algo não funciona como deveria
+name: Bug report / Relatar um bug
+about: Something does not work as it should / Algo não funciona como deveria
 labels: bug
 ---
 
-<!-- Vulnerabilidade? Não abra uma issue: siga o SECURITY.md. -->
-<!-- Remova senhas, chaves e dados reais antes de enviar. -->
+<!-- Vulnerability? Do not open an issue: follow SECURITY.md. Remove passwords, keys and real data before submitting. -->
+<!-- Vulnerabilidade? Não abra uma issue: siga o SECURITY.pt-BR.md. Remova senhas, chaves e dados reais antes de enviar. -->
 
-## O que aconteceu
+## What happened / O que aconteceu
 
-## O que você esperava
+## What you expected / O que você esperava
 
-## Como reproduzir
+## How to reproduce / Como reproduzir
 
 1.
 
-## Ambiente
+## Environment / Ambiente
 
 - Commit:
-- Sistema operacional:
+- OS / Sistema operacional:
 - `rustc --version`:

@@ -1,3 +1,3 @@
-//! Protocolo TCP binário com Tokio e TLS via rustls.
+//! Binary TCP protocol on Tokio, with TLS via rustls.
 //!
-//! Ainda não implementado. As decisões estão em `docs/design.md`.
+//! Not implemented yet. The decisions are in `docs/design.md`.

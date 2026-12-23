@@ -16,7 +16,7 @@ allow = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-# TLS somente via rustls.
+# TLS only through rustls.
 deny = [
     { crate = "openssl" },
     { crate = "openssl-sys" },

@@ -3,7 +3,7 @@ target/
 **/*.rs.bk
 *.pdb
 
-# IDE e sistema
+# IDE and system
 .idea/
 .vscode/
 .vs/
@@ -12,7 +12,7 @@ target/
 .DS_Store
 Thumbs.db
 
-# Segredos
+# Secrets
 .env
 .env.*
 *.pem
@@ -29,7 +29,7 @@ id_ed25519*
 *password*.txt
 *.token
 
-# Dados do banco e logs
+# Database files and logs
 /data/
 *.db
 *.wal

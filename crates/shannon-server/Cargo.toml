@@ -1,13 +1,13 @@
 [package]
 name = "shannon-server"
-description = "Servidor TCP do shannon, com TLS via rustls"
+description = "shannon TCP server, with TLS via rustls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# Repete as regras do workspace para poder proibir `unsafe` no pacote inteiro.
+# Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "forbid"

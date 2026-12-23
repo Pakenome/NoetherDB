@@ -1,220 +1,222 @@
-# Design do shannon
+# shannon design
 
-Status: **proposta em revisão**. Nada descrito aqui está implementado ainda.
+**English** · [Português](design.pt-BR.md)
 
-O shannon é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.md) complementa este documento.
+Status: **proposal under review**. Nothing described here is implemented yet.
 
-## Escopo da fase 1
+shannon is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
-| Operação | Comportamento |
+## Phase 1 scope
+
+| Operation | Behavior |
 | --- | --- |
-| `get(key)` | Devolve o valor ou "não encontrado" |
-| `put(key, value)` | Insere ou substitui |
-| `delete(key)` | Remove; a resposta é a mesma se a chave não existia |
-| `range_scan(start, end, limit)` | Intervalo em ordem de bytes; `limit` é obrigatório |
+| `get(key)` | Returns the value or "not found" |
+| `put(key, value)` | Inserts or replaces |
+| `delete(key)` | Removes; the response is the same if the key did not exist |
+| `range_scan(start, end, limit)` | Range in byte order; `limit` is required |
 
-Chaves e valores são bytes sem interpretação. Chave vazia é inválida.
+Keys and values are uninterpreted bytes. An empty key is invalid.
 
-Regras do `range_scan`:
+Rules for `range_scan`:
 
-- `start` e `end` são opcionais. Sem `start`, começa na primeira chave; sem `end`, vai até a última.
-- Cada limite informa se inclui ou exclui a própria chave. O padrão é incluir `start` e excluir `end`.
-- `limit` igual a zero ou acima do teto é erro. Intervalo vazio ou invertido devolve uma lista vazia.
+- `start` and `end` are optional. Without `start`, it begins at the first key; without `end`, it runs to the last.
+- Each bound states whether it includes or excludes its own key. The default is to include `start` and exclude `end`.
+- A `limit` of zero or above the maximum is an error. An empty or inverted range returns an empty list.
 
-`delete` não informa se a chave existia porque isso revelaria dados a quem só tem permissão de escrita.
+`delete` does not report whether the key existed, because that would reveal data to someone who only has write permission.
 
-Fora do escopo: SQL, replicação, transações com várias operações, criptografia em repouso (fase 2) e integração com KMS.
+Out of scope: SQL, replication, multi-operation transactions, encryption at rest (phase 2), and KMS integration.
 
-## Visão geral
+## Overview
 
 ```text
-cliente ──TCP/TLS──> shannon-server ──> shannon-storage ──> shannon-wal
-                     protocolo,         B+ tree, cache,     log, CRC32,
-                     autenticação,      checkpoint,         fsync em lote
-                     autorização        recuperação
-shannon-bench ─────> (gera carga pela rede, como um cliente comum)
+client ──TCP/TLS──> shannon-server ──> shannon-storage ──> shannon-wal
+                    protocol,          B+ tree, cache,     log, CRC32,
+                    authentication,    checkpoint,         batched fsync
+                    authorization      recovery
+shannon-bench ────> (generates load over the network, like any client)
 ```
 
-As dependências seguem um só sentido. O storage não conhece rede nem usuários, e o WAL não conhece a árvore.
+Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree.
 
-## Decisões
+## Decisions
 
-### D1. B+ tree em páginas de 4 KiB
+### D1. B+ tree on 4 KiB pages
 
-- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow.
-- **Motivo:** leituras têm custo previsível e scans são ordenados. Uma LSM-tree escreveria mais rápido, mas a compactação em segundo plano disputa disco e costuma aparecer na cauda da latência.
-- **Custo:** escrita aleatória e amplificação de escrita maiores que as de uma LSM.
+- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages.
+- **Reason:** reads have a predictable cost and scans are ordered. An LSM tree would write faster, but background compaction competes for the disk and tends to show up in tail latency.
+- **Cost:** more random writes and higher write amplification than an LSM tree.
 
-Cada página leva tipo, identificador, LSN da última alteração e CRC32. O identificador detecta página gravada no lugar errado.
+Each page carries its type, its identifier, the LSN of its last change, and a CRC32. The identifier detects a page written to the wrong place.
 
-Um valor em overflow nunca é alterado no lugar: um novo valor usa páginas novas. Cada página de overflow guarda a identificação da escrita que a criou. Se a leitura encontrar uma identificação diferente da esperada, ela recomeça, então nunca mistura partes de dois valores.
+An overflow value is never changed in place: a new value uses new pages. Each overflow page stores the identity of the write that created it. If a read finds an identity other than the expected one, it starts over, so it never mixes parts of two values.
 
-### D2. Uma árvore por namespace
+### D2. One tree per namespace
 
-- **Decisão:** cada namespace tem sua própria árvore. A página raiz de cada árvore não muda de lugar: quando a raiz se divide, o conteúdo desce para páginas novas.
-- **Motivo:** um scan não consegue atravessar para outro namespace, nem por erro de cálculo de prefixo. A raiz fixa dispensa um latch extra para o ponteiro da raiz.
+- **Decision:** each namespace has its own tree. The root page of each tree never moves: when the root splits, its contents move down to new pages.
+- **Reason:** a scan cannot cross into another namespace, not even through a prefix calculation error. A fixed root removes the need for an extra latch on the root pointer.
 
-### D3. Latches por página, sempre de cima para baixo
+### D3. Per-page latches, always top-down
 
-- **Decisão:** latch coupling. A leitura usa latches compartilhados. A escrita desce com latches compartilhados e pega o exclusivo só na folha. Se a folha precisar ser dividida ou removida, a descida recomeça com latches exclusivos, liberando os ancestrais assim que ficam seguros.
-- **Motivo:** quase todas as escritas afetam só a folha, então a raiz não vira gargalo. A ordem única de aquisição evita deadlock.
-- **Regra:** nenhum latch de página é mantido durante leitura de disco, `fsync` ou `.await`. Se a página não está no cache, a operação solta os latches, carrega a página e recomeça a descida.
+- **Decision:** latch coupling. Reads use shared latches. Writes descend with shared latches and take an exclusive latch only on the leaf. If the leaf must be split or removed, the descent restarts with exclusive latches, releasing ancestors as soon as they are safe.
+- **Reason:** almost every write affects only the leaf, so the root does not become a bottleneck. A single acquisition order prevents deadlock.
+- **Rule:** no page latch is held during a disk read, an `fsync`, or an `.await`. If a page is not in the cache, the operation releases its latches, loads the page, and restarts the descent.
 
-Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do cache, dividida em partições, e a reserva de posição no WAL, que é uma seção crítica curta. Os dois serão medidos.
+There is no global tree lock. Two shared points remain: the cache table, which is split into partitions, and the reservation of a WAL position, which is a short critical section. Both will be measured.
 
-### D4. Scan sem ponteiros entre folhas
+### D4. Scans without pointers between leaves
 
-- **Decisão:** ao terminar uma folha, o scan desce de novo a partir do limite superior dela.
-- **Motivo:** ponteiros entre irmãs exigiriam latches laterais, o que quebra a ordem de D3 e complica a remoção de páginas.
-- **Custo:** uma descida a mais por folha, normalmente toda em cache.
+- **Decision:** after finishing a leaf, the scan descends again from that leaf's upper bound.
+- **Reason:** sibling pointers would require lateral latches, which breaks the order in D3 and complicates page removal.
+- **Cost:** one extra descent per leaf, normally entirely in cache.
 
-### D5. Consistência
+### D5. Consistency
 
-- `get`, `put` e `delete` são atômicos e linearizáveis por chave.
-- **Leitura só de dado durável.** Se a folha lida tem uma alteração que ainda espera o `fsync`, a resposta espera junto. Isso vale também para "não encontrado" e para cada folha de um scan.
-  - **Motivo:** ninguém age com base em um dado que sumiria em uma queda.
-  - **Custo:** o p99 de leitura pode subir em páginas muito escritas. Será medido.
-- `range_scan` **não é um snapshot**. Cada folha é lida de forma consistente, mas escritas concorrentes podem aparecer em uma parte do resultado e não em outra. Uma chave que existe durante todo o scan, dentro do intervalo e do `limit`, aparece exatamente uma vez.
-  - **Motivo:** snapshot exige MVCC, com versões antigas e coleta de lixo. Fica para uma fase futura.
+- `get`, `put`, and `delete` are atomic and linearizable per key.
+- **Reads return only durable data.** If the leaf being read has a change still waiting for `fsync`, the response waits with it. This also applies to "not found" and to each leaf of a scan.
+  - **Reason:** nobody acts on data that would vanish in a crash.
+  - **Cost:** read p99 may rise on heavily written pages. This will be measured.
+- `range_scan` is **not a snapshot**. Each leaf is read consistently, but concurrent writes may appear in one part of the result and not in another. A key that exists for the whole scan, within the range and the `limit`, appears exactly once.
+  - **Reason:** a snapshot requires MVCC, with old versions and garbage collection. That is left for a future phase.
 
-### D6. WAL somente com redo
+### D6. Redo-only WAL
 
-- **Decisão:** toda alteração entra no WAL antes de chegar ao arquivo de dados. Cada operação gera um único registro, mesmo quando divide várias páginas. O registro vale inteiro ou não vale.
-- **Motivo:** sem transações de várias operações, não há o que desfazer. A recuperação só reaplica registros, comparando o LSN de cada página.
-- **Páginas parciais:** uma queda pode deixar uma página de 4 KiB escrita pela metade. Por isso, a primeira alteração de cada página depois do **início** de um checkpoint (D9) grava a página inteira no WAL. Essa verificação é refeita ao reservar a posição no log, para que um checkpoint iniciado no mesmo instante não seja ignorado.
+- **Decision:** every change enters the WAL before it reaches the data file. Each operation produces a single record, even when it splits several pages. The record is valid as a whole or not at all.
+- **Reason:** without multi-operation transactions, there is nothing to undo. Recovery only reapplies records, comparing each page's LSN.
+- **Torn pages:** a crash can leave a 4 KiB page half written. For this reason, the first change to each page after the **start** of a checkpoint (D9) writes the whole page to the WAL. This check is repeated when the log position is reserved, so that a checkpoint starting at the same moment is not missed.
 
-### D7. Confirmação só depois do fsync, em lote
+### D7. Acknowledge only after fsync, in batches
 
-- **Decisão:** o cliente recebe "ok" somente depois que o registro está durável. As escritas que chegam durante um `fsync` entram juntas no próximo lote. Há um só lote em gravação por vez, sem espera artificial para enchê-lo.
-- **Motivo:** divide o custo do `fsync` entre clientes sem somar atraso quando a carga é baixa.
-- **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações e exige reinício. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
-- **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. Repetir um `put` ou `delete` idêntico é seguro se não houver outro cliente escrevendo na mesma chave.
+- **Decision:** the client receives "ok" only after the record is durable. Writes that arrive during an `fsync` join the next batch together. Only one batch is written at a time, with no artificial wait to fill it.
+- **Reason:** it shares the cost of `fsync` between clients without adding delay under low load.
+- **WAL write or `fsync` failure:** the database stops accepting operations and requires a restart. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
+- **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. Repeating an identical `put` or `delete` is safe if no other client is writing to the same key.
 
-### D8. Recuperação que não esconde corrupção
+### D8. Recovery that does not hide corruption
 
-Formato do log:
+Log format:
 
-- O WAL é dividido em segmentos numerados, que não são reutilizados.
-- Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do lote inteiro.
+- The WAL is split into numbered segments, which are never reused.
+- Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the whole batch.
 
-Recuperação:
+Recovery:
 
-- **Decisão:** a leitura para no primeiro lote inválido e procura, nos próximos múltiplos de 4 KiB e segmentos, um lote válido do mesmo banco com sequência maior. Se encontrar, o banco se recusa a iniciar.
-- **Motivo:** um lote só é gravado depois que o anterior está durável (D7). Portanto, um lote válido posterior prova que o trecho inválido já tinha sido confirmado. Truncar em silêncio perderia dados.
-- **Final incompleto:** sem lote válido posterior, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
-- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote.
+- **Decision:** reading stops at the first invalid batch and then searches the following multiples of 4 KiB and segments for a valid batch from the same database with a higher sequence number. If it finds one, the database refuses to start.
+- **Reason:** a batch is written only after the previous one is durable (D7). A later valid batch therefore proves that the invalid section had already been acknowledged. Silent truncation would lose data.
+- **Incomplete tail:** with no later valid batch, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
+- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost.
 
-O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O custo é o espaço de preenchimento em lotes pequenos.
+The alignment makes it possible to find the next batch even when the length is corrupted. The cost is padding in small batches.
 
-### D9. Checkpoint contínuo e espaço em disco
+### D9. Continuous checkpoint and disk space
 
-- **Início:** o checkpoint registra a posição atual do WAL, chamada ponto de redo.
-- **Durante:** as páginas que já estavam alteradas nesse ponto são gravadas aos poucos, com ritmo limitado. Uma página só vai para o disco depois que o WAL está durável até o LSN dela.
-- **Fim:** após o `fsync` do arquivo de dados, o ponto de redo é gravado de forma durável. Só então os segmentos anteriores a ele podem ser apagados. A recuperação sempre começa no último checkpoint **concluído**.
-- **Motivo:** gravar tudo de uma vez cria picos de latência.
+- **Start:** the checkpoint records the current WAL position, called the redo point.
+- **During:** pages that were already modified at that point are written gradually, at a limited rate. A page goes to disk only after the WAL is durable up to its LSN.
+- **End:** after the data file's `fsync`, the redo point is written durably. Only then can the segments before it be deleted. Recovery always starts at the last **completed** checkpoint.
+- **Reason:** writing everything at once creates latency spikes.
 
-Limites de espaço:
+Space limits:
 
-- O WAL tem um tamanho máximo. Perto dele, o checkpoint acelera e as escritas novas são desaceleradas.
-- O banco mantém uma reserva de espaço livre. Abaixo dela, `put` devolve `DISK_FULL`, enquanto leituras e `delete` continuam.
-- Cada namespace pode ter uma cota de bytes.
+- The WAL has a maximum size. Near it, the checkpoint speeds up and new writes are slowed down.
+- The database keeps a reserve of free space. Below it, `put` returns `DISK_FULL`, while reads and `delete` continue.
+- Each namespace can have a byte quota.
 
-Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas, mas pode desperdiçar espaço após muitos `delete`.
+A leaf is freed only when it becomes empty. This is simpler than merging pages, but it can waste space after many `delete` operations.
 
-### D10. Tokio na rede, threads próprias no storage
+### D10. Tokio for the network, dedicated threads for storage
 
-- **Decisão:** Tokio cuida das conexões. O acesso ao storage roda em um conjunto fixo de threads, com fila limitada. Fila cheia devolve `BUSY`.
-- **Sem thread presa no fsync:** depois de colocar o registro no WAL, a thread fica livre. A resposta sai quando o log avisa que o registro está durável. A espera de D5 funciona do mesmo modo.
-- **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
-- **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
+- **Decision:** Tokio handles connections. Storage access runs on a fixed set of threads with a bounded queue. A full queue returns `BUSY`.
+- **No thread blocked on fsync:** after placing the record in the WAL, the thread is free. The response is sent when the log reports that the record is durable. The wait in D5 works the same way.
+- **Fair sharing:** each user can occupy at most part of the queue, and each connection has a cap on requests in flight.
+- **Reason:** blocking disk I/O inside Tokio would delay unrelated connections. An unbounded queue would trade a visible error for growing latency.
 
-### D11. Protocolo binário com limites explícitos
+### D11. Binary protocol with explicit limits
 
-- **Decisão:** cada frame traz tamanho, versão, operação, identificador da requisição e, nas operações de dados, o namespace.
-- O tamanho do frame é validado antes de reservar memória para ele. Os tamanhos de chave e valor são validados dentro do frame, antes de qualquer cópia.
-- Namespace inexistente e namespace sem permissão devolvem o mesmo erro.
+- **Decision:** each frame carries its length, version, operation, request identifier and, for data operations, the namespace.
+- The frame length is validated before memory is reserved for it. Key and value lengths are validated inside the frame, before any copy.
+- A nonexistent namespace and a namespace without permission return the same error.
 
-| Limite | Padrão |
+| Limit | Default |
 | --- | --- |
-| Chave | 512 bytes |
-| Valor | 64 KiB |
-| Frame antes da autenticação | 4 KiB |
-| Frame depois da autenticação | 128 KiB |
-| `limit` do scan | 1.000 itens |
-| Conexões no total / por IP | 1.024 / 64 |
-| Requisições em andamento por conexão | 32 |
-| Fila do storage / parte máxima por usuário | 1.024 / 256 |
-| Prazo para TLS e login | 5 s |
-| Prazo para receber um frame iniciado | 10 s |
-| Prazo para o cliente receber a resposta | 10 s |
-| Conexão ociosa | 5 min |
+| Key | 512 bytes |
+| Value | 64 KiB |
+| Frame before authentication | 4 KiB |
+| Frame after authentication | 128 KiB |
+| Scan `limit` | 1,000 items |
+| Connections in total / per IP | 1,024 / 64 |
+| Requests in flight per connection | 32 |
+| Storage queue / maximum share per user | 1,024 / 256 |
+| Deadline for TLS and login | 5 s |
+| Deadline to receive a started frame | 10 s |
+| Deadline for the client to receive the response | 10 s |
+| Idle connection | 5 min |
 | WAL | 1 GiB |
-| Reserva de espaço livre | 256 MiB |
-| Cache de páginas | 256 MiB |
+| Free space reserve | 256 MiB |
+| Page cache | 256 MiB |
 
-Os limites de chave, valor, frame e scan são fixos na fase 1. Os demais são configuráveis, e nenhum pode ser desligado. São pontos de partida, a rever com medições.
+The key, value, frame, and scan limits are fixed in phase 1. The others are configurable, and none can be turned off. They are starting points, to be revised with measurements.
 
-A resposta de um scan também respeita o tamanho do frame e pode trazer menos itens que o pedido, com a chave de continuação. O limite de 512 bytes garante vários separadores por página interna.
+A scan response also respects the frame size and may carry fewer items than requested, with a continuation key. The 512-byte limit guarantees several separators per internal page.
 
-### D12. Seguro por padrão
+### D12. Secure by default
 
-- O servidor escuta em `127.0.0.1`. Outra interface exige uma flag explícita **e** TLS configurado. Sem os dois, ele não inicia.
-- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente.
-- Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
-- Sem credencial criada, o servidor não inicia e explica o que falta.
-- **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.
-- TLS usa rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
+- The server listens on `127.0.0.1`. Any other interface requires an explicit flag **and** TLS configured. Without both, it does not start.
+- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it.
+- There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
+- Without a credential, the server does not start and explains what is missing.
+- **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.
+- TLS uses rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
-### D13. Autenticação e autorização
+### D13. Authentication and authorization
 
-Senhas e login:
+Passwords and login:
 
-- Senhas usam Argon2id, com sal por usuário. Parâmetros iniciais: 19 MiB, 2 iterações, 1 via. A comparação é a da própria crate, em tempo constante.
-- Há no máximo 4 verificações simultâneas, sendo até 2 por IP, e uma fila de 64 logins. Cada conexão tenta um login por vez.
-- Depois de 5 falhas do mesmo usuário a partir do mesmo IP, cada nova tentativa espera mais, até 30 s. Não há bloqueio permanente, para que um atacante não tranque a conta de outra pessoa.
-- Usuário inexistente também passa por uma verificação, para que o tempo de resposta não revele quais nomes existem.
+- Passwords use Argon2id with a per-user salt. Initial parameters: 19 MiB, 2 iterations, 1 lane. The comparison is the one provided by the crate, in constant time.
+- At most 4 verifications run at once, with up to 2 per IP, and a queue of 64 logins. Each connection attempts one login at a time.
+- After 5 failures by the same user from the same IP, each new attempt waits longer, up to 30 s. There is no permanent lockout, so an attacker cannot lock someone else's account.
+- A nonexistent user also goes through a verification, so that response time does not reveal which names exist.
 
-Permissões:
+Permissions:
 
-| Papel | Pode |
+| Role | Can |
 | --- | --- |
-| Leitura em um namespace | `get` e `range_scan` |
-| Escrita em um namespace | `put` e `delete` |
-| Administração de um namespace | Conceder e retirar leitura e escrita naquele namespace |
-| Administração do servidor | Criar e remover usuários e namespaces, definir cotas e nomear administradores de namespace |
+| Read on a namespace | `get` and `range_scan` |
+| Write on a namespace | `put` and `delete` |
+| Namespace administration | Grant and revoke read and write on that namespace |
+| Server administration | Create and remove users and namespaces, set quotas, and appoint namespace administrators |
 
-- O padrão é negar. Nenhum papel de administração inclui ler ou escrever dados.
-- Um administrador pode conceder acesso a si mesmo. Impedir isso seria ilusório, porque ele poderia usar outra conta. Por isso, toda mudança de permissão é explícita e registrada: quem fez, para quem, em qual namespace e quando.
-- A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
-- A checagem fica em um só ponto, antes de a requisição chegar ao storage.
-- Credenciais ficam em uma área interna, inacessível pela API de dados.
+- The default is to deny. No administration role includes reading or writing data.
+- An administrator can grant access to themselves. Preventing this would be an illusion, because they could use another account. For this reason, every permission change is explicit and recorded: who made it, for whom, on which namespace, and when.
+- The first credential has server administration. The last server administrator cannot be removed.
+- The check lives in a single place, before the request reaches the storage.
+- Credentials are kept in an internal area that the data API cannot reach.
 
-### D14. Dados sensíveis em memória e nos logs
+### D14. Sensitive data in memory and logs
 
-- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap.
-- Os tipos sensíveis não implementam `Debug` com conteúdo. Logs registram operação, tamanho, duração e resultado, nunca chaves, valores ou credenciais.
+- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap.
+- Sensitive types do not implement a `Debug` that shows their contents. Logs record operation, size, duration, and result, never keys, values, or credentials.
 
-### D15. `unsafe` restrito
+### D15. Restricted `unsafe`
 
-- `shannon-wal`, `shannon-server` e `shannon-bench` proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Só `shannon-storage` pode usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
+- `shannon-wal`, `shannon-server`, and `shannon-bench` forbid `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. Only `shannon-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
 
-### D16. Partes substituíveis para teste
+### D16. Replaceable parts for testing
 
-- **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O relógio usado em prazos também. O parser do protocolo e a validação da configuração são funções sem I/O.
-- **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
+- **Decision:** disk access in the WAL and the storage goes through a dedicated interface. So does the clock used for deadlines. The protocol parser and configuration validation are functions without I/O.
+- **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
 
-## Testes e medição
+## Testing and measurement
 
-- `proptest` compara sequências de operações com um `BTreeMap`.
-- Testes de queda interrompem a escrita em pontos variados e verificam a recuperação.
-- Testes de autorização confirmam a negação para cada operação.
-- Testes com entradas maliciosas e `cargo-fuzz` cobrem o parser do protocolo.
-- `criterion` mede as operações isoladas.
-- `shannon-bench` gera carga em taxa constante e conta a latência a partir do horário **planejado** de envio. Assim, uma pausa do servidor aparece no resultado em vez de reduzir a carga. Reporta p50, p99 e p99.9.
+- `proptest` compares sequences of operations with a `BTreeMap`.
+- Crash tests interrupt writes at varied points and check recovery.
+- Authorization tests confirm denial for every operation.
+- Malicious input tests and `cargo-fuzz` cover the protocol parser.
+- `criterion` measures operations in isolation.
+- `shannon-bench` generates load at a constant rate and counts latency from the **scheduled** send time. A server pause therefore shows up in the result instead of reducing the load. It reports p50, p99, and p99.9.
 
-Nenhum número de desempenho será publicado sem medição reproduzível.
+No performance number will be published without a reproducible measurement.
 
-## Questões em aberto
+## Open questions
 
-1. **Meta de p99.** Falta definir operação, taxa, dataset e hardware de referência. A primeira medição serve de base.
-2. **Permissões da pasta no Windows.** Como verificar as ACLs sem `unsafe` no servidor.
+1. **p99 target.** The operation, rate, dataset, and reference hardware are still to be defined. The first measurement will serve as a baseline.
+2. **Directory permissions on Windows.** How to check ACLs without `unsafe` in the server.
