@@ -1,3 +1,3 @@
-//! Write-ahead log com checksum CRC32 e fsync em lote.
+//! Write-ahead log with CRC32 checksums and batched fsync.
 //!
-//! Ainda não implementado. As decisões estão em `docs/design.md`.
+//! Not implemented yet. The decisions are in `docs/design.md`.

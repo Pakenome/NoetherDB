@@ -1,3 +1,3 @@
-//! Gerador de carga em taxa constante (open-loop).
+//! Constant-rate (open-loop) load generator.
 //!
-//! Ainda não implementado. As decisões estão em `docs/design.md`.
+//! Not implemented yet. The decisions are in `docs/design.md`.

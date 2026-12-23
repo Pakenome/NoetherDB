@@ -1,3 +1,3 @@
-//! B+ tree paginada em arquivo, com páginas de 4 KiB e cache de páginas.
+//! B+ tree on 4 KiB pages, stored in a file, with a page cache.
 //!
-//! Ainda não implementado. As decisões estão em `docs/design.md`.
+//! Not implemented yet. The decisions are in `docs/design.md`.

@@ -1,6 +1,6 @@
 [package]
 name = "shannon-storage"
-description = "B+ tree paginada em arquivo, com cache de páginas"
+description = "File-backed paged B+ tree with a page cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
