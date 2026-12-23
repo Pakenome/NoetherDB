@@ -8,12 +8,16 @@
 //! - A page being waited for keeps its frame. Otherwise the wait could end up being
 //!   for another page, out of the order of the tree.
 //! - The lock of a shard is never held while waiting for a page latch.
+//! - A page is used only after the file has room for it, so writing a page never
+//!   makes the file grow, and a full disk does not get in the way of checkpoints.
+//! - A page enters the cache only while half of the frames are clean. With only one left,
+//!   the pages of an operation would push each other out, and it would never finish.
 //! - Only one write of each page is in progress at a time, and a page leaves the
 //!   cache only when it is clean. So the file never goes back to an older version.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TryLockError,
@@ -25,8 +29,11 @@ use shannon_wal::{Dir, LogFile, Lsn, Wal};
 use crate::error::{Error, Result, corrupt};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
 use crate::record;
+use crate::space::Space;
 
 const SHARDS: usize = 64;
+/// Pages the file grows by.
+const GROWTH: u64 = 64;
 const NO_PAGE: PageId = PageId::MAX;
 
 /// Why an attempt has to release its latches.
@@ -34,10 +41,12 @@ const NO_PAGE: PageId = PageId::MAX;
 pub(crate) enum Stop {
     /// The page is not in the cache.
     Load(PageId),
-    /// Every page in the cache is in use or not written yet.
+    /// Too many pages in the cache are in use or not written yet.
     NoCleanFrame,
     /// The next batch of the log has no room for a record of this size.
     LogFull(usize),
+    /// The file has no room for this page.
+    Grow(PageId),
     /// The attempt needs more latches than it took.
     Restart,
     Fail(Error),
@@ -89,7 +98,15 @@ pub(crate) struct Pager<D: Dir> {
     frames: Vec<Frame>,
     shards: Vec<(Mutex<Shard>, Condvar)>,
     hand: AtomicUsize,
+    /// Frames with changes that are not in the file.
+    dirty: AtomicUsize,
     file: D::File,
+    /// Pages the file has room for.
+    size: AtomicU64,
+    growth: Mutex<()>,
+    pub space: Space<D>,
+    /// Free space below which the file does not grow.
+    reserve: AtomicU64,
     pub wal: Wal<D>,
     /// Where the current checkpoint starts. The first change to a page from there
     /// on logs the whole page. Held for reading from this decision until the page
@@ -100,7 +117,8 @@ pub(crate) struct Pager<D: Dir> {
 }
 
 impl<D: Dir> Pager<D> {
-    pub fn new(file: D::File, wal: Wal<D>, redo: Lsn, frames: usize) -> Self {
+    /// There is no reserve at first, since recovery has to finish if it can.
+    pub fn new(data: D, file: D::File, wal: Wal<D>, redo: Lsn, frames: usize) -> Result<Self> {
         let frame = || Frame {
             slot: RwLock::new(Slot {
                 id: NO_PAGE,
@@ -112,15 +130,48 @@ impl<D: Dir> Pager<D> {
             used: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
         };
-        Pager {
+        Ok(Pager {
+            size: AtomicU64::new(file.size()? / PAGE_SIZE as u64),
+            growth: Mutex::new(()),
+            space: Space::new(data),
+            reserve: AtomicU64::new(0),
             frames: (0..frames).map(|_| frame()).collect(),
             shards: (0..SHARDS).map(|_| Default::default()).collect(),
             hand: AtomicUsize::new(0),
+            dirty: AtomicUsize::new(0),
             file,
             wal,
             redo: RwLock::new(redo.0),
             failed: Mutex::new(None),
             has_failed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_reserve(&self, bytes: u64) {
+        self.reserve.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Makes room in the file up to a page, with real zeros: an empty region might
+    /// not have space of its own.
+    fn grow(&self, id: PageId) -> Result<()> {
+        let _growth = lock(&self.growth);
+        let reserve = self.reserve.load(Ordering::Relaxed);
+        let zeros = vec![0; GROWTH as usize * PAGE_SIZE];
+        loop {
+            let size = self.size.load(Ordering::Acquire);
+            if id < size {
+                return Ok(());
+            }
+            let _expected = self.space.expect(zeros.len() as u64);
+            if self.space.left(reserve, &self.wal)? < reserve {
+                return Err(Error::DiskFull);
+            }
+            match self.file.write_all_at(&zeros, size * PAGE_SIZE as u64) {
+                // Nothing uses this part of the file yet, so nothing is lost.
+                Err(e) if is_full(e.kind()) => return Err(Error::DiskFull),
+                result => result.map_err(|e| self.fail(e.kind()))?,
+            }
+            self.size.store(size + GROWTH, Ordering::Release);
         }
     }
 
@@ -162,6 +213,7 @@ impl<D: Dir> Pager<D> {
             Stop::Load(id) => self.load(id),
             Stop::NoCleanFrame => self.write_one(),
             Stop::LogFull(len) => Ok(self.wal.wait_for_room(len)?),
+            Stop::Grow(id) => self.grow(id),
             Stop::Restart => Ok(()),
             Stop::Fail(e) => Err(e),
         }
@@ -200,6 +252,9 @@ impl<D: Dir> Pager<D> {
     ///
     /// The caller must hold the allocator, so that nobody else starts using it.
     pub fn fresh(&self, id: PageId) -> Attempt<Write<'_>> {
+        if id >= self.size.load(Ordering::Acquire) {
+            return Err(Stop::Grow(id));
+        }
         loop {
             if let Some(slot) = self.cached(id) {
                 return Ok(slot);
@@ -212,6 +267,10 @@ impl<D: Dir> Pager<D> {
                 }
                 if shard.pages.contains_key(&id) {
                     continue;
+                }
+                if self.is_crowded() {
+                    // Whoever fills the cache cleans it, instead of the next reader.
+                    return Err(Stop::NoCleanFrame);
                 }
                 shard.loading.insert(id);
             }
@@ -237,7 +296,9 @@ impl<D: Dir> Pager<D> {
         let page = self.read_from_disk(id)?;
         loop {
             self.check_health()?;
-            if let Some((index, slot)) = self.clean_frame() {
+            if !self.is_crowded()
+                && let Some((index, slot)) = self.clean_frame()
+            {
                 drop(loading.finish(index, slot, page));
                 return Ok(());
             }
@@ -257,6 +318,10 @@ impl<D: Dir> Pager<D> {
         }
         page.check(id).map_err(|reason| corrupt(id, reason))?;
         Ok(page)
+    }
+
+    fn is_crowded(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed) > self.frames.len() / 2
     }
 
     /// Takes a frame whose page does not need to be written. Never waits.
@@ -323,6 +388,9 @@ impl<D: Dir> Pager<D> {
         result?;
         slot.first_change = copy.lsn() + 1;
         slot.dirty = slot.page.lsn() != copy.lsn();
+        if !slot.dirty {
+            self.dirty.fetch_sub(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -356,6 +424,7 @@ impl<D: Dir> Pager<D> {
         slot.page = page;
         if !slot.dirty {
             slot.dirty = true;
+            self.dirty.fetch_add(1, Ordering::Relaxed);
             slot.first_change = lsn;
         }
     }
@@ -421,6 +490,11 @@ impl<D: Dir> Drop for Loading<'_, D> {
     }
 }
 
+fn is_full(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull, WriteZero};
+    matches!(kind, StorageFull | QuotaExceeded | FileTooLarge | WriteZero)
+}
+
 fn try_write(frame: &Frame) -> Option<Write<'_>> {
     match frame.slot.try_write() {
         Ok(slot) => Some(slot),
@@ -452,8 +526,8 @@ mod tests {
             file.write_all_at(page.bytes(), id * PAGE_SIZE as u64)
                 .unwrap();
         }
-        let wal = Wal::open(disk, [1; 16], Lsn::FIRST, Default::default()).unwrap();
-        let pager = Pager::new(file, wal, Lsn::FIRST, 4);
+        let wal = Wal::open(disk.clone(), [1; 16], Lsn::FIRST, Default::default()).unwrap();
+        let pager = Pager::new(disk, file, wal, Lsn::FIRST, 4).unwrap();
         pager.load(0).unwrap();
         let waiting = pager.frame_of(0).unwrap();
         (1..10).for_each(|id| pager.load(id).unwrap());

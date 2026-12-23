@@ -13,6 +13,9 @@ pub enum Error {
     ///
     /// A write that ends with this error may or may not appear after reopening.
     Failed(io::ErrorKind),
+    /// There is too little free space on the disk for this write, which had no
+    /// effect. Reads still work, and so do writes once there is space again.
+    DiskFull,
     /// The log refused an operation.
     Log(shannon_wal::Error),
     /// Stored data is damaged or missing.
@@ -46,6 +49,7 @@ impl fmt::Display for Error {
                 f,
                 "the database stopped after a disk failure ({kind}); reopen it"
             ),
+            Error::DiskFull => f.write_str("too little free space on the disk"),
             Error::Log(e) => e.fmt(f),
             Error::Corrupt {
                 page: Some(page),

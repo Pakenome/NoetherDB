@@ -116,6 +116,10 @@ impl Dir for Faulty {
         self.check()?;
         self.disk.sync()
     }
+
+    fn free_space(&self) -> io::Result<u64> {
+        self.disk.free_space()
+    }
 }
 
 impl LogFile for FaultyFile {

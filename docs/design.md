@@ -125,14 +125,21 @@ The alignment makes it possible to find the next batch even when the length is c
 Space limits:
 
 - The WAL has a maximum size. Near it, the checkpoint speeds up and new writes are slowed down.
-- The database keeps a reserve of free space. Below it, `put` returns `DISK_FULL`, while reads and `delete` continue.
+- The database keeps a reserve of free space, on the disks of the data and of the WAL. Reads never depend on it. With less free space than:
+  - **the reserve,** the data file stops growing. A `put` that needs a new page returns `DISK_FULL`, unless a `delete` freed one;
+  - **half of it,** every `put` returns `DISK_FULL`;
+  - **a quarter of it,** `delete` does too, because it also writes to the WAL. The last quarter is for writes already on their way.
+- Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
+- Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB, so with many of them at once, refusals can start a little earlier.
+- **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
+  - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
+- **Limit:** if other programs use up the whole reserve between two checks (up to 100 ms), a write to the WAL can fail. That stops the database, reads included, until it is reopened. Acknowledged data is not lost. File systems that copy on write, such as Btrfs and ZFS, or that compress, can also need space to overwrite a page.
 - Each namespace can have a byte quota.
 
 A leaf is freed only when it becomes empty. This is simpler than merging pages, but it can waste space after many `delete` operations.
 
 #### Storage parts still missing
 
-- The free space reserve and `DISK_FULL`. Today, a full disk stops the database for everyone, reads included, without losing acknowledged data. It only starts again after space is freed outside it. This has to be solved before the server accepts users.
 - Slowing writes down near the WAL limit. Today, they only stop at the limit until the checkpoint finishes.
 - Quotas and removal of namespaces.
 - Waiting for durability without blocking the thread (D10).

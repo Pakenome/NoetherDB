@@ -17,6 +17,7 @@ mod error;
 mod page;
 mod pager;
 mod record;
+mod space;
 mod tree;
 
 pub use db::{Db, Namespace, Options, Report};
