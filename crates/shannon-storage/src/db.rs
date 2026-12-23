@@ -14,6 +14,7 @@ use crate::error::{Error, Result, corrupt};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
 use crate::pager::{self, Pager, lock};
 use crate::record::{self, Change};
+use crate::space::Expected;
 use crate::tree::{Identities, Scan, Tree};
 use crate::{MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE};
 
@@ -24,6 +25,10 @@ const CATALOG: PageId = 1;
 /// An operation can need dozens of pages in the cache at once.
 const MIN_CACHE_PAGES: usize = 256;
 const MIN_LOG_SIZE: u64 = 1 << 20;
+/// A quarter of it has to fit the batches of the log already on their way.
+const MIN_RESERVE: u64 = 64 << 20;
+/// Most bytes that a write adds to the log, give or take.
+const WRITE_COST: u64 = 128 << 10;
 /// Pages that a checkpoint writes between pauses, so that it does not take the
 /// whole disk.
 const CHECKPOINT_BURST: usize = 32;
@@ -37,6 +42,10 @@ pub struct Options {
     /// Size of the log at which writes wait for a checkpoint. A checkpoint starts
     /// at half of it. The log can pass it by a few batches.
     pub max_log_size: u64,
+    /// Free space to keep on the disks of the data and the log. Below it, the data
+    /// file stops growing. Writes that need no new page go on until half of it, and
+    /// removals until a quarter.
+    pub reserve: u64,
 }
 
 impl Default for Options {
@@ -44,6 +53,7 @@ impl Default for Options {
         Options {
             cache_pages: 64 << 10,
             max_log_size: 1 << 30,
+            reserve: 256 << 20,
         }
     }
 }
@@ -79,14 +89,15 @@ struct Core<D: Dir> {
     signal: Mutex<Signal>,
     changed: Condvar,
     max_log_size: u64,
-    /// Keeps the lock of the data directory.
-    _data: D,
+    reserve: u64,
 }
 
 #[derive(Default)]
 struct Signal {
     requested: bool,
     closing: bool,
+    /// Checkpoints made in the background so far.
+    finished: u64,
 }
 
 /// Keys and values of one application, apart from all others.
@@ -117,8 +128,15 @@ impl<D: Dir> Db<D> {
         if options.max_log_size < MIN_LOG_SIZE {
             return Err(Error::InvalidOption("max_log_size is too small"));
         }
+        if options.reserve < MIN_RESERVE {
+            return Err(Error::InvalidOption("reserve is too small"));
+        }
         let mut log_options = shannon_wal::Options::default();
-        log_options.segment_size = (options.max_log_size / 16).min(log_options.segment_size);
+        // The segment in use cannot be removed, so it has to be small next to the
+        // reserve, or it alone could use up the space.
+        log_options.segment_size = (options.max_log_size / 16)
+            .min(options.reserve / 16)
+            .min(log_options.segment_size);
 
         let (file, control_file, mut state, wal) = match find(&data)? {
             Some((control_file, state)) => {
@@ -141,10 +159,11 @@ impl<D: Dir> Db<D> {
             check_log_covers(&file, end)?;
         }
         state.start(&control_file)?;
-        let pager = Pager::new(file, wal, Lsn(state.redo), options.cache_pages);
+        let pager = Pager::new(data, file, wal, Lsn(state.redo), options.cache_pages)?;
         if !was_clean {
             recover(&pager, Lsn(state.redo))?;
         }
+        pager.set_reserve(options.reserve);
 
         let core = Arc::new(Core {
             pager,
@@ -158,7 +177,7 @@ impl<D: Dir> Db<D> {
             signal: Mutex::new(Signal::default()),
             changed: Condvar::new(),
             max_log_size: options.max_log_size,
-            _data: data,
+            reserve: options.reserve,
         });
         let background = Arc::clone(&core);
         let checkpointer = thread::Builder::new()
@@ -195,7 +214,7 @@ impl<D: Dir> Db<D> {
         if self.namespace(name)?.is_some() {
             return Err(Error::NamespaceExists);
         }
-        core.wait_for_log_space()?;
+        let _expected = core.make_room(core.reserve / 2)?;
         // A crash between the two records only wastes this page.
         let root = Cell::new(0);
         core.pager.run(|| {
@@ -206,7 +225,15 @@ impl<D: Dir> Db<D> {
             allocation.commit(vec![pager::Change { slot, page }])
         })?;
         let root = root.get();
-        let lsn = core.tree(CATALOG).put(name, &root.to_le_bytes())?;
+        let added = core.tree(CATALOG).put(name, &root.to_le_bytes());
+        if let Err(Error::DiskFull) = added {
+            core.pager.run(|| {
+                let mut allocation = core.allocator.begin(&core.pager);
+                allocation.free(root)?;
+                allocation.commit(Vec::new())
+            })?;
+        }
+        let lsn = added?;
         core.finish(Ok(((), lsn)))?;
         Ok(Namespace { core, root })
     }
@@ -280,7 +307,7 @@ impl<D: Dir> Namespace<'_, D> {
         if value.len() > MAX_VALUE {
             return Err(Error::ValueTooLarge);
         }
-        self.core.wait_for_log_space()?;
+        let _expected = self.core.make_room(self.core.reserve / 2)?;
         let lsn = self.core.tree(self.root).put(key, value)?;
         self.core.finish(Ok(((), lsn)))
     }
@@ -288,7 +315,7 @@ impl<D: Dir> Namespace<'_, D> {
     /// Removes a key. Does not tell whether it existed.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         check_key(key)?;
-        self.core.wait_for_log_space()?;
+        let _expected = self.core.make_room(self.core.reserve / 4)?;
         let lsn = self.core.tree(self.root).delete(key)?;
         self.core.finish(Ok(((), lsn)))
     }
@@ -338,6 +365,46 @@ impl<D: Dir> Core<D> {
         Ok(value)
     }
 
+    /// Waits until the log can take one more write, leaving `floor` bytes free on
+    /// the disk. The result must live until the write is durable.
+    fn make_room(&self, floor: u64) -> Result<Expected<'_>> {
+        self.wait_for_log_space()?;
+        let Pager { space, wal, .. } = &self.pager;
+        let expected = space.expect(WRITE_COST);
+        let mut last_checkpoint = None;
+        loop {
+            self.pager.check_health()?;
+            let left = space.left(floor, wal)?;
+            let has_room = left >= floor;
+            // Early enough that writes rarely have to wait, but not all the time.
+            let early = left < self.reserve && wal.disk_size() >= self.reserve / 8;
+            if has_room && !early {
+                return Ok(expected);
+            }
+            if !wal.has_old_segments() {
+                return if has_room {
+                    Ok(expected)
+                } else {
+                    Err(Error::DiskFull)
+                };
+            }
+            let mut signal = lock(&self.signal);
+            if !signal.requested {
+                signal.requested = true;
+                self.changed.notify_all();
+            }
+            if has_room {
+                return Ok(expected);
+            }
+            // The one in progress may have started too early to help.
+            if signal.finished >= *last_checkpoint.get_or_insert(signal.finished + 2) {
+                return Err(Error::DiskFull);
+            }
+            let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
+            drop(wait.unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
     fn wait_for_log_space(&self) -> Result<()> {
         let size = self.pager.wal.disk_size();
         if size < self.max_log_size / 2 {
@@ -380,6 +447,7 @@ impl<D: Dir> Core<D> {
                 });
                 return;
             }
+            lock(&self.signal).finished += 1;
             self.changed.notify_all();
         }
     }

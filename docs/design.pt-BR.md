@@ -1,10 +1,10 @@
-# Design do shannon
+# Design do ShannonDB
 
 [English](design.md) · **Português**
 
 Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam).
 
-O shannon é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
+O ShannonDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
 ## Escopo da fase 1
 
@@ -125,14 +125,21 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 Limites de espaço:
 
 - O WAL tem um tamanho máximo. Perto dele, o checkpoint acelera e as escritas novas são desaceleradas.
-- O banco mantém uma reserva de espaço livre. Abaixo dela, `put` devolve `DISK_FULL`, enquanto leituras e `delete` continuam.
+- O banco mantém uma reserva de espaço livre, nos discos dos dados e do WAL. As leituras nunca dependem dela. Com menos espaço livre que:
+  - **a reserva,** o arquivo de dados para de crescer. Um `put` que precisa de página nova devolve `DISK_FULL`, a não ser que um `delete` tenha liberado uma;
+  - **metade dela,** todo `put` devolve `DISK_FULL`;
+  - **um quarto dela,** o `delete` também, porque ele também escreve no WAL. O último quarto é para as escritas que já estão a caminho.
+- Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
+- Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB, então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
+- **O arquivo cresce antes de as páginas novas serem usadas**, com zeros de verdade. Assim, um checkpoint nunca precisa de mais espaço, e a falta dele durante o crescimento só recusa aquela escrita. A exceção é uma queda que perde o crescimento: o banco só abre quando houver espaço para repeti-lo.
+  - **Custo:** cada página nova é gravada duas vezes, e uma escrita a cada 64 páginas novas espera por 256 KiB.
+- **Limite:** se outros programas usarem toda a reserva entre duas checagens (até 100 ms), uma escrita no WAL pode falhar. Isso para o banco, inclusive leituras, até ele ser reaberto. Dados confirmados não se perdem. Sistemas de arquivos que copiam ao escrever, como Btrfs e ZFS, ou que comprimem, também podem precisar de espaço para regravar uma página.
 - Cada namespace pode ter uma cota de bytes.
 
 Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas, mas pode desperdiçar espaço após muitos `delete`.
 
 #### Partes do storage que ainda faltam
 
-- A reserva de espaço livre e o `DISK_FULL`. Hoje, um disco cheio para o banco para todos, inclusive leituras, sem perder dados confirmados. Ele só volta depois que alguém libera espaço fora dele. Isso precisa ser resolvido antes de o servidor aceitar usuários.
 - Desacelerar as escritas perto do limite do WAL. Hoje, elas só param no limite, até o checkpoint terminar.
 - Cotas e remoção de namespaces.
 - Esperar a durabilidade sem prender a thread (D10).

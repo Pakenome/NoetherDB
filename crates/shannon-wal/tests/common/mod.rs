@@ -47,6 +47,8 @@ struct State {
     /// Writes left before one stops halfway.
     writes_before_failure: Option<usize>,
     panic_on_write: bool,
+    /// Bytes files can hold in total. Without it, the disk never fills up.
+    capacity: Option<u64>,
     syncs: usize,
     writes: usize,
     hold_syncs: bool,
@@ -76,8 +78,25 @@ fn count_down(left: &mut Option<usize>) -> bool {
     }
 }
 
+impl State {
+    fn free_space(&self) -> u64 {
+        let used = |f: &Shared| f.lock().unwrap().current.len() as u64;
+        self.capacity.map_or(u64::MAX, |capacity| {
+            capacity.saturating_sub(self.files.values().map(used).sum())
+        })
+    }
+}
+
 #[allow(dead_code)]
 impl Disk {
+    /// Leaves only this many bytes free, as if other programs used the rest.
+    pub fn set_free_space(&self, free: Option<u64>) {
+        let mut state = self.state();
+        let used = |f: &Shared| f.lock().unwrap().current.len() as u64;
+        let used: u64 = state.files.values().map(used).sum();
+        state.capacity = free.map(|free| used + free);
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.0.lock().unwrap()
     }
@@ -242,6 +261,10 @@ impl Dir for Disk {
         state.durable_files = state.files.clone();
         Ok(())
     }
+
+    fn free_space(&self) -> io::Result<u64> {
+        Ok(self.state().free_space())
+    }
 }
 
 impl LogFile for SimFile {
@@ -257,6 +280,11 @@ impl LogFile for SimFile {
         let fails = {
             let mut state = self.disk.state();
             state.writes += 1;
+            let size = self.contents.lock().unwrap().current.len() as u64;
+            let growth = (offset + buf.len() as u64).saturating_sub(size);
+            if state.capacity.is_some() && growth > state.free_space() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             if state.panic_on_write {
                 drop(state);
                 panic!("injected panic");

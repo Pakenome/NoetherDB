@@ -1,4 +1,4 @@
-# shannon threat model
+# ShannonDB threat model
 
 **English** · [Português](threat-model.pt-BR.md)
 
@@ -44,7 +44,7 @@ Key names are treated as sensitive data, just like values.
 | Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
 | Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can still delay logins |
 | One user fills the whole queue | Maximum queue share per user (D10) | Several accounts combined |
-| Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs on the same disk |
+| Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
 | Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
 | Another user reads the data directory | Owner-only access, checked at startup (D12) | No check on Windows in phase 1 |
 | Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine |

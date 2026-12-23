@@ -267,9 +267,25 @@ impl<D: Dir> Wal<D> {
         }
     }
 
+    /// Whether [`Wal::remove_before`] would remove something if `redo` were now and
+    /// every record so far were durable.
+    pub fn has_old_segments(&self) -> bool {
+        // Read before the list, which gets the first batch of a new segment earlier.
+        let pending = self.durable_end() < self.next_lsn();
+        match lock(&self.shared.segments)[..] {
+            [_, next, ..] => pending || next.first_lsn.is_some(),
+            _ => false,
+        }
+    }
+
     /// Bytes the segments take on disk.
     pub fn disk_size(&self) -> u64 {
         lock(&self.shared.segments).iter().map(|s| s.size).sum()
+    }
+
+    /// Bytes that can still be written on the disk of the log.
+    pub fn free_space(&self) -> Result<u64> {
+        Ok(self.shared.dir.free_space()?)
     }
 
     /// Writes what is pending and closes the log.

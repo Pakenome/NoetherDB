@@ -165,6 +165,40 @@ fn works_with_more_data_than_cache_and_log() {
     }
 }
 
+/// Updates alone change every page in the cache, long before a checkpoint is due.
+#[test]
+fn updates_do_not_get_stuck_in_a_full_cache() {
+    let mut options = options();
+    options.max_log_size = 1 << 30;
+    let db = Db::open_in(Disk::default(), Disk::default(), options).unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    for round in 0..3u8 {
+        for i in 0..3000u32 {
+            space.put(&i.to_be_bytes(), &[round; 900]).unwrap();
+        }
+        db.checkpoint().unwrap();
+    }
+    assert_eq!(db.verify().unwrap().keys, 3000);
+}
+
+/// Large writes leave most of the cleaning of the cache to themselves.
+#[test]
+fn a_read_does_not_pay_for_the_writes_of_others() {
+    let mut options = options();
+    options.max_log_size = 1 << 30;
+    let disks = Disks::default();
+    let db = Db::open_in(disks.0.clone(), disks.1.clone(), options).unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"old", &[1; 3000]).unwrap();
+    for i in 0..300u32 {
+        space.put(&i.to_be_bytes(), &[2; MAX_VALUE]).unwrap();
+    }
+    let before = disks.0.writes();
+    assert_eq!(space.get(b"old").unwrap(), Some(vec![1; 3000]));
+    let written = disks.0.writes() - before;
+    assert!(written < 32, "a read wrote {written} pages");
+}
+
 /// The power goes out while several threads write and checkpoints run.
 #[test]
 fn acknowledged_writes_survive_a_crash_under_load() {

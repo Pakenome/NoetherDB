@@ -17,6 +17,8 @@ pub trait Dir: Send + Sync + 'static {
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Makes file creations and removals durable.
     fn sync(&self) -> io::Result<()>;
+    /// Bytes this process can still write on the disk of the directory.
+    fn free_space(&self) -> io::Result<u64>;
 }
 
 /// File with positioned reads and writes.
@@ -105,6 +107,10 @@ impl Dir for StdDir {
 
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.path)
+    }
+
+    fn free_space(&self) -> io::Result<u64> {
+        fs4::available_space(&self.path)
     }
 }
 

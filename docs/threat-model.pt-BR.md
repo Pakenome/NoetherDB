@@ -1,4 +1,4 @@
-# Modelo de ameaças do shannon
+# Modelo de ameaças do ShannonDB
 
 [English](threat-model.md) · **Português**
 
@@ -44,7 +44,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
 | Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local ainda pode atrasar logins |
 | Um usuário ocupa toda a fila | Parte máxima da fila por usuário (D10) | Várias contas combinadas |
-| Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas no mesmo disco |
+| Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
 | Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto |
 | Outro usuário lê a pasta de dados | Acesso só do dono, verificado ao iniciar (D12) | No Windows não há verificação na fase 1 |
 | Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina |

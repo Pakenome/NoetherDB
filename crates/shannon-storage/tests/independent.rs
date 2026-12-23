@@ -152,6 +152,10 @@ impl Dir for Faulty {
         self.check()?;
         self.disk.sync()
     }
+
+    fn free_space(&self) -> io::Result<u64> {
+        self.disk.free_space()
+    }
 }
 
 impl LogFile for FaultyFile {
@@ -653,6 +657,22 @@ fn threads_do_not_block_each_other_while_frames_change_pages() {
             results.into_iter().for_each(|r| r.unwrap());
         });
         assert_eq!(db.verify().unwrap().leaked, 0);
+    });
+}
+
+/// Every page in the cache but one ends up changed, and no checkpoint is due. An
+/// operation that needs two more pages must not wait forever for that one frame,
+/// losing each page to bring the other.
+#[test]
+fn a_cache_full_of_changes_does_not_block_a_single_thread() {
+    within(30, || {
+        let disk = Disk::default();
+        let mut options = Options::default();
+        options.cache_pages = 256;
+        let db = Db::open_in(disk.clone(), disk, options).unwrap();
+        for i in 0..400u32 {
+            space(&db).put(&i.to_be_bytes(), &[1; 60_000]).unwrap();
+        }
     });
 }
 
