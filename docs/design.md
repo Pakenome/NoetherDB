@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. Only the WAL (D7, D8, and the disk interface of D16) is implemented.
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing).
 
 shannon is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -49,7 +49,9 @@ Dependencies point in one direction only. The storage knows nothing about the ne
 
 Each page carries its type, its identifier, the LSN of its last change, and a CRC32. The identifier detects a page written to the wrong place.
 
-An overflow value is never changed in place: a new value uses new pages. Each overflow page stores the identity of the write that created it. If a read finds an identity other than the expected one, it starts over, so it never mixes parts of two values.
+An overflow value is never changed in place: a new value uses new pages. Each overflow page stores the identity of the write that created it, and the first one lists the others. So that identities do not repeat after a restart, each one combines a 64-bit random number, drawn when the database opens, with a counter. If a read finds an identity other than the expected one, it starts over, so it never mixes parts of two values.
+
+Bitmap pages record which pages are in use. Only operations that add or free pages touch them, one at a time, in a short section without I/O.
 
 ### D2. One tree per namespace
 
@@ -73,7 +75,7 @@ There is no global tree lock. Two shared points remain: the cache table, which i
 ### D5. Consistency
 
 - `get`, `put`, and `delete` are atomic and linearizable per key.
-- **Reads return only durable data.** If the leaf being read has a change still waiting for `fsync`, the response waits with it. This also applies to "not found" and to each leaf of a scan.
+- **Reads return only durable data.** If the leaf being read has a change still waiting for `fsync`, the response waits with it. The pages above the leaf count too, because removing a leaf changes only them. This also applies to "not found" and to each leaf of a scan.
   - **Reason:** nobody acts on data that would vanish in a crash.
   - **Cost:** read p99 may rise on heavily written pages. This will be measured.
 - `range_scan` is **not a snapshot**. Each leaf is read consistently, but concurrent writes may appear in one part of the result and not in another. A key that exists for the whole scan, within the range and the `limit`, appears exactly once.
@@ -82,7 +84,7 @@ There is no global tree lock. Two shared points remain: the cache table, which i
 ### D6. Redo-only WAL
 
 - **Decision:** every change enters the WAL before it reaches the data file. Each operation produces a single record, even when it splits several pages. The record is valid as a whole or not at all.
-- **Reason:** without multi-operation transactions, there is nothing to undo. Recovery only reapplies records, comparing each page's LSN.
+- **Reason:** without multi-operation transactions, there is nothing to undo. The record has the bytes that changed in each page and the page's previous LSN, so recovery knows nothing about the tree and refuses a record that does not match the page.
 - **Torn pages:** a crash can leave a 4 KiB page half written. For this reason, the first change to each page after the **start** of a checkpoint (D9) writes the whole page to the WAL. This check is repeated when the log position is reserved, so that a checkpoint starting at the same moment is not missed.
 
 ### D7. Acknowledge only after fsync, in batches
@@ -106,7 +108,7 @@ Recovery:
 - **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
 - **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
 - **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point.
-- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage must check that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start.
+- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends.
 
 - **Secret identifier:** the database identifier never leaves the server. Without it, a user cannot store bytes that recovery would mistake for a batch.
 - **After a failed `fsync`:** the last batch may exist only in the system's cache. Recovery writes it again before accepting new writes.
@@ -117,7 +119,7 @@ The alignment makes it possible to find the next batch even when the length is c
 
 - **Start:** the checkpoint records the current WAL position, called the redo point.
 - **During:** pages that were already modified at that point are written gradually, at a limited rate. A page goes to disk only after the WAL is durable up to its LSN.
-- **End:** after the data file's `fsync`, the redo point is written durably. Only then can the segments before it be deleted. Recovery always starts at the last **completed** checkpoint.
+- **End:** after the data file's `fsync`, the redo point is written durably, in one of two alternating slots of the control file. Only then can the segments before it be deleted. Recovery always starts at the last **completed** checkpoint.
 - **Reason:** writing everything at once creates latency spikes.
 
 Space limits:
@@ -127,6 +129,13 @@ Space limits:
 - Each namespace can have a byte quota.
 
 A leaf is freed only when it becomes empty. This is simpler than merging pages, but it can waste space after many `delete` operations.
+
+#### Storage parts still missing
+
+- The free space reserve and `DISK_FULL`. Today, a full disk stops the database for everyone, reads included, without losing acknowledged data. It only starts again after space is freed outside it. This has to be solved before the server accepts users.
+- Slowing writes down near the WAL limit. Today, they only stop at the limit until the checkpoint finishes.
+- Quotas and removal of namespaces.
+- Waiting for durability without blocking the thread (D10).
 
 ### D10. Tokio for the network, dedicated threads for storage
 
@@ -203,7 +212,7 @@ Permissions:
 
 ### D15. Restricted `unsafe`
 
-- `shannon-wal`, `shannon-server`, and `shannon-bench` forbid `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. Only `shannon-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
+- Every crate forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. If a measurement ever justifies it, only `shannon-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
 
 ### D16. Replaceable parts for testing
 

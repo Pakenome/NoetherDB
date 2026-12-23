@@ -57,6 +57,20 @@ struct Queue {
     failed: Option<io::ErrorKind>,
 }
 
+impl Queue {
+    fn has_room(&self, needed: usize) -> bool {
+        self.buf.len() - HEADER + needed <= MAX_PAYLOAD
+    }
+}
+
+/// Room a record takes in a batch.
+fn needed(len: usize) -> Result<usize> {
+    if len == 0 || len > MAX_RECORD {
+        return Err(Error::InvalidRecordSize(len));
+    }
+    Ok(RECORD_PREFIX + len)
+}
+
 impl<D: Dir> Wal<D> {
     /// Opens the log, or creates it if the directory has none.
     ///
@@ -123,19 +137,23 @@ impl<D: Dir> Wal<D> {
     /// Waits for the current batch to finish if the next one is already full.
     /// After an error, the record may still show up when the log is reopened.
     pub fn append(&self, record: &[u8]) -> Result<Lsn> {
-        if record.is_empty() || record.len() > MAX_RECORD {
-            return Err(Error::InvalidRecordSize(record.len()));
-        }
-        let needed = RECORD_PREFIX + record.len();
-        let mut queue = lock(&self.shared.queue);
         loop {
-            if let Some(kind) = queue.failed {
-                return Err(Error::Failed(kind));
+            if let Some(lsn) = self.try_append(record)? {
+                return Ok(lsn);
             }
-            if queue.buf.len() - HEADER + needed <= MAX_PAYLOAD {
-                break;
-            }
-            queue = wait(&self.shared.progress, queue);
+            self.wait_for_room(record.len())?;
+        }
+    }
+
+    /// Like [`Wal::append`], but returns `None` instead of waiting for room.
+    pub fn try_append(&self, record: &[u8]) -> Result<Option<Lsn>> {
+        let needed = needed(record.len())?;
+        let mut queue = lock(&self.shared.queue);
+        if let Some(kind) = queue.failed {
+            return Err(Error::Failed(kind));
+        }
+        if !queue.has_room(needed) {
+            return Ok(None);
         }
         let lsn = queue.next_lsn;
         queue
@@ -146,7 +164,22 @@ impl<D: Dir> Wal<D> {
         queue.next_lsn += 1;
         drop(queue);
         self.shared.work.notify_one();
-        Ok(Lsn(lsn))
+        Ok(Some(Lsn(lsn)))
+    }
+
+    /// Waits until a record of `len` bytes fits. Another thread may take the room.
+    pub fn wait_for_room(&self, len: usize) -> Result<()> {
+        let needed = needed(len)?;
+        let mut queue = lock(&self.shared.queue);
+        loop {
+            if let Some(kind) = queue.failed {
+                return Err(Error::Failed(kind));
+            }
+            if queue.has_room(needed) {
+                return Ok(());
+            }
+            queue = wait(&self.shared.progress, queue);
+        }
     }
 
     /// Waits until the record at `lsn`, and all before it, are durable.

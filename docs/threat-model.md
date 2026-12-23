@@ -2,7 +2,7 @@
 
 **English** · [Português](threat-model.pt-BR.md)
 
-Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL (D7 and D8) are implemented. The decisions cited (D1 to D16) are in [design.md](design.md).
+Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL and the storage are implemented, except for the [parts still missing](design.md#storage-parts-still-missing). The decisions cited (D1 to D16) are in [design.md](design.md).
 
 ## What we protect
 

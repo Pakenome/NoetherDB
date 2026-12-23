@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. Só o WAL (D7, D8 e a interface de disco de D16) está implementado.
+Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam).
 
 O shannon é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -49,7 +49,9 @@ As dependências seguem um só sentido. O storage não conhece rede nem usuário
 
 Cada página leva tipo, identificador, LSN da última alteração e CRC32. O identificador detecta página gravada no lugar errado.
 
-Um valor em overflow nunca é alterado no lugar: um novo valor usa páginas novas. Cada página de overflow guarda a identificação da escrita que a criou. Se a leitura encontrar uma identificação diferente da esperada, ela recomeça, então nunca mistura partes de dois valores.
+Um valor em overflow nunca é alterado no lugar: um novo valor usa páginas novas. Cada página de overflow guarda a identificação da escrita que a criou. A primeira lista as outras. Para não se repetir depois de reiniciar, cada identificação combina um número aleatório de 64 bits, sorteado ao abrir o banco, com um contador. Se a leitura encontrar uma identificação diferente da esperada, ela recomeça, então nunca mistura partes de dois valores.
+
+Páginas de bitmap registram quais páginas estão em uso. Só operações que adicionam ou liberam páginas passam por elas, uma por vez, em um trecho curto e sem I/O.
 
 ### D2. Uma árvore por namespace
 
@@ -73,7 +75,7 @@ Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do 
 ### D5. Consistência
 
 - `get`, `put` e `delete` são atômicos e linearizáveis por chave.
-- **Leitura só de dado durável.** Se a folha lida tem uma alteração que ainda espera o `fsync`, a resposta espera junto. Isso vale também para "não encontrado" e para cada folha de um scan.
+- **Leitura só de dado durável.** Se a folha lida tem uma alteração que ainda espera o `fsync`, a resposta espera junto. As páginas acima da folha também contam, porque a remoção de uma folha só altera elas. Isso vale também para "não encontrado" e para cada folha de um scan.
   - **Motivo:** ninguém age com base em um dado que sumiria em uma queda.
   - **Custo:** o p99 de leitura pode subir em páginas muito escritas. Será medido.
 - `range_scan` **não é um snapshot**. Cada folha é lida de forma consistente, mas escritas concorrentes podem aparecer em uma parte do resultado e não em outra. Uma chave que existe durante todo o scan, dentro do intervalo e do `limit`, aparece exatamente uma vez.
@@ -82,7 +84,7 @@ Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do 
 ### D6. WAL somente com redo
 
 - **Decisão:** toda alteração entra no WAL antes de chegar ao arquivo de dados. Cada operação gera um único registro, mesmo quando divide várias páginas. O registro vale inteiro ou não vale.
-- **Motivo:** sem transações de várias operações, não há o que desfazer. A recuperação só reaplica registros, comparando o LSN de cada página.
+- **Motivo:** sem transações de várias operações, não há o que desfazer. O registro traz os bytes que mudaram em cada página e o LSN anterior dela. Assim, a recuperação não precisa conhecer a árvore e recusa um registro que não combina com a página.
 - **Páginas parciais:** uma queda pode deixar uma página de 4 KiB escrita pela metade. Por isso, a primeira alteração de cada página depois do **início** de um checkpoint (D9) grava a página inteira no WAL. Essa verificação é refeita ao reservar a posição no log, para que um checkpoint iniciado no mesmo instante não seja ignorado.
 
 ### D7. Confirmação só depois do fsync, em lote
@@ -106,7 +108,7 @@ Recuperação:
 - **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
 - **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
 - **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo.
-- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage precisa verificar que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar.
+- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
 - **Depois de um `fsync` com falha:** o último lote pode existir só no cache do sistema. A recuperação o grava de novo antes de aceitar escritas.
@@ -117,7 +119,7 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 
 - **Início:** o checkpoint registra a posição atual do WAL, chamada ponto de redo.
 - **Durante:** as páginas que já estavam alteradas nesse ponto são gravadas aos poucos, com ritmo limitado. Uma página só vai para o disco depois que o WAL está durável até o LSN dela.
-- **Fim:** após o `fsync` do arquivo de dados, o ponto de redo é gravado de forma durável. Só então os segmentos anteriores a ele podem ser apagados. A recuperação sempre começa no último checkpoint **concluído**.
+- **Fim:** após o `fsync` do arquivo de dados, o ponto de redo é gravado de forma durável, em um de dois slots alternados do arquivo de controle. Só então os segmentos anteriores a ele podem ser apagados. A recuperação sempre começa no último checkpoint **concluído**.
 - **Motivo:** gravar tudo de uma vez cria picos de latência.
 
 Limites de espaço:
@@ -127,6 +129,13 @@ Limites de espaço:
 - Cada namespace pode ter uma cota de bytes.
 
 Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas, mas pode desperdiçar espaço após muitos `delete`.
+
+#### Partes do storage que ainda faltam
+
+- A reserva de espaço livre e o `DISK_FULL`. Hoje, um disco cheio para o banco para todos, inclusive leituras, sem perder dados confirmados. Ele só volta depois que alguém libera espaço fora dele. Isso precisa ser resolvido antes de o servidor aceitar usuários.
+- Desacelerar as escritas perto do limite do WAL. Hoje, elas só param no limite, até o checkpoint terminar.
+- Cotas e remoção de namespaces.
+- Esperar a durabilidade sem prender a thread (D10).
 
 ### D10. Tokio na rede, threads próprias no storage
 
@@ -203,7 +212,7 @@ Permissões:
 
 ### D15. `unsafe` restrito
 
-- `shannon-wal`, `shannon-server` e `shannon-bench` proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Só `shannon-storage` pode usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
+- Todos os crates proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Se uma medição um dia justificar, só `shannon-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
 
 ### D16. Partes substituíveis para teste
 

@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL (D7 e D8) estão implementadas. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL e do storage estão implementadas, exceto as [partes que ainda faltam](design.pt-BR.md#partes-do-storage-que-ainda-faltam). As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
 
 ## O que protegemos
 
