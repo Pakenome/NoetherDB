@@ -2,7 +2,7 @@
 
 **English** · [Português](threat-model.pt-BR.md)
 
-Status: **proposal under review**. The defenses below are phase 1 requirements and are not implemented yet. The decisions cited (D1 to D16) are in [design.md](design.md).
+Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL (D7 and D8) are implemented. The decisions cited (D1 to D16) are in [design.md](design.md).
 
 ## What we protect
 
@@ -53,7 +53,7 @@ Key names are treated as sensitive data, just like values.
 | Abusive scan | Required `limit`, with a maximum (D11) | Many valid scans still consume I/O |
 | Leak through logs | Sensitive types without `Debug`; metadata only (D14) | Sizes and times reveal usage patterns |
 | Secret left in memory | `zeroize` (D14) | Swap, dumps, and copies made by the operating system |
-| Accidental disk corruption | CRC32 on pages and WAL; refusal to start (D1, D8) | Cases CRC32 does not detect; corruption in the last WAL batch loses that batch, with a warning |
+| Accidental disk corruption | CRC32 on pages and WAL; refusal to start (D1, D8) | Cases CRC32 does not detect; corruption in the last WAL batch loses that batch, or the last ones if all their headers are damaged, with a warning; a deleted end of the WAL may go unnoticed (D8) |
 | Vulnerable dependency | `Cargo.lock`, `cargo audit`, `cargo deny` | Flaw not yet disclosed |
 
 CRC32 detects **accidents**, not attacks. Anyone who can write to the file can also recompute the checksum.
