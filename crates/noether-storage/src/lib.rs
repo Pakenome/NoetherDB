@@ -1,0 +1,40 @@
+//! B+ tree on 4 KiB pages, stored in a file, with a page cache.
+//!
+//! Each namespace has its own tree. Every change goes to the log before the data
+//! file, and is acknowledged only when it is durable. The reasons behind the
+//! structure are in `docs/design.md` (D1 to D9).
+//!
+//! Keys and values are user data. Nothing in this crate prints or logs them.
+
+/// Compiles the examples of the READMEs with the tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+#[doc = include_str!("../../../README.pt-BR.md")]
+mod readme {}
+
+mod alloc;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../noether-wal/tests/common/mod.rs"]
+mod common;
+mod control;
+mod db;
+mod error;
+mod page;
+mod pager;
+mod record;
+mod space;
+mod tree;
+
+pub use db::{Db, Namespace, Options, Report};
+pub use error::{Error, Result};
+pub use tree::Scan;
+
+/// Largest key, in bytes. Keys cannot be empty.
+pub const MAX_KEY: usize = 512;
+/// Largest value, in bytes.
+pub const MAX_VALUE: usize = 64 << 10;
+/// Largest number of items a scan can ask for.
+pub const MAX_SCAN: usize = 1000;
+/// Largest namespace name, in bytes. Names cannot be empty.
+pub const MAX_NAME: usize = 255;

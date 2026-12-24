@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Pakenome/ShannonDB"
+repository = "https://github.com/Pakenome/NoetherDB"
 publish = false
 
 [workspace.lints.rust]
@@ -20,5 +20,7 @@ undocumented_unsafe_blocks = "deny"
 crc32fast = "1"
 fs4 = "0.13"
 getrandom = "0.4"
+hdrhistogram = { version = "7", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
-shannon-wal = { path = "crates/shannon-wal", version = "0.0.0" }
+noether-storage = { path = "crates/noether-storage", version = "0.0.0" }
+noether-wal = { path = "crates/noether-wal", version = "0.0.0" }

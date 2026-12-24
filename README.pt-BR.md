@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Logo do ShannonDB" width="200">
+  <img src="assets/logo.svg" alt="Logo do NoetherDB" width="200">
 </p>
 
-<h1 align="center">ShannonDB</h1>
+<h1 align="center">NoetherDB</h1>
 
 <p align="center">Banco key-value ordenado em Rust, focado em latência p99 baixa e segurança desde o início.</p>
 
-<p align="center"><a href="https://github.com/Pakenome/ShannonDB/actions/workflows/ci.yml"><img src="https://github.com/Pakenome/ShannonDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="Estado do CI"></a></p>
+<p align="center"><a href="https://github.com/Pakenome/NoetherDB/actions/workflows/ci.yml"><img src="https://github.com/Pakenome/NoetherDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="Estado do CI"></a></p>
 
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
@@ -29,12 +29,12 @@ Ele não está no crates.io. Adicione a partir deste repositório:
 
 ```toml
 [dependencies]
-shannon-storage = { git = "https://github.com/Pakenome/ShannonDB" }
+noether-storage = { git = "https://github.com/Pakenome/NoetherDB" }
 ```
 
 ```rust,no_run
 use std::ops::Bound;
-use shannon_storage::{Db, Options, Result};
+use noether_storage::{Db, Options, Result};
 
 fn main() -> Result<()> {
     let db = Db::open("my-data", Options::default())?;
@@ -77,10 +77,10 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 
 | Crate | Papel | Estado |
 | --- | --- | --- |
-| `shannon-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
-| `shannon-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
-| `shannon-server` | Protocolo TCP binário e TLS via rustls | Planejado |
-| `shannon-bench` | Gerador de carga em taxa constante | Planejado |
+| `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
+| `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
+| `noether-server` | Protocolo TCP binário e TLS via rustls | Planejado |
+| `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
 
 ## Licença
 

@@ -15,6 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -88,6 +94,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -98,6 +114,37 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "noether-bench"
+version = "0.0.0"
+dependencies = [
+ "hdrhistogram",
+ "noether-storage",
+]
+
+[[package]]
+name = "noether-server"
+version = "0.0.0"
+
+[[package]]
+name = "noether-storage"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "getrandom",
+ "noether-wal",
+ "proptest",
+]
+
+[[package]]
+name = "noether-wal"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "fs4",
+ "proptest",
+]
 
 [[package]]
 name = "num-traits"
@@ -172,33 +219,6 @@ dependencies = [
  "libc",
  "linux-raw-sys",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "shannon-bench"
-version = "0.0.0"
-
-[[package]]
-name = "shannon-server"
-version = "0.0.0"
-
-[[package]]
-name = "shannon-storage"
-version = "0.0.0"
-dependencies = [
- "crc32fast",
- "getrandom",
- "proptest",
- "shannon-wal",
-]
-
-[[package]]
-name = "shannon-wal"
-version = "0.0.0"
-dependencies = [
- "crc32fast",
- "fs4",
- "proptest",
 ]
 
 [[package]]

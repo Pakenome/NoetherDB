@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="ShannonDB logo" width="200">
+  <img src="assets/logo.svg" alt="NoetherDB logo" width="200">
 </p>
 
-<h1 align="center">ShannonDB</h1>
+<h1 align="center">NoetherDB</h1>
 
 <p align="center">Ordered key-value database in Rust, focused on low p99 latency and security from the start.</p>
 
-<p align="center"><a href="https://github.com/Pakenome/ShannonDB/actions/workflows/ci.yml"><img src="https://github.com/Pakenome/ShannonDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a></p>
+<p align="center"><a href="https://github.com/Pakenome/NoetherDB/actions/workflows/ci.yml"><img src="https://github.com/Pakenome/NoetherDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a></p>
 
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
@@ -29,12 +29,12 @@ It is not on crates.io. Add it from this repository:
 
 ```toml
 [dependencies]
-shannon-storage = { git = "https://github.com/Pakenome/ShannonDB" }
+noether-storage = { git = "https://github.com/Pakenome/NoetherDB" }
 ```
 
 ```rust,no_run
 use std::ops::Bound;
-use shannon_storage::{Db, Options, Result};
+use noether_storage::{Db, Options, Result};
 
 fn main() -> Result<()> {
     let db = Db::open("my-data", Options::default())?;
@@ -77,10 +77,10 @@ A key has up to 512 bytes and a value up to 64 KiB. By default, the database kee
 
 | Crate | Role | State |
 | --- | --- | --- |
-| `shannon-storage` | File-backed paged B+ tree with a page cache | Implemented, with [parts missing](docs/design.md#storage-parts-still-missing) |
-| `shannon-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
-| `shannon-server` | Binary TCP protocol and TLS via rustls | Planned |
-| `shannon-bench` | Constant-rate load generator | Planned |
+| `noether-storage` | File-backed paged B+ tree with a page cache | Implemented, with [parts missing](docs/design.md#storage-parts-still-missing) |
+| `noether-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
+| `noether-server` | Binary TCP protocol and TLS via rustls | Planned |
+| `noether-bench` | Constant-rate load generator | Measures the storage; over the network is planned |
 
 ## License
 

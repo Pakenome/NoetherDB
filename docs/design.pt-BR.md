@@ -1,10 +1,10 @@
-# Design do ShannonDB
+# Design do NoetherDB
 
 [English](design.md) · **Português**
 
 Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam).
 
-O ShannonDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
+O NoetherDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
 ## Escopo da fase 1
 
@@ -30,11 +30,11 @@ Fora do escopo: SQL, replicação, transações com várias operações, criptog
 ## Visão geral
 
 ```text
-cliente ──TCP/TLS──> shannon-server ──> shannon-storage ──> shannon-wal
+cliente ──TCP/TLS──> noether-server ──> noether-storage ──> noether-wal
                      protocolo,         B+ tree, cache,     log, CRC32,
                      autenticação,      checkpoint,         fsync em lote
                      autorização        recuperação
-shannon-bench ─────> (gera carga pela rede, como um cliente comum)
+noether-bench ─────> (gera carga pela rede, como um cliente comum)
 ```
 
 As dependências seguem um só sentido. O storage não conhece rede nem usuários, e o WAL não conhece a árvore.
@@ -99,7 +99,7 @@ Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do 
 Formato do log:
 
 - O WAL é dividido em segmentos numerados, que não são reutilizados.
-- Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do cabeçalho e dos registros. O layout exato está em `crates/shannon-wal/src/format.rs`.
+- Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do cabeçalho e dos registros. O layout exato está em `crates/noether-wal/src/format.rs`.
 - Um registro tem até 1 MiB e um lote, até 4 MiB. Quando o próximo lote está cheio, novas escritas esperam.
 
 Recuperação:
@@ -130,10 +130,11 @@ Limites de espaço:
   - **metade dela,** todo `put` devolve `DISK_FULL`;
   - **um quarto dela,** o `delete` também, porque ele também escreve no WAL. O último quarto é para as escritas que já estão a caminho.
 - Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
+- Uma thread pergunta o espaço livre ao sistema, porque isso pode levar milissegundos. Uma escrita só pergunta quando a última resposta está velha demais ou a recusaria.
 - Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB, então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
 - **O arquivo cresce antes de as páginas novas serem usadas**, com zeros de verdade. Assim, um checkpoint nunca precisa de mais espaço, e a falta dele durante o crescimento só recusa aquela escrita. A exceção é uma queda que perde o crescimento: o banco só abre quando houver espaço para repeti-lo.
   - **Custo:** cada página nova é gravada duas vezes, e uma escrita a cada 64 páginas novas espera por 256 KiB.
-- **Limite:** se outros programas usarem toda a reserva entre duas checagens (até 100 ms), uma escrita no WAL pode falhar. Isso para o banco, inclusive leituras, até ele ser reaberto. Dados confirmados não se perdem. Sistemas de arquivos que copiam ao escrever, como Btrfs e ZFS, ou que comprimem, também podem precisar de espaço para regravar uma página.
+- **Limite:** se outros programas usarem toda a reserva entre duas checagens (a cada 100 ms, ou 500 ms no pior caso), uma escrita no WAL pode falhar. Isso para o banco, inclusive leituras, até ele ser reaberto. Dados confirmados não se perdem. Sistemas de arquivos que copiam ao escrever, como Btrfs e ZFS, ou que comprimem, também podem precisar de espaço para regravar uma página.
 - Cada namespace pode ter uma cota de bytes.
 
 Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas, mas pode desperdiçar espaço após muitos `delete`.
@@ -219,7 +220,7 @@ Permissões:
 
 ### D15. `unsafe` restrito
 
-- Todos os crates proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Se uma medição um dia justificar, só `shannon-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
+- Todos os crates proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Se uma medição um dia justificar, só `noether-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
 
 ### D16. Partes substituíveis para teste
 
@@ -233,7 +234,7 @@ Permissões:
 - Testes de autorização confirmam a negação para cada operação.
 - Testes com entradas maliciosas e `cargo-fuzz` cobrem o parser do protocolo.
 - `criterion` mede as operações isoladas.
-- `shannon-bench` gera carga em taxa constante e conta a latência a partir do horário **planejado** de envio. Assim, uma pausa do servidor aparece no resultado em vez de reduzir a carga. Reporta p50, p99 e p99.9.
+- `noether-bench` gera carga em taxa constante e conta a latência a partir do horário **planejado** de envio. Assim, uma pausa do servidor aparece no resultado em vez de reduzir a carga. Reporta p50, p99 e p99.9. Enquanto o servidor não existe, ele mede o storage direto, no mesmo processo.
 
 Nenhum número de desempenho será publicado sem medição reproduzível.
 
