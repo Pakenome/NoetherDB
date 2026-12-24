@@ -1,4 +1,4 @@
-# Modelo de ameaças do ShannonDB
+# Modelo de ameaças do NoetherDB
 
 [English](threat-model.md) · **Português**
 

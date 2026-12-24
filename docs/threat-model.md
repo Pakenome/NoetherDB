@@ -1,4 +1,4 @@
-# ShannonDB threat model
+# NoetherDB threat model
 
 **English** · [Português](threat-model.pt-BR.md)
 

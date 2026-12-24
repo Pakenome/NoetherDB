@@ -1,10 +1,10 @@
-# ShannonDB design
+# NoetherDB design
 
 **English** · [Português](design.pt-BR.md)
 
 Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing).
 
-ShannonDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
+NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
 ## Phase 1 scope
 
@@ -30,11 +30,11 @@ Out of scope: SQL, replication, multi-operation transactions, encryption at rest
 ## Overview
 
 ```text
-client ──TCP/TLS──> shannon-server ──> shannon-storage ──> shannon-wal
+client ──TCP/TLS──> noether-server ──> noether-storage ──> noether-wal
                     protocol,          B+ tree, cache,     log, CRC32,
                     authentication,    checkpoint,         batched fsync
                     authorization      recovery
-shannon-bench ────> (generates load over the network, like any client)
+noether-bench ────> (generates load over the network, like any client)
 ```
 
 Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree.
@@ -99,7 +99,7 @@ There is no global tree lock. Two shared points remain: the cache table, which i
 Log format:
 
 - The WAL is split into numbered segments, which are never reused.
-- Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the header and records. The exact layout is in `crates/shannon-wal/src/format.rs`.
+- Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the header and records. The exact layout is in `crates/noether-wal/src/format.rs`.
 - A record holds up to 1 MiB and a batch up to 4 MiB. When the next batch is full, new writes wait.
 
 Recovery:
@@ -130,10 +130,11 @@ Space limits:
   - **half of it,** every `put` returns `DISK_FULL`;
   - **a quarter of it,** `delete` does too, because it also writes to the WAL. The last quarter is for writes already on their way.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
+- A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
 - Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB, so with many of them at once, refusals can start a little earlier.
 - **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
   - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
-- **Limit:** if other programs use up the whole reserve between two checks (up to 100 ms), a write to the WAL can fail. That stops the database, reads included, until it is reopened. Acknowledged data is not lost. File systems that copy on write, such as Btrfs and ZFS, or that compress, can also need space to overwrite a page.
+- **Limit:** if other programs use up the whole reserve between two checks (every 100 ms, or 500 ms at worst), a write to the WAL can fail. That stops the database, reads included, until it is reopened. Acknowledged data is not lost. File systems that copy on write, such as Btrfs and ZFS, or that compress, can also need space to overwrite a page.
 - Each namespace can have a byte quota.
 
 A leaf is freed only when it becomes empty. This is simpler than merging pages, but it can waste space after many `delete` operations.
@@ -219,7 +220,7 @@ Permissions:
 
 ### D15. Restricted `unsafe`
 
-- Every crate forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. If a measurement ever justifies it, only `shannon-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
+- Every crate forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. If a measurement ever justifies it, only `noether-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
 
 ### D16. Replaceable parts for testing
 
@@ -233,7 +234,7 @@ Permissions:
 - Authorization tests confirm denial for every operation.
 - Malicious input tests and `cargo-fuzz` cover the protocol parser.
 - `criterion` measures operations in isolation.
-- `shannon-bench` generates load at a constant rate and counts latency from the **scheduled** send time. A server pause therefore shows up in the result instead of reducing the load. It reports p50, p99, and p99.9.
+- `noether-bench` generates load at a constant rate and counts latency from the **scheduled** send time. A server pause therefore shows up in the result instead of reducing the load. It reports p50, p99, and p99.9. Until the server exists, it measures the storage directly, in the same process.
 
 No performance number will be published without a reproducible measurement.
 

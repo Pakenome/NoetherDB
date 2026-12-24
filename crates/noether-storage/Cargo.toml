@@ -1,0 +1,24 @@
+[package]
+name = "noether-storage"
+description = "File-backed paged B+ tree with a page cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+getrandom.workspace = true
+noether-wal.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
