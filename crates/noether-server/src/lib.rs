@@ -10,6 +10,7 @@ mod access;
 mod connection;
 mod input;
 mod login;
+mod pools;
 mod server;
 mod users;
 mod work;

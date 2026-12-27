@@ -37,6 +37,10 @@ pub struct Settings {
     pub threads: usize,
     /// Requests that wait for a thread. More are refused as busy.
     pub queue: usize,
+    /// Requests of a user in progress at once, in all their connections: in the queue, in
+    /// a thread, waiting for the disk, or with the answer still to be sent. More are
+    /// refused as busy. Without login there are no users, so this does not apply.
+    pub requests_per_user: usize,
     /// Memory for requests in progress and answers not sent yet, in bytes. Requests
     /// that could go over it are refused as busy.
     pub memory: usize,
@@ -67,6 +71,7 @@ impl Default for Settings {
             requests_per_connection: 32,
             threads: 64,
             queue: 1024,
+            requests_per_user: 256,
             memory: 256 << 20,
             logins: 4,
             logins_per_ip: 2,
@@ -101,6 +106,7 @@ impl Settings {
             (self.requests_per_connection, "requests_per_connection"),
             (self.threads, "threads"),
             (self.queue, "queue"),
+            (self.requests_per_user, "requests_per_user"),
             (self.logins, "logins"),
             (self.logins_per_ip, "logins_per_ip"),
             (self.login_queue, "login_queue"),
