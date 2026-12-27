@@ -150,10 +150,14 @@ fn open(data: &Memory, log: &Memory) -> Db<Memory> {
     Db::open_in(data.clone(), log.clone(), options).unwrap()
 }
 
-/// Each namespace has its own tree, so a change in `app` does not hold back `other`.
 fn start(settings: Settings) -> Running {
     let (data, log) = <(Memory, Memory)>::default();
     let db = open(&data, &log);
+    start_with(settings, data, log, db)
+}
+
+/// Each namespace has its own tree, so a change in `app` does not hold back `other`.
+fn start_with(settings: Settings, data: Memory, log: Memory, db: Db<Memory>) -> Running {
     for name in [&b"app"[..], b"other"] {
         let space = db.create_namespace(name).unwrap();
         space.put(b"old", b"1").unwrap();
@@ -256,6 +260,7 @@ impl Drop for Running {
         // So that a test that fails does not hang.
         if thread::panicking() {
             self.release(false);
+            self.data.0.gate.set(false, false);
         }
     }
 }
@@ -457,6 +462,64 @@ fn waiting_reads_keep_their_memory() {
     client.expect_all(2..=4, &Response::Value(b"1"));
     drop(client);
     server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// Close to the limit of the log, and with a checkpoint that does not end, writes get
+/// no answer, although they are durable. They hold no thread, so reads go on.
+#[test]
+fn writes_held_back_near_the_log_limit_leave_the_threads_free() {
+    const LOG: usize = 4 << 20;
+    let (data, log) = <(Memory, Memory)>::default();
+    let mut options = Options::default();
+    options.cache_pages = 4096;
+    options.max_log_size = LOG as u64;
+    // Longer than any test, so only the checkpoint ends it.
+    options.max_write_delay = Duration::from_secs(60 * 60);
+    let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+    let log_size = {
+        let log = log.clone();
+        move || {
+            let files = lock(&log.0.files);
+            let segments = files.iter().filter(|(name, _)| name.ends_with(".wal"));
+            segments
+                .map(|(_, file)| lock(&file.bytes).len())
+                .sum::<usize>()
+        }
+    };
+    let mut server = start_with(Settings::default(), data, log, db);
+    server.data.0.gate.set(true, false);
+    {
+        let db = Arc::clone(server.db.as_ref().unwrap());
+        let app = db.namespace(b"app").unwrap().unwrap();
+        // The answers to these do not matter.
+        while log_size() < LOG / 100 * 85 {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+        }
+    }
+    let mut idle = server.connect();
+    for id in 1..=WRITES {
+        // Changes nothing, so it is already durable when a thread gets to it.
+        let (namespace, key) = (&b"other"[..], &b"missing"[..]);
+        idle.send(id, Request::Delete { namespace, key });
+    }
+    idle.expect_silence();
+    let (mut writer, mut reader) = (server.connect(), server.connect());
+    writer.send_puts(1..=WRITES);
+    server.wait_until_applied(1..=WRITES);
+    for id in 1..=WRITES {
+        // Depends on a write that is durable, but not answered.
+        reader.send_get(id, b"app", &id.to_be_bytes());
+    }
+    reader.expect_all(1..=WRITES, &Response::Value(b"new"));
+    writer.expect_silence();
+    idle.expect_silence();
+    server.data.0.gate.set(false, false);
+    writer.expect_all(1..=WRITES, &Response::Done);
+    idle.expect_all(1..=WRITES, &Response::Done);
+    drop((idle, writer, reader));
+    server.stop(true).join().unwrap().close().unwrap();
+    check_writes(&server);
 }
 
 /// Many clients, a disk that starts to fail at any moment, and a stop. Each request

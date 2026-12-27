@@ -9,6 +9,7 @@ use std::time::Duration;
 use noether_wal::{Dir, Discarded, LogFile, Lsn, StdDir, Wal};
 
 use crate::alloc::{self, Allocator};
+use crate::brake::{self, Brake, Hold};
 use crate::control::{self, State};
 use crate::error::{Error, Result, corrupt};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
@@ -24,6 +25,7 @@ const CATALOG: PageId = 1;
 /// An operation can need dozens of pages in the cache at once.
 const MIN_CACHE_PAGES: usize = 256;
 const MIN_LOG_SIZE: u64 = 1 << 20;
+const MAX_WRITE_DELAY: Duration = Duration::from_secs(60 * 60);
 /// A quarter of it has to fit the batches of the log already on their way.
 const MIN_RESERVE: u64 = 64 << 20;
 /// Most bytes that a write adds to the log, give or take.
@@ -41,6 +43,10 @@ pub struct Options {
     /// Size of the log at which writes wait for a checkpoint. A checkpoint starts
     /// at half of it. The log can pass it by a few batches.
     pub max_log_size: u64,
+    /// Longest time that the confirmation of a write is held back, when the log is at
+    /// its largest size. It is zero until three quarters of that size, and grows
+    /// slowly from there. A checkpoint that finishes can end it earlier. Up to one hour.
+    pub max_write_delay: Duration,
     /// Free space to keep on the disks of the data and the log. Below it, the data
     /// file stops growing. Writes that need no new page go on until half of it, and
     /// removals until a quarter.
@@ -52,6 +58,7 @@ impl Default for Options {
         Options {
             cache_pages: 64 << 10,
             max_log_size: 1 << 30,
+            max_write_delay: Duration::from_millis(100),
             reserve: 256 << 20,
         }
     }
@@ -88,6 +95,8 @@ struct Core<D: Dir> {
     creation: Mutex<()>,
     signal: Mutex<Signal>,
     changed: Condvar,
+    /// Apart, so that a write on its way does not keep the rest.
+    brake: Arc<Brake>,
     max_log_size: u64,
     reserve: u64,
 }
@@ -115,39 +124,59 @@ pub struct Pending<'a, T, D: Dir = StdDir> {
     core: &'a Core<D>,
     value: T,
     lsn: u64,
+    /// Only for writes, while the log is close to its limit.
+    hold: Option<Hold>,
 }
 
 impl<'a, T, D: Dir> Pending<'a, T, D> {
-    /// Whether [`Pending::wait`] would return at once.
+    /// Whether a crash can no longer undo what the result depends on.
     pub fn is_durable(&self) -> bool {
         self.core.pager.wal.is_durable(Lsn(self.lsn))
     }
 
-    /// Blocks until the result is durable.
+    /// Whether [`Pending::wait`] would return at once. A write that is already durable
+    /// can still be held back: see [`Options::max_write_delay`].
+    pub fn is_ready(&self) -> bool {
+        self.is_durable() && self.hold.is_none_or(|hold| self.core.brake.is_over(hold))
+    }
+
+    /// Blocks until the result is durable and not held back.
     pub fn wait(self) -> Result<T> {
-        let Pager { wal, health, .. } = &self.core.pager;
-        let durable = wal.wait_durable(Lsn(self.lsn));
-        durable.map_err(|e| health.note(e.into()))?;
+        let Core { pager, brake, .. } = self.core;
+        if let Err(e) = pager.wal.wait_durable(Lsn(self.lsn)) {
+            let e = pager.health.note(e.into());
+            brake.release();
+            return Err(e);
+        }
+        if let Some(hold) = self.hold {
+            brake.wait(hold);
+        }
         Ok(self.value)
     }
 
-    /// Calls `done` once the result is durable, or with the error if that fails,
-    /// without blocking.
+    /// Calls `done` once the result is durable and not held back, or with the error if
+    /// that fails, without blocking.
     ///
     /// `done` is always called exactly once, even if the database is closed or dropped
-    /// meanwhile. It runs here if the answer is already known, and otherwise on the
-    /// thread that writes the log. So it must be quick, because every write waits for
-    /// it, and must not use the database or drop it.
+    /// meanwhile. It runs here if the answer is already known, and otherwise on a thread
+    /// of the database. So it must be quick, because every write waits for it, and must
+    /// not use the database or drop it.
     pub fn then(self, done: impl FnOnce(Result<T>) + Send + 'static)
     where
         T: Send + 'static,
     {
         let Pager { wal, health, .. } = &self.core.pager;
-        let (health, value) = (Arc::clone(health), self.value);
-        wal.on_durable(Lsn(self.lsn), move |durable| {
-            // Before anyone hears of the failure, the database is already stopped.
-            let durable = durable.map_err(|e| health.note(e.into()));
-            done(durable.map(|()| value));
+        let (health, brake) = (Arc::clone(health), Arc::clone(&self.core.brake));
+        let (value, hold) = (self.value, self.hold);
+        wal.on_durable(Lsn(self.lsn), move |durable| match (durable, hold) {
+            (Ok(()), Some(hold)) => brake.then(hold, move || done(Ok(value))),
+            (Ok(()), None) => done(Ok(value)),
+            (Err(e), _) => {
+                // Before anyone hears of the failure, the database is already stopped.
+                let e = health.note(e.into());
+                brake.release();
+                done(Err(e));
+            }
         });
     }
 
@@ -157,6 +186,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
             core: self.core,
             value: change(self.value),
             lsn: self.lsn,
+            hold: self.hold,
         }
     }
 }
@@ -182,6 +212,9 @@ impl<D: Dir> Db<D> {
         }
         if options.max_log_size < MIN_LOG_SIZE {
             return Err(Error::InvalidOption("max_log_size is too small"));
+        }
+        if options.max_write_delay.is_zero() || options.max_write_delay > MAX_WRITE_DELAY {
+            return Err(Error::InvalidOption("max_write_delay is zero or too long"));
         }
         if options.reserve < MIN_RESERVE {
             return Err(Error::InvalidOption("reserve is too small"));
@@ -231,6 +264,7 @@ impl<D: Dir> Db<D> {
             creation: Mutex::new(()),
             signal: Mutex::new(Signal::default()),
             changed: Condvar::new(),
+            brake: Arc::new(Brake::new(options.max_log_size, options.max_write_delay)),
             max_log_size: options.max_log_size,
             reserve: options.reserve,
         });
@@ -241,6 +275,7 @@ impl<D: Dir> Db<D> {
         };
         db.spawn("noether-checkpoint", Core::run_checkpoints)?;
         db.spawn("noether-space", Core::watch_space)?;
+        db.spawn("noether-brake", |core| core.brake.run())?;
         Ok(db)
     }
 
@@ -343,6 +378,7 @@ impl<D: Dir> Db<D> {
     fn stop(&mut self) {
         lock(&self.core.signal).closing = true;
         self.core.changed.notify_all();
+        self.core.brake.close();
         for thread in self.threads.drain(..) {
             thread.thread().unpark();
             // A panic in a checkpoint was already recorded as a failure. Without the
@@ -384,7 +420,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
         }
         let _expected = self.core.make_room(self.core.reserve / 2)?;
         let lsn = self.core.tree(self.root).put(key, value)?;
-        self.core.pending(Ok(((), lsn)))
+        Ok(self.core.written(lsn))
     }
 
     /// Removes a key. Does not tell whether it existed.
@@ -397,7 +433,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
         check_key(key)?;
         let _expected = self.core.make_room(self.core.reserve / 4)?;
         let lsn = self.core.tree(self.root).delete(key)?;
-        self.core.pending(Ok(((), lsn)))
+        Ok(self.core.written(lsn))
     }
 
     /// Keys and values in a range, in byte order.
@@ -456,8 +492,22 @@ impl<D: Dir> Core<D> {
 
     fn pending<T>(&self, result: Result<(T, u64)>) -> Result<Pending<'_, T, D>> {
         let (value, lsn) = result?;
-        let core = self;
-        Ok(Pending { core, value, lsn })
+        Ok(Pending {
+            core: self,
+            value,
+            lsn,
+            hold: None,
+        })
+    }
+
+    /// For a write, which is held back if the log is close to its limit.
+    fn written(&self, lsn: u64) -> Pending<'_, (), D> {
+        Pending {
+            core: self,
+            value: (),
+            lsn,
+            hold: self.brake.hold(self.pager.wal.disk_size()),
+        }
     }
 
     /// Waits until the log can take one more write, leaving `floor` bytes free on
@@ -556,6 +606,16 @@ impl<D: Dir> Core<D> {
     }
 
     fn checkpoint(&self, closing: bool) -> Result<()> {
+        let result = self.make_checkpoint(closing);
+        match result {
+            Ok(()) => self.brake.check(self.pager.wal.disk_size()),
+            // Holding writes back would not help anymore.
+            Err(_) => self.brake.release(),
+        }
+        result
+    }
+
+    fn make_checkpoint(&self, closing: bool) -> Result<()> {
         let mut control = lock(&self.control);
         self.pager.check_health()?;
         let (redo, pages) = self.pager.start_checkpoint();
@@ -563,7 +623,7 @@ impl<D: Dir> Core<D> {
             for &(index, id) in burst {
                 self.pager.flush(index, id)?;
             }
-            let in_hurry = self.pager.wal.disk_size() > self.max_log_size / 4 * 3;
+            let in_hurry = self.pager.wal.disk_size() > brake::start(self.max_log_size);
             if !closing && !in_hurry && !lock(&self.signal).closing {
                 thread::sleep(Duration::from_millis(1));
             }
