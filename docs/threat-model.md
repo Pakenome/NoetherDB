@@ -42,7 +42,7 @@ Key names are treated as sensitive data, just like values.
 | Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake |
 | Malicious frame | Limits before allocation, parser without `unsafe`, fuzzing (D11, D15) | Flaws not yet found |
 | Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
-| Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can still delay logins, also by failing on purpose with the name of someone else |
+| Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can delay logins. By failing on purpose with the name of someone else, they can block the logins of that person while the attack lasts. To be rethought before accepting connections from outside |
 | One user fills the whole queue | Maximum queue share per user (D10) | Several accounts combined |
 | Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
 | Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
