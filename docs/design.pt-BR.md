@@ -58,13 +58,30 @@ Páginas de bitmap registram quais páginas estão em uso. Só operações que a
 - **Decisão:** cada namespace tem sua própria árvore. A página raiz de cada árvore não muda de lugar: quando a raiz se divide, o conteúdo desce para páginas novas.
 - **Motivo:** um scan não consegue atravessar para outro namespace, nem por erro de cálculo de prefixo. A raiz fixa dispensa um latch extra para o ponteiro da raiz.
 
+O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
+
+**A criação de um namespace** é um único registro do WAL, com a página raiz, o bitmap e o nome. Assim, uma queda deixa o namespace inteiro ou não deixa nada. O mesmo vale para toda operação que pega ou libera páginas, como divisões, raízes novas e valores grandes: as páginas e o que aponta para elas mudam no mesmo registro.
+
+- **Limite:** versões anteriores a essa regra usavam dois registros, e uma queda entre eles deixava uma página marcada como em uso para sempre. O `verify` conta essas páginas em `leaked`. Elas só desperdiçam espaço, 4 KiB cada. O banco não as recupera, porque saber que nada aponta para uma página exige ler todas as árvores, e fazer isso a cada abertura a deixaria lenta.
+
+**A remoção de um namespace** tem duas partes:
+
+1. O catálogo ganha uma entrada para a árvore removida, com uma chave maior que qualquer nome, e depois perde o nome. A remoção é confirmada quando as duas mudanças estão duráveis. Depois de uma queda entre elas, o banco encontra as duas ao abrir, descarta a entrada, e o namespace continua inteiro.
+2. Uma thread libera as páginas, uma folha por vez. Depois de cada passo, o que resta é uma árvore válida, então uma queda não perde páginas. O último passo libera a raiz e remove a entrada, em um único registro do WAL. Ao reabrir, ela continua de onde parou. Se o catálogo estiver danificado, o banco abre, mas não libera nada.
+
+- **Quem estava usando:** a remoção espera as operações em andamento no namespace. As seguintes, por uma referência antiga, recebem `NamespaceRemoved`, mas só quando a remoção está durável (D5). Uma escrita anterior à remoção ainda recebe o próprio resultado.
+- **Lista de namespaces:** em ordem de bytes, com limite e continuação, como o `range_scan`, e com a mesma consistência (D5). Ela não traz os removidos. O storage devolve todos os nomes, então esconder os internos é papel do servidor.
+- **Mesmo nome:** ele pode ser criado de novo na hora, com outra árvore, e começa vazio. Referências antigas não chegam a ele.
+- **Motivo:** a remoção não depende do tamanho do namespace, e nenhuma operação vê uma página que já é de outro. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
+- **Custo:** o espaço volta aos poucos, e só dentro do arquivo de dados, que não encolhe.
+
 ### D3. Latches por página, sempre de cima para baixo
 
 - **Decisão:** latch coupling. A leitura usa latches compartilhados. A escrita desce com latches compartilhados e pega o exclusivo só na folha. Se a folha precisar ser dividida ou removida, a descida recomeça com latches exclusivos, liberando os ancestrais assim que ficam seguros.
 - **Motivo:** quase todas as escritas afetam só a folha, então a raiz não vira gargalo. A ordem única de aquisição evita deadlock.
 - **Regra:** nenhum latch de página é mantido durante leitura de disco, `fsync` ou `.await`. Se a página não está no cache, a operação solta os latches, carrega a página e recomeça a descida.
 
-Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do cache, dividida em partições, e a reserva de posição no WAL, que é uma seção crítica curta. Os dois serão medidos.
+Não há lock global da árvore. Restam três pontos compartilhados: a tabela do cache, dividida em partições; a reserva de posição no WAL, que é uma seção crítica curta; e um lock por namespace, que as operações compartilham e só a remoção dele pega com exclusividade. Eles serão medidos.
 
 ### D4. Scan sem ponteiros entre folhas
 
@@ -133,6 +150,8 @@ Limites de espaço:
   - **a reserva,** o arquivo de dados para de crescer. Um `put` que precisa de página nova devolve `DISK_FULL`, a não ser que um `delete` tenha liberado uma;
   - **metade dela,** todo `put` devolve `DISK_FULL`;
   - **um quarto dela,** o `delete` também, porque ele também escreve no WAL. O último quarto é para as escritas que já estão a caminho.
+- Remover um namespace funciona enquanto o `delete` funciona. Se o catálogo precisar de mais uma página para isso, o arquivo de dados pode crescer, até o mesmo quarto. Sem isso, um disco cheio poderia impedir a operação que mais libera espaço.
+- A liberação das páginas de um namespace removido segue os mesmos limites das escritas, espera o WAL a cada 32 passos e é desacelerada junto com elas. Assim, um namespace grande não enche o WAL de uma vez.
 - Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
 - Uma thread pergunta o espaço livre ao sistema, porque isso pode levar milissegundos. Uma escrita só pergunta quando a última resposta está velha demais ou a recusaria.
 - Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB até o registro entrar no log, e pelo tamanho real daí até ele ficar durável. Então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
@@ -145,7 +164,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 #### Partes do storage que ainda faltam
 
-- Cotas e remoção de namespaces.
+- Cotas de namespaces.
 
 #### Partes do servidor que ainda faltam
 
@@ -153,16 +172,15 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Remover um usuário.
-- Criar um namespace por comando. Hoje `--namespace` o cria quando o servidor inicia, então dar acesso a um novo exige iniciar e parar.
+- Remover um namespace por comando. Só a biblioteca pode, e ela não conhece os acessos: um namespace novo com o mesmo nome fica com os acessos dados ao antigo.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:
 
-- Da lista acima: TLS e remover um usuário.
+- Da lista acima: TLS.
 - Retirar um acesso, trocar uma senha e remover um usuário com o servidor ligado, valendo para as conexões já abertas.
-- Remover um usuário ou um namespace também remove os acessos dele, para que um novo com o mesmo nome não os herde.
-- Registrar quem criou cada usuário e quem trocou cada senha.
+- Remover um namespace também remove os acessos a ele, para que um novo com o mesmo nome não os herde.
+- Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
 
 ### D10. Tokio na rede, threads próprias no storage
@@ -267,14 +285,20 @@ Permissões:
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
 - Cada mudança traz o próprio número, e a contagem das mudanças fica em outro namespace interno: zero antes da primeira, e atualizada depois de cada uma.
 - As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
+- Ele também recusa mudanças que nenhum comando faz depois das anteriores, como remover o administrador, criar um usuário que já tem mudanças ou mudar um que foi removido. Nada é apagado antes de todas as mudanças serem aceitas. **Limite:** a criação dos usuários mais antigos não foi registrada, então, nos bancos deles, uma mudança para um nome que nunca existiu só é percebida se precisar de um usuário guardado.
 - Uma mudança a mais que a contagem é o que sobra de uma queda entre as duas gravações, também depois da primeira. Ela é aceita, e a contagem é corrigida antes de qualquer outra mudança. Até lá, a perda só dessa mudança não seria percebida.
 - **Limites:** o servidor não percebe
   - quem altera os arquivos de propósito, porque também pode alterar a contagem;
-  - um registro com outros direitos, se o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
+  - um registro com outros direitos, outro usuário ou outra ação, se ele ainda fizer sentido depois dos anteriores e o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
   - a volta do banco inteiro a um estado anterior, porque a contagem volta junto. Isso acontece com uma cópia antiga, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`. Se arquivos inteiros do log sumirem, pode não haver aviso.
 - **Versões de antes das permissões as ignoram.** Elas abrem o mesmo banco, e qualquer usuário que faça login pode ler e gravar tudo. Não use uma delas em um banco que depende das permissões.
 - **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
-- Criar um usuário e trocar uma senha não ficam registrados. Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
+- Criar um usuário, trocar uma senha e remover um usuário ficam registrados no mesmo lugar, sem a senha nem o hash, e antes de serem feitos. Assim, uma queda nunca deixa um deles sem registro. **Limite:** se um comando falhar ou for interrompido, o registro de uma criação ou de uma senha nova pode existir sem que a mudança tenha sido feita. Repetir o comando faz a mudança e deixa outro registro.
+- Remover um usuário vale a partir do registro: daí em diante, ele não pode fazer nada e não tem acesso. Se uma queda vier antes de o usuário ser apagado, a próxima abertura termina. Um novo usuário com o mesmo nome começa sem acesso, e criá-lo de novo não traz a senha antiga de volta. As mudanças do usuário removido continuam no registro.
+- Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
+- **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
+- Um servidor com permissões, mas de antes desses registros, se recusa a iniciar com um banco que os tenha. Os de antes das permissões o abrem e ignoram tudo, como dito acima.
+- Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 

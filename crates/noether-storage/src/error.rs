@@ -37,6 +37,9 @@ pub enum Error {
     InvalidName,
     /// There is already a namespace with this name.
     NamespaceExists,
+    /// The namespace was removed after this reference to it was obtained. There may be
+    /// a new one with the same name.
+    NamespaceRemoved,
     /// The option value is not allowed.
     InvalidOption(&'static str),
 }
@@ -62,6 +65,7 @@ impl fmt::Display for Error {
             Error::InvalidLimit => f.write_str("the scan limit is zero or too large"),
             Error::InvalidName => f.write_str("the namespace name is empty or too large"),
             Error::NamespaceExists => f.write_str("the namespace already exists"),
+            Error::NamespaceRemoved => f.write_str("the namespace was removed"),
             Error::InvalidOption(what) => write!(f, "invalid option: {what}"),
         }
     }

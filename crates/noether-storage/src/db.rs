@@ -1,8 +1,8 @@
-use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -12,8 +12,8 @@ use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
 use crate::control::{self, State};
 use crate::error::{Error, Result, corrupt};
-use crate::page::{Kind, PAGE_SIZE, Page, PageId};
-use crate::pager::{self, DATA, Pager, lock};
+use crate::page::{PAGE_SIZE, Page, PageId};
+use crate::pager::{DATA, Pager, lock};
 use crate::record::{self, Change};
 use crate::space::{self, Expected};
 use crate::tree::{Identities, Scan, Tree};
@@ -33,6 +33,13 @@ const WRITE_COST: u64 = 128 << 10;
 /// Pages that a checkpoint writes between pauses, so that it does not take the
 /// whole disk.
 const CHECKPOINT_BURST: usize = 32;
+/// Leaves of a removed namespace that are freed between waits for the log.
+const PURGE_BURST: usize = 32;
+/// Pause before trying again to free pages, after an error that can pass.
+const PURGE_PAUSE: Duration = Duration::from_millis(100);
+/// The key, in the catalog, of a tree whose namespace was removed: this, and then its
+/// root. It is longer than any name, so it can never be one.
+const REMOVED: [u8; MAX_NAME - 7] = [u8::MAX; MAX_NAME - 7];
 
 /// Settings of the database.
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +77,7 @@ impl Default for Options {
 pub struct Report {
     /// Keys in all namespaces.
     pub keys: u64,
-    /// Pages in use.
+    /// Pages in use. The ones of a removed namespace count until they are free.
     pub pages: u64,
     /// Pages marked as in use that nothing refers to. They only waste space.
     pub leaked: u64,
@@ -91,8 +98,13 @@ struct Core<D: Dir> {
     allocator: Allocator,
     identities: Identities,
     control: Mutex<(D::File, State)>,
-    /// Held while a namespace is created.
+    /// Held while a namespace is created or removed, or added to `names`.
     creation: Mutex<()>,
+    /// Namespaces already used, by name. Only the ones that are in the catalog and
+    /// durable are added.
+    names: RwLock<HashMap<Vec<u8>, Arc<Live>>>,
+    /// Held while pages of a removed namespace are freed.
+    purging: Mutex<()>,
     signal: Mutex<Signal>,
     changed: Condvar,
     /// Apart, so that a write on its way does not keep the rest.
@@ -107,12 +119,35 @@ struct Signal {
     closing: bool,
     /// Checkpoints made in the background so far.
     finished: u64,
+    /// Roots of the removed trees whose pages were not freed yet.
+    removed: Vec<PageId>,
+}
+
+/// What everyone who uses a namespace shares.
+struct Live {
+    root: PageId,
+    /// Position of its removal in the log, once removed. Held for reading during each
+    /// operation on the tree, so that its pages are freed only after all of them.
+    removed: RwLock<Option<u64>>,
 }
 
 /// Keys and values of one application, apart from all others.
+///
+/// After the namespace is removed, every operation fails with
+/// [`Error::NamespaceRemoved`], even if there is a new one with the same name.
 pub struct Namespace<'a, D: Dir = StdDir> {
     core: &'a Core<D>,
-    root: PageId,
+    live: Arc<Live>,
+}
+
+/// Result of [`Db::list_namespaces`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Names {
+    /// In byte order.
+    pub names: Vec<Vec<u8>>,
+    /// There are more. To continue, start after the last name.
+    pub more: bool,
 }
 
 /// Result of an operation that may depend on changes that are not durable yet.
@@ -122,7 +157,8 @@ pub struct Namespace<'a, D: Dir = StdDir> {
 #[must_use = "the operation is not confirmed yet"]
 pub struct Pending<'a, T, D: Dir = StdDir> {
     core: &'a Core<D>,
-    value: T,
+    /// The error is also something that a crash can undo.
+    value: Result<T>,
     lsn: u64,
     /// Only for writes, while the log is close to its limit.
     hold: Option<Hold>,
@@ -148,7 +184,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
         if let Some(hold) = self.hold {
             brake.wait(hold);
         }
-        Ok(self.value)
+        self.value
     }
 
     /// Calls `done` once the result is durable and not held back, or with the error if
@@ -166,8 +202,8 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
         let (health, brake) = (Arc::clone(health), Arc::clone(&self.core.brake));
         let (value, hold) = (self.value, self.hold);
         wal.on_durable(Lsn(self.lsn), move |durable| match (durable, hold) {
-            (Ok(()), Some(hold)) => brake.then(hold, move || done(Ok(value))),
-            (Ok(()), None) => done(Ok(value)),
+            (Ok(()), Some(hold)) => brake.then(hold, move || done(value)),
+            (Ok(()), None) => done(value),
             // Before anyone hears of the failure, the database is already stopped.
             (Err(e), _) => done(Err(health.note(e.into()))),
         });
@@ -177,7 +213,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
     pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Pending<'a, U, D> {
         Pending {
             core: self.core,
-            value: change(self.value),
+            value: self.value.map(change),
             lsn: self.lsn,
             hold: self.hold,
         }
@@ -258,6 +294,8 @@ impl<D: Dir> Db<D> {
             },
             control: Mutex::new((control_file, state)),
             creation: Mutex::new(()),
+            names: RwLock::default(),
+            purging: Mutex::new(()),
             signal: Mutex::new(Signal::default()),
             changed: Condvar::new(),
             brake,
@@ -269,9 +307,16 @@ impl<D: Dir> Db<D> {
             core,
             threads: Vec::new(),
         };
+        match db.core.find_removed() {
+            // Whoever reads the damaged page is told. Meanwhile no page is freed, as
+            // a namespace that still exists could be using it.
+            Ok(()) | Err(Error::Corrupt { .. }) => {}
+            Err(e) => return Err(e),
+        }
         db.spawn("noether-checkpoint", Core::run_checkpoints)?;
         db.spawn("noether-space", Core::watch_space)?;
         db.spawn("noether-brake", |core| core.brake.run())?;
+        db.spawn("noether-purge", Core::purge)?;
         Ok(db)
     }
 
@@ -292,43 +337,106 @@ impl<D: Dir> Db<D> {
     pub fn namespace(&self, name: &[u8]) -> Result<Option<Namespace<'_, D>>> {
         check_name(name)?;
         let core = &*self.core;
-        let Some(value) = core.finish(core.tree(CATALOG).get(name))? else {
+        core.pager.check_health()?;
+        if let Some(live) = core.known(name) {
+            return Ok(Some(Namespace { core, live }));
+        }
+        // Names that do not exist do not need the lock.
+        if core.finish(core.tree(CATALOG).get(name))?.is_none() {
             return Ok(None);
-        };
-        let root = root_from(&value)?;
-        Ok(Some(Namespace { core, root }))
+        }
+        let live = core.find(name, &lock(&core.creation))?;
+        Ok(live.map(|live| Namespace { core, live }))
+    }
+
+    /// Names of the namespaces, in byte order, up to `limit` and [`MAX_SCAN`].
+    ///
+    /// These are **all** the names, also the ones that a program keeps for its own use.
+    /// Hiding them, or the ones that a user has no permission for, is up to the caller.
+    ///
+    /// A removed namespace is not listed, even if its pages are not free yet. As with
+    /// [`Namespace::range_scan`], everything in the answer is durable, but it is not a
+    /// snapshot: a namespace created or removed meanwhile can be there or not.
+    pub fn list_namespaces(&self, start: Bound<&[u8]>, limit: usize) -> Result<Names> {
+        if limit == 0 || limit > MAX_SCAN {
+            return Err(Error::InvalidLimit);
+        }
+        if let Bound::Included(name) | Bound::Excluded(name) = start
+            && name.len() > MAX_NAME
+        {
+            return Err(Error::InvalidName);
+        }
+        let core = &*self.core;
+        core.pager.check_health()?;
+        let mut names = Vec::new();
+        let mut from = start.map(<[u8]>::to_vec);
+        let mut latest = 0;
+        loop {
+            let start = from.as_ref().map(|name| &name[..]);
+            // One more, to know whether there are more.
+            let missing = limit + 1 - names.len();
+            let tree = core.tree(CATALOG);
+            let (scan, lsn) = tree.scan(start, Bound::Unbounded, missing, usize::MAX)?;
+            latest = latest.max(lsn);
+            let last = scan.items.last().map(|(name, _)| name.clone());
+            // Entries of removed trees can be between the names.
+            let found = scan.items.into_iter().map(|(name, _)| name);
+            names.extend(found.filter(|name| name.len() <= MAX_NAME));
+            match last {
+                Some(last) if scan.more && names.len() <= limit => from = Bound::Excluded(last),
+                _ => break,
+            }
+        }
+        let more = names.len() > limit;
+        names.truncate(limit);
+        core.finish(Ok((Names { names, more }, latest)))
     }
 
     /// Creates an empty namespace.
     pub fn create_namespace(&self, name: &[u8]) -> Result<Namespace<'_, D>> {
         check_name(name)?;
         let core = &*self.core;
-        let _creation = lock(&core.creation);
-        if self.namespace(name)?.is_some() {
+        let creation = lock(&core.creation);
+        if core.find(name, &creation)?.is_some() {
             return Err(Error::NamespaceExists);
         }
         let _expected = core.make_room(core.reserve / 2)?;
-        // A crash between the two records only wastes this page.
-        let root = Cell::new(0);
-        core.pager.run(|| {
-            let mut allocation = core.allocator.begin(&core.pager);
-            let (id, slot) = allocation.take()?;
-            root.set(id);
-            let page = Page::new(Kind::Leaf, id, 0);
-            allocation.commit(vec![pager::Change { slot, page }])
-        })?;
-        let root = root.get();
-        let added = core.tree(CATALOG).put(name, &root.to_le_bytes());
-        if let Err(Error::DiskFull) = added {
-            core.pager.run(|| {
-                let mut allocation = core.allocator.begin(&core.pager);
-                allocation.free(root)?;
-                allocation.commit(Vec::new())
-            })?;
-        }
-        let lsn = added?;
+        let lsn = core.tree(CATALOG).put_new_tree(name)?;
         core.finish(Ok(((), lsn)))?;
-        Ok(Namespace { core, root })
+        let live = core.find(name, &creation)?;
+        let live = live.ok_or(corrupt(CATALOG, "a new namespace is missing"))?;
+        Ok(Namespace { core, live })
+    }
+
+    /// Removes a namespace with everything in it. Returns whether it existed.
+    ///
+    /// Waits for the operations in progress on it. From then on, the ones that use a
+    /// [`Namespace`] obtained before fail with [`Error::NamespaceRemoved`]. A
+    /// [`Pending`] from before still tells what happened to its own operation. The
+    /// name can be used again at once, for an empty namespace.
+    ///
+    /// The pages are freed later, in the background, also after reopening.
+    pub fn remove_namespace(&self, name: &[u8]) -> Result<bool> {
+        check_name(name)?;
+        let core = &*self.core;
+        let expected = core.make_room(core.reserve / 4)?;
+        let creation = lock(&core.creation);
+        let Some(live) = core.find(name, &creation)? else {
+            return Ok(false);
+        };
+        let lsn = {
+            let removed = live.removed.write();
+            let mut removed = removed.unwrap_or_else(PoisonError::into_inner);
+            let lsn = core.detach(name, live.root)?;
+            *removed = Some(lsn);
+            lsn
+        };
+        let names = core.names.write();
+        names.unwrap_or_else(PoisonError::into_inner).remove(name);
+        drop((creation, expected));
+        lock(&core.signal).removed.push(live.root);
+        core.changed.notify_all();
+        core.finish(Ok((true, lsn)))
     }
 
     /// Writes to the data file every change so far, so that the log before them
@@ -340,7 +448,9 @@ impl<D: Dir> Db<D> {
     /// Checks every page in use. Nobody else can be writing meanwhile.
     pub fn verify(&self) -> Result<Report> {
         let core = &*self.core;
+        let _purging = lock(&core.purging);
         let mut used = Vec::new();
+        let (mut roots, mut removed) = (HashSet::new(), Vec::new());
         core.tree(CATALOG).verify(&mut used)?;
         let mut keys = 0;
         let mut from = Bound::Unbounded;
@@ -348,13 +458,23 @@ impl<D: Dir> Db<D> {
             let from_ref = from.as_ref().map(|key: &Vec<u8>| &key[..]);
             let tree = core.tree(CATALOG);
             let (scan, _) = tree.scan(from_ref, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
-            for (_, root) in &scan.items {
-                keys += core.tree(root_from(root)?).verify(&mut used)?;
+            for (name, root) in &scan.items {
+                let root = root_from(root)?;
+                if name.len() > MAX_NAME {
+                    removed.push(root);
+                    continue;
+                }
+                roots.insert(root);
+                keys += core.tree(root).verify(&mut used)?;
             }
             match scan.items.into_iter().next_back() {
                 Some((last, _)) if scan.more => from = Bound::Excluded(last),
                 _ => break,
             }
+        }
+        // A removal that failed halfway can leave both, and the namespace counts.
+        for root in removed.into_iter().filter(|root| !roots.contains(root)) {
+            core.tree(root).verify(&mut used)?;
         }
         used.sort_unstable();
         let leaked = alloc::compare(&core.pager, &used)?;
@@ -391,6 +511,38 @@ impl<D: Dir> Drop for Db<D> {
 }
 
 impl<'a, D: Dir> Namespace<'a, D> {
+    /// Runs an operation on the tree, unless the namespace was removed.
+    fn run<T>(
+        &self,
+        operation: impl FnOnce(Tree<'a, D>) -> Result<(T, u64)>,
+    ) -> Result<Pending<'a, T, D>> {
+        let core = self.core;
+        let removed = self.live.removed.read();
+        let removed = removed.unwrap_or_else(PoisonError::into_inner);
+        if let Some(lsn) = *removed {
+            return Ok(Pending {
+                core,
+                value: Err(Error::NamespaceRemoved),
+                lsn,
+                hold: None,
+            });
+        }
+        core.pending(operation(core.tree(self.live.root)))
+    }
+
+    /// Like [`Namespace::run`], for writes, which are held back if the log is close to
+    /// its limit.
+    fn write(
+        &self,
+        operation: impl FnOnce(Tree<'a, D>) -> Result<u64>,
+    ) -> Result<Pending<'a, (), D>> {
+        let mut pending = self.run(|tree| Ok(((), operation(tree)?)))?;
+        if pending.value.is_ok() {
+            pending.hold = self.core.hold();
+        }
+        Ok(pending)
+    }
+
     /// Value of a key, or `None`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.start_get(key)?.wait()
@@ -399,7 +551,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
     /// Like [`Namespace::get`], but does not wait for what it read to be durable.
     pub fn start_get(&self, key: &[u8]) -> Result<Pending<'a, Option<Vec<u8>>, D>> {
         check_key(key)?;
-        self.core.pending(self.core.tree(self.root).get(key))
+        self.run(|tree| tree.get(key))
     }
 
     /// Inserts or replaces a value.
@@ -415,8 +567,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
             return Err(Error::ValueTooLarge);
         }
         let _expected = self.core.make_room(self.core.reserve / 2)?;
-        let lsn = self.core.tree(self.root).put(key, value)?;
-        Ok(self.core.written(lsn))
+        self.write(|tree| tree.put(key, value))
     }
 
     /// Removes a key. Does not tell whether it existed.
@@ -428,8 +579,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
     pub fn start_delete(&self, key: &[u8]) -> Result<Pending<'a, (), D>> {
         check_key(key)?;
         let _expected = self.core.make_room(self.core.reserve / 4)?;
-        let lsn = self.core.tree(self.root).delete(key)?;
-        Ok(self.core.written(lsn))
+        self.write(|tree| tree.delete(key))
     }
 
     /// Keys and values in a range, in byte order.
@@ -466,8 +616,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
                 return Err(Error::InvalidKey);
             }
         }
-        let tree = self.core.tree(self.root);
-        self.core.pending(tree.scan(start, end, limit, max_bytes))
+        self.run(|tree| tree.scan(start, end, limit, max_bytes))
     }
 }
 
@@ -490,19 +639,165 @@ impl<D: Dir> Core<D> {
         let (value, lsn) = result?;
         Ok(Pending {
             core: self,
-            value,
+            value: Ok(value),
             lsn,
             hold: None,
         })
     }
 
-    /// For a write, which is held back if the log is close to its limit.
-    fn written(&self, lsn: u64) -> Pending<'_, (), D> {
-        Pending {
-            core: self,
-            value: (),
-            lsn,
-            hold: self.brake.hold(|| self.pager.wal.disk_size()),
+    /// For a write that was just added to the log.
+    fn hold(&self) -> Option<Hold> {
+        self.brake.hold(|| self.pager.wal.disk_size())
+    }
+
+    fn known(&self, name: &[u8]) -> Option<Arc<Live>> {
+        let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+        names.get(name).cloned()
+    }
+
+    /// Finds a namespace and remembers it. With the lock, it cannot be removed nor its
+    /// root used by another one meanwhile.
+    fn find(&self, name: &[u8], _creation: &MutexGuard<'_, ()>) -> Result<Option<Arc<Live>>> {
+        if let Some(live) = self.known(name) {
+            return Ok(Some(live));
+        }
+        let Some(value) = self.finish(self.tree(CATALOG).get(name))? else {
+            return Ok(None);
+        };
+        let live = Arc::new(Live {
+            root: root_from(&value)?,
+            removed: RwLock::new(None),
+        });
+        let names = self.names.write();
+        let mut names = names.unwrap_or_else(PoisonError::into_inner);
+        names.insert(name.to_vec(), Arc::clone(&live));
+        Ok(Some(live))
+    }
+
+    /// Moves a tree from its name to the list of removed ones.
+    ///
+    /// The list comes first in the log, so no crash loses the tree. After one between
+    /// the two, [`Core::find_removed`] finds both, and the namespace stays whole.
+    fn detach(&self, name: &[u8], root: PageId) -> Result<u64> {
+        let catalog = self.tree(CATALOG);
+        let key = removed_key(root);
+        while let Err(e) = catalog.put(&key, &root.to_le_bytes()) {
+            let Error::DiskFull = e else {
+                return Err(e);
+            };
+            // The catalog has to grow. This is worth a part of the reserve, as it is
+            // what frees all the other pages.
+            self.pager.grow_down_to(self.reserve / 4)?;
+        }
+        catalog.delete(name).inspect_err(|_| {
+            // If this fails too, the next opening does it.
+            let _ = catalog.delete(&key);
+        })
+    }
+
+    /// Finds the trees that a previous opening did not finish freeing.
+    fn find_removed(&self) -> Result<()> {
+        let mut removed = Vec::new();
+        self.visit_catalog(Bound::Included(&REMOVED), |name, root| {
+            if name.len() > MAX_NAME {
+                removed.push(root);
+            }
+        })?;
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let mut used = HashSet::new();
+        self.visit_catalog(Bound::Unbounded, |name, root| {
+            if name.len() <= MAX_NAME {
+                used.insert(root);
+            }
+        })?;
+        for &root in removed.iter().filter(|root| used.contains(root)) {
+            self.tree(CATALOG).delete(&removed_key(root))?;
+        }
+        removed.retain(|root| !used.contains(root));
+        lock(&self.signal).removed = removed;
+        Ok(())
+    }
+
+    fn visit_catalog(
+        &self,
+        start: Bound<&[u8]>,
+        mut visit: impl FnMut(&[u8], PageId),
+    ) -> Result<()> {
+        let mut from = start.map(<[u8]>::to_vec);
+        loop {
+            let start = from.as_ref().map(|key| &key[..]);
+            let tree = self.tree(CATALOG);
+            let (scan, _) = tree.scan(start, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
+            for (name, root) in &scan.items {
+                visit(name, root_from(root)?);
+            }
+            match scan.items.into_iter().next_back() {
+                Some((last, _)) if scan.more => from = Bound::Excluded(last),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Frees the pages of the removed trees, a few at a time.
+    fn purge(&self) {
+        let _guard = FailOnPanic(&self.pager);
+        loop {
+            let root = {
+                let mut signal = lock(&self.signal);
+                while signal.removed.is_empty() && !signal.closing {
+                    let wait = self.changed.wait(signal);
+                    signal = wait.unwrap_or_else(PoisonError::into_inner);
+                }
+                if signal.closing {
+                    return;
+                }
+                signal.removed[0]
+            };
+            match self.purge_tree(root) {
+                Ok(()) => {}
+                Err(Error::Failed(_)) => return,
+                Err(Error::DiskFull | Error::Io(_)) => {
+                    let signal = lock(&self.signal);
+                    let is_open = |signal: &mut Signal| !signal.closing;
+                    let wait = self
+                        .changed
+                        .wait_timeout_while(signal, PURGE_PAUSE, is_open);
+                    drop(wait.unwrap_or_else(PoisonError::into_inner));
+                    continue;
+                }
+                // Damaged. The next opening tries again, and `verify` tells where.
+                Err(_) => {}
+            }
+            // Only this thread takes any out.
+            lock(&self.signal).removed.remove(0);
+        }
+    }
+
+    /// Stops halfway if the database is closing.
+    fn purge_tree(&self, root: PageId) -> Result<()> {
+        loop {
+            let mut last = 0;
+            for _ in 0..PURGE_BURST {
+                let _expected = self.make_room(self.reserve / 4)?;
+                // After the wait, which ends early in this case.
+                if lock(&self.signal).closing {
+                    return Ok(());
+                }
+                let _purging = lock(&self.purging);
+                let Some(lsn) = self.tree(root).drop_part()? else {
+                    // Together, or a crash could lose the root or free it twice.
+                    let catalog = self.tree(CATALOG);
+                    catalog.delete_and_free(&removed_key(root), Some(root))?;
+                    return Ok(());
+                };
+                last = lsn;
+            }
+            // Also slows down with the other writes when the log is close to its limit.
+            let mut pending = self.pending(Ok(((), last)))?;
+            pending.hold = self.hold();
+            pending.wait()?;
         }
     }
 
@@ -537,6 +832,10 @@ impl<D: Dir> Core<D> {
             if has_room {
                 return Ok(expected);
             }
+            // No other checkpoint will come.
+            if signal.closing {
+                return Err(Error::DiskFull);
+            }
             // The one in progress may have started too early to help.
             if signal.finished >= *last_checkpoint.get_or_insert(signal.finished + 2) {
                 return Err(Error::DiskFull);
@@ -556,7 +855,8 @@ impl<D: Dir> Core<D> {
             signal.requested = true;
             self.changed.notify_all();
         }
-        while self.pager.wal.disk_size() >= self.max_log_size {
+        // When closing, no checkpoint will come, and only `purge` can be here.
+        while self.pager.wal.disk_size() >= self.max_log_size && !signal.closing {
             self.pager.check_health()?;
             signal.requested = true;
             let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
@@ -668,6 +968,10 @@ fn check_name(name: &[u8]) -> Result<()> {
         return Err(Error::InvalidName);
     }
     Ok(())
+}
+
+fn removed_key(root: PageId) -> Vec<u8> {
+    [&REMOVED[..], &root.to_be_bytes()].concat()
 }
 
 fn root_from(value: &[u8]) -> Result<PageId> {
@@ -806,8 +1110,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::common::Disk;
+    use crate::page::BITMAP_PAGES;
     use crate::page::{Reference, Value};
 
     fn new() -> Db<Disk> {
@@ -831,7 +1138,7 @@ mod tests {
     fn an_old_reference_never_reads_another_value() {
         let db = new();
         let space = db.create_namespace(b"a").unwrap();
-        let tree = db.core.tree(space.root);
+        let tree = db.core.tree(space.live.root);
         space.put(b"k", &[1; 9000]).unwrap();
         let old = reference(&tree, b"k");
         space.delete(b"k").unwrap();
@@ -840,6 +1147,280 @@ mod tests {
         assert_eq!(old.page, new.page, "the pages were not reused");
         assert_eq!(tree.overflow(old).unwrap(), None);
         assert_eq!(tree.overflow(new).unwrap(), Some(vec![2; 9000]));
+    }
+
+    /// The power goes out after each record of a removal. What was not finished is
+    /// undone or goes on, and no page is lost or used twice.
+    #[test]
+    fn a_removal_can_stop_after_any_record() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let db = open(data.clone(), log.clone());
+        db.create_namespace(b"kept").unwrap();
+        let kept = db.verify().unwrap();
+        let space = db.create_namespace(b"gone").unwrap();
+        for i in 0..150u16 {
+            let len = if i % 4 == 0 { 9000 } else { 500 };
+            space
+                .put(&i.to_be_bytes().repeat(100), &vec![1; len])
+                .unwrap();
+        }
+        let whole = db.verify().unwrap();
+        let check = |lsn: u64, is_there: bool| {
+            db.core.pager.wal.wait_durable(Lsn(lsn)).unwrap();
+            let after = open(data.snapshot(), log.snapshot());
+            assert_eq!(after.verify().unwrap().leaked, 0);
+            assert_eq!(after.namespace(b"gone").unwrap().is_some(), is_there);
+            if is_there {
+                assert_eq!(after.verify().unwrap(), whole);
+                assert!(after.remove_namespace(b"gone").unwrap());
+            }
+            while after.verify().unwrap() != kept {
+                assert_eq!(after.verify().unwrap().leaked, 0);
+                thread::yield_now();
+            }
+        };
+        let root = space.live.root;
+        let (catalog, tree) = (db.core.tree(CATALOG), db.core.tree(root));
+        let key = removed_key(root);
+        check(catalog.put(&key, &root.to_le_bytes()).unwrap(), true);
+        check(catalog.delete(b"gone").unwrap(), false);
+        let mut parts = 0;
+        while let Some(lsn) = tree.drop_part().unwrap() {
+            check(lsn, false);
+            parts += 1;
+        }
+        assert!(parts > 10, "{parts}");
+        check(catalog.delete_and_free(&key, Some(root)).unwrap(), false);
+        assert_eq!(db.verify().unwrap(), kept);
+    }
+
+    type Contents = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+    fn contents(db: &Db<Disk>) -> Contents {
+        let mut names = Vec::new();
+        let visit = |name: &[u8], _| names.push(name.to_vec());
+        db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+        names.retain(|name| name.len() <= MAX_NAME);
+        let all = |name: Vec<u8>| {
+            let space = db.namespace(&name).unwrap().unwrap();
+            let all = space.range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX);
+            (name, all.unwrap().items.into_iter().collect())
+        };
+        names.into_iter().map(all).collect()
+    }
+
+    enum Step {
+        Create(Vec<u8>),
+        Remove(Vec<u8>),
+        Put(Vec<u8>, Vec<u8>, usize),
+        Delete(Vec<u8>, Vec<u8>),
+    }
+
+    /// Runs the steps, and then opens the database as if the power had gone out after
+    /// each record that they added to the log. Each step must be there whole or not at
+    /// all, and no page can be lost.
+    fn stop_after_every_record(data: &Disk, log: &Disk, steps: Vec<Step>) -> usize {
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let db = open(data.clone(), log.clone());
+        let (data, log) = (data.snapshot(), log.snapshot());
+        let leaked = db.verify().unwrap().leaked;
+        let wal = &db.core.pager.wal;
+        let start = wal.next_lsn();
+        // What there is after each step, and where the log was by then.
+        let mut states = vec![(start, contents(&db))];
+        for step in steps {
+            let mut now = states[states.len() - 1].1.clone();
+            match step {
+                Step::Create(name) => {
+                    db.create_namespace(&name).unwrap();
+                    now.insert(name, BTreeMap::new());
+                }
+                Step::Remove(name) => {
+                    assert!(db.remove_namespace(&name).unwrap());
+                    now.remove(&name);
+                }
+                Step::Put(name, key, len) => {
+                    let value = vec![states.len() as u8; len];
+                    let space = db.namespace(&name).unwrap().unwrap();
+                    space.put(&key, &value).unwrap();
+                    now.get_mut(&name).unwrap().insert(key, value);
+                }
+                Step::Delete(name, key) => {
+                    let space = db.namespace(&name).unwrap().unwrap();
+                    space.delete(&key).unwrap();
+                    now.get_mut(&name).unwrap().remove(&key);
+                }
+            }
+            states.push((wal.next_lsn(), now));
+        }
+        let mut records = Vec::new();
+        let keep = |_, record: &[u8]| {
+            records.push(record.to_vec());
+            Ok(())
+        };
+        wal.replay(start, keep).unwrap();
+        let (database, redo) = {
+            let control = lock(&db.core.control);
+            (control.1.database, Lsn(control.1.redo))
+        };
+        let check = |count: usize| {
+            let (data, log) = (data.snapshot(), log.snapshot());
+            let log_options = noether_wal::Options::default();
+            let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
+            assert_eq!(cut.next_lsn(), start);
+            for record in &records[..count] {
+                cut.append(record).unwrap();
+            }
+            cut.close().unwrap();
+            let db = open(data, log);
+            let context = format!("after {count} of {} records", records.len());
+            assert_eq!(db.verify().unwrap().leaked, leaked, "{context}");
+            let end = start.0 + count as u64;
+            // The last step that is whole, and the next one if it has just a part.
+            let last = states.partition_point(|(after, _)| after.0 <= end) - 1;
+            let next = states.get(last + 1).filter(|_| states[last].0.0 < end);
+            let found = contents(&db);
+            let matches = found == states[last].1 || next.is_some_and(|next| found == next.1);
+            assert!(matches, "{context}, step {last}");
+        };
+        thread::scope(|scope| {
+            for first in 0..4 {
+                let (check, count) = (&check, records.len());
+                scope.spawn(move || (first..=count).step_by(4).for_each(check));
+            }
+        });
+        records.len()
+    }
+
+    #[test]
+    fn a_crash_during_a_creation_loses_no_page() {
+        let (data, log) = <(Disk, Disk)>::default();
+        // The catalog splits, and gets one more level.
+        let steps = (0..40u16).map(|i| Step::Create(vec![(i * 7 % 40) as u8; 250]));
+        stop_after_every_record(&data, &log, steps.collect());
+    }
+
+    /// Splits, new roots, large values, and pages that are left empty.
+    #[test]
+    fn a_crash_during_any_change_loses_no_page() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let name = |i: usize| vec![b'a' + i as u8; 200];
+        let key = |i: usize| vec![(i * 37 % 150) as u8; 400];
+        let mut steps: Vec<_> = (0..2).map(|i| Step::Create(name(i))).collect();
+        for i in 0..150 {
+            let len = [100, 1000, 9000, 1][i % 4];
+            steps.push(Step::Put(name(i % 2), key(i), len));
+        }
+        // Other sizes, so that values move into the leaf and out of it.
+        for i in 0..40 {
+            let len = [60_000, 10, 1500][i % 3];
+            steps.push(Step::Put(name(i % 2), key(i), len));
+        }
+        steps.push(Step::Remove(name(1)));
+        steps.push(Step::Create(name(1)));
+        steps.extend((0..150).step_by(2).map(|i| Step::Delete(name(0), key(i))));
+        let records = stop_after_every_record(&data, &log, steps);
+        assert!(records >= 260, "{records}");
+    }
+
+    /// The first pages after a bitmap that is full need another one.
+    #[test]
+    fn a_crash_while_a_bitmap_is_added_loses_no_page() {
+        for free in 0..3 {
+            let (data, log) = <(Disk, Disk)>::default();
+            let db = Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+            db.create_namespace(b"a").unwrap();
+            // Nothing refers to these.
+            let mut left = BITMAP_PAGES - 3 - free;
+            while left > 0 {
+                let count = left.min(64);
+                let taken = db.core.pager.run(|| {
+                    let mut allocation = db.core.allocator.begin(&db.core.pager);
+                    for _ in 0..count {
+                        drop(allocation.take()?);
+                    }
+                    allocation.commit(Vec::new())
+                });
+                taken.unwrap();
+                left -= count;
+            }
+            db.close().unwrap();
+            let steps = vec![
+                Step::Create(b"b".to_vec()),
+                Step::Put(b"b".to_vec(), b"k".to_vec(), 9000),
+                Step::Create(b"c".to_vec()),
+                Step::Delete(b"b".to_vec(), b"k".to_vec()),
+            ];
+            stop_after_every_record(&data, &log, steps);
+        }
+    }
+
+    /// They are in the middle of the names, and can be more than what is asked for.
+    #[test]
+    fn removed_trees_are_never_listed() {
+        let db = new();
+        let names = [vec![1], vec![255; 248], vec![255; 255]];
+        for name in &names {
+            db.create_namespace(name).unwrap();
+        }
+        for root in 1000..1050u64 {
+            let value = root.to_le_bytes();
+            db.core
+                .tree(CATALOG)
+                .put(&removed_key(root), &value)
+                .unwrap();
+        }
+        for limit in 1..=4 {
+            let list = db.list_namespaces(Bound::Unbounded, limit).unwrap();
+            assert_eq!(list.names, names[..limit.min(3)]);
+            assert_eq!(list.more, limit < 3);
+        }
+        let last = db.list_namespaces(Bound::Excluded(&names[1]), 1).unwrap();
+        assert_eq!((&last.names[..], last.more), (&names[2..], false));
+    }
+
+    /// The thread that frees pages can be waiting for a checkpoint when the database
+    /// closes, and none will come.
+    #[test]
+    fn closing_ends_the_waits_for_a_checkpoint() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let options = Options {
+            max_log_size: MIN_LOG_SIZE,
+            ..Options::default()
+        };
+        let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+        let space = db.create_namespace(b"a").unwrap();
+        let tree = db.core.tree(space.live.root);
+        lock(&db.core.signal).closing = true;
+        db.core.changed.notify_all();
+        let wal = &db.core.pager.wal;
+        while wal.disk_size() < 2 * MIN_LOG_SIZE {
+            let lsn = tree.put(b"k", &[1; 60_000]).unwrap();
+            wal.wait_durable(Lsn(lsn)).unwrap();
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let core = Arc::clone(&db.core);
+        thread::spawn(move || {
+            tell.send(core.make_room(0).map(drop)).unwrap();
+            for disk in [&data, &log] {
+                disk.set_free_space(Some(0));
+            }
+            data.wait_for_question();
+            tell.send(core.make_room(core.reserve).map(drop)).unwrap();
+        });
+        let patience = Duration::from_secs(60);
+        assert!(told.recv_timeout(patience).unwrap().is_ok());
+        let refused = told.recv_timeout(patience).unwrap();
+        assert!(matches!(refused, Err(Error::DiskFull)), "{refused:?}");
     }
 
     /// Wherever a checkpoint starts, the log from there on has each page whole
@@ -855,7 +1436,7 @@ mod tests {
                 let (db, stop) = (&db, &stop);
                 scope.spawn(move || {
                     let space = db.namespace(b"a").unwrap().unwrap();
-                    let tree = db.core.tree(space.root);
+                    let tree = db.core.tree(space.live.root);
                     for i in 0..4000u16 {
                         tree.put(&[t, i as u8 % 8], &i.to_le_bytes()).unwrap();
                     }
