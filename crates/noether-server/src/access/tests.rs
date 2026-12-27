@@ -2200,3 +2200,163 @@ fn namespaces_are_removed_before_and_after_the_administrator_is_finished() {
         assert_eq!(roles, [("ana", true), ("bob", false)]);
     });
 }
+
+/// Namespaces that come and go, with failures, crashes and full disks all along, also
+/// while an earlier removal is being finished. Each command happens entirely or not at
+/// all, and never changes another namespace.
+#[test]
+fn random_namespaces_match_a_simple_model() {
+    // Names that are close to each other.
+    const NAMES: [&[u8]; 4] = [b"app", b"ap", b"app\0", b"other"];
+    const USERS: [&str; 2] = ["ana", "bia"];
+    /// What is stored in it, and what each user can do.
+    type Model = BTreeMap<&'static [u8], (Option<u64>, [Rights; 2])>;
+    let found = |db: &Db<Disk>| -> Model {
+        let names = list_namespaces(db).unwrap().into_iter();
+        let model = names.map(|stored| {
+            let name = NAMES.into_iter().find(|name| *name == stored).unwrap();
+            let value = db.namespace(name).unwrap().unwrap().get(b"key").unwrap();
+            let value = value.map(|value| u64::from_le_bytes(value.try_into().unwrap()));
+            (name, (value, USERS.map(|user| rights_of(db, user, name))))
+        });
+        model.collect()
+    };
+    let (mut cut, mut full, mut halves) = (0, 0, 0);
+    for seed in 0..30 {
+        let mut rng = Rng(seed);
+        let mut disks = with_bia();
+        let mut model = found(&disks.open());
+        for step in 0..60_u64 {
+            let name = NAMES[rng.below(4)];
+            let user = rng.below(2);
+            let rights = [READ_ONLY, WRITE_ONLY, BOTH][rng.below(3)];
+            let context = format!("seed {seed}, step {step}, {name:?}");
+            disks.log.heal();
+            let is_full = rng.below(8) == 0;
+            disks.data.set_free_space(is_full.then_some(0));
+            let db = disks.open();
+            if rng.coin() {
+                match rng.coin() {
+                    true => disks.log.fail_sync_after(rng.below(8)),
+                    false => disks.log.fail_write_after(rng.below(8)),
+                }
+            }
+            let mut next = model.clone();
+            let exists = model.contains_key(name);
+            let result = match rng.below(10) {
+                0..3 => {
+                    next.remove(name);
+                    remove_namespace(&db, name)
+                }
+                // Without telling the server, which still knows the old access.
+                3 => {
+                    next.remove(name);
+                    db.remove_namespace(name).map(drop).map_err(Into::into)
+                }
+                4 | 5 => {
+                    next.entry(name).or_insert((None, [NONE; 2]));
+                    create_namespace(&db, name)
+                }
+                6 => {
+                    next.entry(name)
+                        .and_modify(|had| had.1[user] = had.1[user].without(rights));
+                    revoke(&db, USERS[user], name, rights).map(drop)
+                }
+                7 if exists => {
+                    next.entry(name).and_modify(|had| had.0 = Some(step));
+                    let space = db.namespace(name);
+                    space
+                        .and_then(|space| space.unwrap().put(b"key", &step.to_le_bytes()))
+                        .map_err(Into::into)
+                }
+                _ => {
+                    next.entry(name)
+                        .and_modify(|had| had.1[user] = had.1[user].with(rights));
+                    grant(&db, USERS[user], name, rights).map(drop)
+                }
+            };
+            match result {
+                Ok(()) => model = next.clone(),
+                Err(UserError::NoSuchNamespace) => assert!(!exists, "{context}"),
+                Err(UserError::Storage(Error::NamespaceExists)) => assert!(exists, "{context}"),
+                Err(UserError::Storage(Error::DiskFull)) => full += 1,
+                Err(UserError::Storage(_)) => cut += 1,
+                Err(e) => panic!("{context}: {e}"),
+            }
+            // The power goes out for both at once, although they are copied in turns.
+            for disk in [&disks.log, &disks.data] {
+                disk.fail_write_after(0);
+                disk.fail_sync_after(0);
+            }
+            let crashed = disks.crash(&mut rng);
+            drop(db);
+            disks = crashed;
+            // The next command will finish the removal, and can be interrupted too.
+            let is_half = {
+                let db = disks.copy().open();
+                let changes = db.namespace(CHANGES).unwrap().unwrap();
+                let scan = changes
+                    .range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX)
+                    .unwrap();
+                let last = scan.items.last().unwrap();
+                last.1[1] == REMOVE_NAMESPACE
+            };
+            halves += u32::from(is_half);
+            let looked = disks.copy();
+            looked.log.heal();
+            looked.data.set_free_space(None);
+            let now = found(&looked.open());
+            assert!(
+                now == model || now == next,
+                "{context}: {now:?}, not {next:?}"
+            );
+            model = now;
+        }
+    }
+    assert!(
+        cut > 100 && full > 20 && halves > 10,
+        "{cut} {full} {halves}"
+    );
+}
+
+/// Both removals were recorded, and the first of them did not end.
+#[test]
+fn one_opening_finishes_every_removal() {
+    let disks = with_bia();
+    let db = disks.open();
+    forge(&db, "", Action::RemoveNamespace(b"app".into()));
+    forge(&db, "", Action::RemoveNamespace(b"other".into()));
+    let permissions = Permissions::load(&db).unwrap();
+    assert!(permissions.removing.is_empty());
+    assert!(list_namespaces(&db).unwrap().is_empty());
+    for name in [b"app".to_vec(), b"other".to_vec()] {
+        create_namespace(&db, &name).unwrap();
+        assert_eq!(rights_of(&db, "bia", &name), NONE);
+    }
+}
+
+#[test]
+fn the_record_of_a_removal_has_no_user() {
+    for action in [
+        Action::RemoveNamespace(b"app".into()),
+        Action::NamespaceRemoved(b"app".into()),
+    ] {
+        let mut removal = change(action);
+        assert_eq!(Change::decode(5, &removal.encode(5)), None);
+        removal.user.clear();
+        assert!(Change::decode(5, &removal.encode(5)).is_some());
+    }
+}
+
+/// Nobody can log in to this database, but it still works without login.
+#[test]
+fn damaged_changes_do_not_stop_a_creation() {
+    let disks = with_bia();
+    let db = disks.open();
+    put(&db, 0, b"damaged");
+    create_namespace(&db, b"new").unwrap();
+    assert!(db.namespace(b"new").unwrap().is_some());
+    let result = remove_namespace(&db, b"new");
+    assert!(matches!(result, Err(UserError::UnreadableAccess)));
+    assert!(db.namespace(b"new").unwrap().is_some());
+}
