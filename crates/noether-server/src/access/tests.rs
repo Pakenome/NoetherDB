@@ -1688,3 +1688,93 @@ fn nothing_changes_while_the_administrator_is_missing() {
         });
     }
 }
+
+/// As above, and then the first version with permissions gives access to `zed`, which
+/// proves that this user exists.
+#[test]
+fn an_administrator_can_be_finished_after_another_user_got_access() {
+    let disks = new(|db| {
+        let mut permissions = Permissions::load(db).unwrap();
+        permissions.set_administrator(db, "ana").unwrap();
+        before_permissions(db, "zed");
+        forge(db, "zed", Action::Grant(b"app".into(), BOTH));
+    });
+    let db = disks.open();
+    let before = (list_changes(&db).unwrap(), counts(&db));
+    let refused = [
+        create_user(&db, "bob", "x"),
+        remove_user(&db, "zed"),
+        set_password(&db, "zed", "y"),
+        grant(&db, "zed", b"other", BOTH).map(|_| ()),
+        revoke(&db, "zed", b"app", BOTH).map(|_| ()),
+    ];
+    for result in refused {
+        let e = result.expect_err("it was accepted");
+        assert!(matches!(e, UserError::AdministratorMissing), "{e}");
+    }
+    assert_eq!((list_changes(&db).unwrap(), counts(&db)), before);
+    db.close().unwrap();
+
+    let finish = |db: &Db<Disk>| create_user(db, "ana", "x");
+    each_cut(&disks, finish, |crashed, _| {
+        let db = crashed.open();
+        if list_users(&db).unwrap().len() == 1 {
+            create_user(&db, "ana", "x").unwrap();
+        }
+        assert_eq!(rights_of(&db, "ana", b"app"), NONE);
+        assert_eq!(rights_of(&db, "zed", b"app"), BOTH);
+        assert!(revoke(&db, "zed", b"app", WRITE_ONLY).unwrap());
+        assert_eq!(rights_of(&db, "zed", b"app"), READ_ONLY);
+        set_password(&db, "zed", "y").unwrap();
+        remove_user(&db, "zed").unwrap();
+        create_user(&db, "bob", "x").unwrap();
+        db.close().unwrap();
+        let users = list_users(&crashed.open()).unwrap();
+        let roles: Vec<_> = users
+            .iter()
+            .map(|u| (&u.name[..], u.administrator))
+            .collect();
+        assert_eq!(roles, [("ana", true), ("bob", false)]);
+    });
+}
+
+/// Only the administrator who was never found can be created again, and only after the
+/// record that there are others.
+#[test]
+fn finishing_an_administrator_does_not_accept_other_changes() {
+    use Action::{CreateUser, Grant, MakeAdministrator, SetPassword};
+    let app = || b"app".to_vec();
+    let cases = [
+        vec![("ana", CreateUser)],
+        vec![("zed", MakeAdministrator)],
+        vec![("bob", MakeAdministrator)],
+        vec![("ana", SetPassword), ("ana", MakeAdministrator)],
+        vec![("ana", Grant(app(), BOTH)), ("ana", MakeAdministrator)],
+        vec![("bob", CreateUser), ("ana", MakeAdministrator)],
+        vec![
+            ("ana", MakeAdministrator),
+            ("ana", SetPassword),
+            ("ana", CreateUser),
+        ],
+        vec![
+            ("ana", MakeAdministrator),
+            ("ana", CreateUser),
+            ("bob", CreateUser),
+            ("ana", CreateUser),
+        ],
+    ];
+    for case in cases {
+        new(|db| {
+            before_permissions(db, "ana");
+            before_permissions(db, "zed");
+            forge(db, "ana", MakeAdministrator);
+            forge(db, "zed", Grant(app(), BOTH));
+            Permissions::load(db).unwrap();
+            for (user, action) in case.clone() {
+                forge(db, user, action);
+            }
+            let e = Permissions::load(db).err().expect("it was accepted");
+            assert!(matches!(e, UserError::UnreadableAccess), "{case:?}");
+        });
+    }
+}
