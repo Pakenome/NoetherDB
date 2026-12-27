@@ -2,7 +2,7 @@
 
 **English** · [Português](threat-model.pt-BR.md)
 
-Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL, the storage, and the protocol messages are implemented, except for the [parts still missing](design.md#storage-parts-still-missing). The decisions cited (D1 to D16) are in [design.md](design.md).
+Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL, the storage, the protocol, and the connection limits are implemented, except for the parts still missing in the [storage](design.md#storage-parts-still-missing) and in the [server](design.md#server-parts-still-missing). Without login, every program on the computer can read and write all the data. The decisions cited (D1 to D16) are in [design.md](design.md).
 
 ## What we protect
 

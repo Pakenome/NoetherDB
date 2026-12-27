@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). Do servidor, só existem as mensagens do protocolo (D11).
+Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). O servidor responde requisições (D10, D11), mas só no próprio computador e sem login: veja [o que falta](#partes-do-servidor-que-ainda-faltam).
 
 O NoetherDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -145,10 +145,19 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - Cotas e remoção de namespaces.
 - Esperar a durabilidade sem prender a thread (D10).
 
+#### Partes do servidor que ainda faltam
+
+- TLS, login, permissões e tudo o mais de D12, D13 e D14 sobre credenciais. Até lá, qualquer programa do computador pode ler e gravar todos os dados. Por isso, o servidor só escuta em `127.0.0.1`, não tem opção para mudar isso e só inicia com `--no-login`.
+- A parte máxima da fila por usuário (D10), porque não há usuários.
+- Administração pela rede. Os namespaces são criados com `--namespace` quando o servidor inicia.
+- O limite de 4 KiB para frames antes do login (D11). Sem login, qualquer conexão pode enviar 128 KiB.
+- Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
+
 ### D10. Tokio na rede, threads próprias no storage
 
 - **Decisão:** Tokio cuida das conexões. O acesso ao storage roda em um conjunto fixo de threads, com fila limitada. Fila cheia devolve `BUSY`.
 - **Sem thread presa no fsync:** depois de colocar o registro no WAL, a thread fica livre. A resposta sai quando o log avisa que o registro está durável. A espera de D5 funciona do mesmo modo.
+  - **Hoje,** a thread espera o `fsync`. Então o número de threads limita quantas escritas dividem um, e esperas longas pelo disco também podem atrasar leituras.
 - **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
 - **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
 
@@ -163,6 +172,9 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
 - **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Para trocar de usuário, ele abre outra. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
 - **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.
+- **Memória:** cada requisição reserva espaço para a maior resposta possível antes de ir para a fila, e devolve o que não usar. Sem espaço, recebe `BUSY`. O frame que cada conexão ainda está recebendo não conta: no máximo 128 KiB para cada uma.
+- **Limites por conexão:** com 32 requisições em andamento, o servidor para de ler até responder uma. Conexões acima dos limites são fechadas sem resposta. Todos os endereços do próprio computador contam como um só, então um único programa local pode ocupar as 64 conexões e deixar os outros de fora.
+- **Parada:** o servidor para de aceitar e de ler, responde o que já recebeu e fecha o banco.
 - Quando uma conexão fecha, por qualquer motivo, as escritas ainda sem resposta têm resultado desconhecido (D7).
 
 | Limite | Padrão |
@@ -174,11 +186,14 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 | `limit` do scan | 1.000 itens |
 | Conexões no total / por IP | 1.024 / 64 |
 | Requisições em andamento por conexão | 32 |
+| Threads do storage | 64 |
 | Fila do storage / parte máxima por usuário | 1.024 / 256 |
+| Memória para requisições e respostas | 256 MiB |
 | Prazo para TLS e login | 5 s |
 | Prazo para receber um frame iniciado | 10 s |
 | Prazo para o cliente receber a resposta | 10 s |
 | Conexão ociosa | 5 min |
+| Prazo para as requisições em andamento na parada | 10 s (3 s no programa para Windows) |
 | WAL | 1 GiB |
 | Reserva de espaço livre | 256 MiB |
 | Cache de páginas | 256 MiB |

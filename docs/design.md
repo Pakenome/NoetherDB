@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). Of the server, only the protocol messages (D11) exist.
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), but only on the same computer and without login: see [what is missing](#server-parts-still-missing).
 
 NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -145,10 +145,19 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Quotas and removal of namespaces.
 - Waiting for durability without blocking the thread (D10).
 
+#### Server parts still missing
+
+- TLS, login, permissions, and everything else in D12, D13, and D14 about credentials. Until then, any program on the computer can read and write all the data. So the server only listens on `127.0.0.1`, has no option to change that, and starts only with `--no-login`.
+- The maximum share of the queue per user (D10), because there are no users.
+- Administration over the network. Namespaces are created with `--namespace` when the server starts.
+- The 4 KiB limit for frames before the login (D11). Without login, every connection can send 128 KiB.
+- Options in the program for the limits of D11. Today they are only in the library.
+
 ### D10. Tokio for the network, dedicated threads for storage
 
 - **Decision:** Tokio handles connections. Storage access runs on a fixed set of threads with a bounded queue. A full queue returns `BUSY`.
 - **No thread blocked on fsync:** after placing the record in the WAL, the thread is free. The response is sent when the log reports that the record is durable. The wait in D5 works the same way.
+  - **Today,** the thread waits for the `fsync`. So the number of threads limits how many writes share one, and long waits for the disk can also delay reads.
 - **Fair sharing:** each user can occupy at most part of the queue, and each connection has a cap on requests in flight.
 - **Reason:** blocking disk I/O inside Tokio would delay unrelated connections. An unbounded queue would trade a visible error for growing latency.
 
@@ -163,6 +172,9 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
 - **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. To change users, it opens another. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
 - **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
+- **Memory:** each request reserves room for its largest possible answer before it goes to the queue, and gives back what it does not use. Without room, it gets `BUSY`. The frame of each connection still being received does not count: at most 128 KiB for each one.
+- **Limits per connection:** with 32 requests in flight, the server stops reading until one is answered. Connections above the limits are closed without an answer. All addresses of the computer itself count as one, so a single local program can use up the 64 connections and keep the others out.
+- **Stopping:** the server stops accepting and reading, answers what it already received, and closes the database.
 - When a connection closes, for any reason, the writes still without an answer have an unknown outcome (D7).
 
 | Limit | Default |
@@ -174,11 +186,14 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 | Scan `limit` | 1,000 items |
 | Connections in total / per IP | 1,024 / 64 |
 | Requests in flight per connection | 32 |
+| Storage threads | 64 |
 | Storage queue / maximum share per user | 1,024 / 256 |
+| Memory for requests and answers | 256 MiB |
 | Deadline for TLS and login | 5 s |
 | Deadline to receive a started frame | 10 s |
 | Deadline for the client to receive the response | 10 s |
 | Idle connection | 5 min |
+| Deadline for requests in flight when stopping | 10 s (3 s in the Windows program) |
 | WAL | 1 GiB |
 | Free space reserve | 256 MiB |
 | Page cache | 256 MiB |

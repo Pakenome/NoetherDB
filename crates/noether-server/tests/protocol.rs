@@ -593,3 +593,25 @@ proptest! {
         }
     }
 }
+
+/// The server counts the memory of its answers.
+#[test]
+fn answers_take_up_only_their_size() {
+    let big = vec![b'x'; MAX_VALUE];
+    let small: Vec<_> = (0..MAX_SCAN).map(|_| (&b"key"[..], &big[..100])).collect();
+    for response in [
+        Response::Value(&big),
+        Response::Items {
+            items: small,
+            more: true,
+        },
+        Response::Items {
+            items: vec![(b"k", &big)],
+            more: false,
+        },
+    ] {
+        let mut out = Vec::new();
+        response.encode(7, &mut out).unwrap();
+        assert_eq!(out.capacity(), out.len());
+    }
+}

@@ -45,6 +45,9 @@ pub const MAX_PASSWORD: usize = 1024;
 /// they are split into. It is more than the largest key and value together.
 pub const MAX_SCAN_BYTES: usize = MAX_FRAME - LEN - HEADER - 3 - MAX_SCAN * (2 + 4);
 
+/// Largest answer with one value, as a whole frame.
+pub(crate) const MAX_VALUE_ANSWER: usize = LEN + HEADER + 4 + MAX_VALUE;
+
 /// Version, kind and identifier.
 const HEADER: usize = 1 + 1 + 8;
 
@@ -472,6 +475,15 @@ impl<'a> Response<'a> {
             Response::Items { .. } => ITEMS,
             Response::Error(_) | Response::UnknownError(_) => ERROR,
         };
+        // The exact size, because a buffer that grows can take up twice as much.
+        out.reserve_exact(match self {
+            Response::Value(value) => LEN + HEADER + 4 + value.len(),
+            Response::Items { items, .. } => {
+                let sizes = items.iter().map(|(k, v)| 2 + k.len() + 4 + v.len());
+                LEN + HEADER + 3 + sizes.sum::<usize>()
+            }
+            _ => LEN + HEADER + 1,
+        });
         frame(out, kind, id, |out| match self {
             Response::Done | Response::NotFound => {}
             Response::Value(value) => put_long(out, value),

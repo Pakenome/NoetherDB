@@ -13,7 +13,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> O storage funciona como biblioteca Rust. O servidor ainda não existe, então não há acesso pela rede, nem login ou permissões. O formato em disco ainda pode mudar.
+> O storage funciona como biblioteca Rust, e há um primeiro servidor, que só aceita conexões do próprio computador. Ainda não há TLS, login nem permissões. O formato em disco ainda pode mudar.
 
 ## O que já funciona
 
@@ -62,10 +62,18 @@ fn main() -> Result<()> {
 
 Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mantém 256 MiB livres no disco e usa até 256 MiB de memória para páginas.
 
+## Servidor
+
+```sh
+cargo run --release -p noether-server -- --dir my-data --namespace users --no-login
+```
+
+Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Ainda não há login, então **qualquer programa do computador pode ler e gravar todos os dados**, e `--no-login` confirma que você aceita isso. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
+
 ## Próximos passos
 
 1. Medir a latência do storage.
-2. O servidor: protocolo binário, TLS, login e permissões por namespace.
+2. O resto do servidor: TLS, login e permissões por namespace.
 3. As [partes do storage que ainda faltam](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam).
 
 ## Documentos
@@ -81,7 +89,7 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 | --- | --- | --- |
 | `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
-| `noether-server` | Protocolo TCP binário e TLS via rustls | Só as mensagens do protocolo; o servidor está planejado |
+| `noether-server` | Protocolo TCP binário e TLS via rustls | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
 
 ## Licença

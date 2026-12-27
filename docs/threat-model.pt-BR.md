@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage e das mensagens do protocolo estão implementadas, exceto as [partes que ainda faltam](design.pt-BR.md#partes-do-storage-que-ainda-faltam). As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo e dos limites de conexão estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Sem login, qualquer programa do computador pode ler e gravar todos os dados. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
 
 ## O que protegemos
 
