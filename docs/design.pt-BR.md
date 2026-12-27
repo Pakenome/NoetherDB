@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam).
+Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). Do servidor, só existem as mensagens do protocolo (D11).
 
 O NoetherDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -157,6 +157,13 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - **Decisão:** cada frame traz tamanho, versão, operação, identificador da requisição e, nas operações de dados, o namespace.
 - O tamanho do frame é validado antes de reservar memória para ele. Os tamanhos de chave e valor são validados dentro do frame, antes de qualquer cópia.
 - Namespace inexistente e namespace sem permissão devolvem o mesmo erro.
+- **Uma única codificação válida por mensagem.** Bytes a mais, tamanho errado ou valor desconhecido são erros, então dois programas não conseguem ler os mesmos bytes de formas diferentes. O layout exato está em `crates/noether-server/src/protocol.rs`.
+- O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
+- **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
+- Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
+- **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Para trocar de usuário, ele abre outra. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
+- **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.
+- Quando uma conexão fecha, por qualquer motivo, as escritas ainda sem resposta têm resultado desconhecido (D7).
 
 | Limite | Padrão |
 | --- | --- |
@@ -178,7 +185,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 Os limites de chave, valor, frame e scan são fixos na fase 1. Os demais são configuráveis, e nenhum pode ser desligado. São pontos de partida, a rever com medições.
 
-A resposta de um scan também respeita o tamanho do frame e pode trazer menos itens que o pedido, com a chave de continuação. O limite de 512 bytes garante vários separadores por página interna.
+A resposta de um scan também respeita o tamanho do frame e pode trazer menos itens que o pedido. Ela diz se pode haver mais, e o cliente continua depois da última chave recebida. O limite de 512 bytes garante vários separadores por página interna.
 
 ### D12. Seguro por padrão
 

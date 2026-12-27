@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing).
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). Of the server, only the protocol messages (D11) exist.
 
 NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -157,6 +157,13 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - **Decision:** each frame carries its length, version, operation, request identifier and, for data operations, the namespace.
 - The frame length is validated before memory is reserved for it. Key and value lengths are validated inside the frame, before any copy.
 - A nonexistent namespace and a namespace without permission return the same error.
+- **One valid encoding per message.** Extra bytes, a wrong length, or an unknown value are errors, so two programs cannot read the same bytes differently. The exact layout is in `crates/noether-server/src/protocol.rs`.
+- The length and the version are always in the same place, so any version can refuse another one.
+- **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
+- Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
+- **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. To change users, it opens another. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
+- **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
+- When a connection closes, for any reason, the writes still without an answer have an unknown outcome (D7).
 
 | Limit | Default |
 | --- | --- |
@@ -178,7 +185,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 The key, value, frame, and scan limits are fixed in phase 1. The others are configurable, and none can be turned off. They are starting points, to be revised with measurements.
 
-A scan response also respects the frame size and may carry fewer items than requested, with a continuation key. The 512-byte limit guarantees several separators per internal page.
+A scan response also respects the frame size and may carry fewer items than requested. It says whether there may be more, and the client continues after the last key it received. The 512-byte limit guarantees several separators per internal page.
 
 ### D12. Secure by default
 

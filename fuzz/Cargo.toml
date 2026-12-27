@@ -1,0 +1,24 @@
+[package]
+name = "noether-fuzz"
+description = "Fuzzing of the NoetherDB protocol"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+noether-server = { path = "../crates/noether-server" }
+
+[[bin]]
+name = "protocol"
+path = "fuzz_targets/protocol.rs"
+test = false
+doc = false
+bench = false
+
+# Apart from the main workspace, because it needs nightly Rust.
+[workspace]
