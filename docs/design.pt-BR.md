@@ -131,7 +131,7 @@ Limites de espaço:
   - **um quarto dela,** o `delete` também, porque ele também escreve no WAL. O último quarto é para as escritas que já estão a caminho.
 - Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
 - Uma thread pergunta o espaço livre ao sistema, porque isso pode levar milissegundos. Uma escrita só pergunta quando a última resposta está velha demais ou a recusaria.
-- Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB, então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
+- Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB até o registro entrar no log, e pelo tamanho real daí até ele ficar durável. Então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
 - **O arquivo cresce antes de as páginas novas serem usadas**, com zeros de verdade. Assim, um checkpoint nunca precisa de mais espaço, e a falta dele durante o crescimento só recusa aquela escrita. A exceção é uma queda que perde o crescimento: o banco só abre quando houver espaço para repeti-lo.
   - **Custo:** cada página nova é gravada duas vezes, e uma escrita a cada 64 páginas novas espera por 256 KiB.
 - **Limite:** se outros programas usarem toda a reserva entre duas checagens (a cada 100 ms, ou 500 ms no pior caso), uma escrita no WAL pode falhar. Isso para o banco, inclusive leituras, até ele ser reaberto. Dados confirmados não se perdem. Sistemas de arquivos que copiam ao escrever, como Btrfs e ZFS, ou que comprimem, também podem precisar de espaço para regravar uma página.
@@ -143,7 +143,6 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 - Desacelerar as escritas perto do limite do WAL. Hoje, elas só param no limite, até o checkpoint terminar.
 - Cotas e remoção de namespaces.
-- Esperar a durabilidade sem prender a thread (D10).
 
 #### Partes do servidor que ainda faltam
 
@@ -158,7 +157,10 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 - **Decisão:** Tokio cuida das conexões. O acesso ao storage roda em um conjunto fixo de threads, com fila limitada. Fila cheia devolve `BUSY`.
 - **Sem thread presa no fsync:** depois de colocar o registro no WAL, a thread fica livre. A resposta sai quando o log avisa que o registro está durável. A espera de D5 funciona do mesmo modo.
-  - **Hoje,** a thread espera o `fsync`. Então o número de threads limita quantas escritas dividem um, e esperas longas pelo disco também podem atrasar leituras.
+  - **Quem responde:** a thread do log só repassa a notícia. Outra thread envia essas respostas, para que uma lenta não atrase o próximo lote.
+  - **Limite:** uma requisição em espera sai da fila, mas continua contando nas requisições em andamento da conexão e na memória para requisições (D11). Assim, a quantidade em espera é sempre limitada.
+  - **Se o `fsync` falha,** todas recebem erro. Na parada, o servidor espera o log antes de fechar o banco.
+  - **O que ainda prende uma thread:** uma escrita espera por espaço quando o próximo lote está cheio (D8), quando o log chega ao tamanho máximo ou quando há pouco espaço livre (D9). Ler uma página do disco também prende, assim como limpar o cache quando ele tem páginas alteradas demais. Se isso ocupar todas as threads, as leituras também esperam.
 - **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
 - **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
 

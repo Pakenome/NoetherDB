@@ -131,7 +131,7 @@ Space limits:
   - **a quarter of it,** `delete` does too, because it also writes to the WAL. The last quarter is for writes already on their way.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
 - A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
-- Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB, so with many of them at once, refusals can start a little earlier.
+- Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB until its record is in the log, and as its real size from there until it is durable. So with many of them at once, refusals can start a little earlier.
 - **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
   - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
 - **Limit:** if other programs use up the whole reserve between two checks (every 100 ms, or 500 ms at worst), a write to the WAL can fail. That stops the database, reads included, until it is reopened. Acknowledged data is not lost. File systems that copy on write, such as Btrfs and ZFS, or that compress, can also need space to overwrite a page.
@@ -143,7 +143,6 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 - Slowing writes down near the WAL limit. Today, they only stop at the limit until the checkpoint finishes.
 - Quotas and removal of namespaces.
-- Waiting for durability without blocking the thread (D10).
 
 #### Server parts still missing
 
@@ -158,7 +157,10 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 - **Decision:** Tokio handles connections. Storage access runs on a fixed set of threads with a bounded queue. A full queue returns `BUSY`.
 - **No thread blocked on fsync:** after placing the record in the WAL, the thread is free. The response is sent when the log reports that the record is durable. The wait in D5 works the same way.
-  - **Today,** the thread waits for the `fsync`. So the number of threads limits how many writes share one, and long waits for the disk can also delay reads.
+  - **Who answers:** the thread of the log only passes the news on. Another thread sends these answers, so that a slow one does not delay the next batch.
+  - **Limit:** a waiting request leaves the queue, but still counts in the requests in flight of its connection and in the memory for requests (D11). So the waiting ones are always bounded.
+  - **If the `fsync` fails,** all of them get an error. When the server stops, it waits for the log before it closes the database.
+  - **What still holds a thread:** a write waits for room when the next batch is full (D8), when the log reaches its maximum size, or when there is little free space (D9). Reading a page from disk also does, and so does cleaning the cache when it has too many changed pages. If this takes all the threads, reads wait too.
 - **Fair sharing:** each user can occupy at most part of the queue, and each connection has a cap on requests in flight.
 - **Reason:** blocking disk I/O inside Tokio would delay unrelated connections. An unbounded queue would trade a visible error for growing latency.
 
