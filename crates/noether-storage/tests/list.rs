@@ -176,6 +176,15 @@ fn does_not_tell_what_is_not_durable() {
     }
 }
 
+/// Lets the threads that wait go on, also when a check fails.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
 /// What is listed survives a crash right after, with names created and removed by
 /// others, at any moment.
 #[test]
@@ -216,6 +225,7 @@ fn what_was_listed_survives_a_crash() {
                     }
                 })
             });
+            let _stop = Stop(&stopped);
             let mut last = first;
             while let Ok(names) = list(&db, 7) {
                 last = names;
@@ -224,7 +234,6 @@ fn what_was_listed_survives_a_crash() {
                     break;
                 }
             }
-            stopped.store(true, SeqCst);
             last
         });
         for disk in [&log, &data] {
