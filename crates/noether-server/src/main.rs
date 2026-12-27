@@ -1,11 +1,14 @@
-//! Starts the server, or creates its first user.
+//! Starts the server, or manages its users while it is stopped.
 //!
 //! ```text
 //! cargo run --release -p noether-server -- create-user --dir data --user ana
 //! cargo run --release -p noether-server -- --dir data --namespace app
+//! cargo run --release -p noether-server -- grant --dir data --user ana --namespace app --read
 //! ```
 
-use std::fs::File;
+mod admin;
+
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,7 +16,10 @@ use std::time::Duration;
 use std::{env, io};
 
 use noether_server::protocol::MAX_PASSWORD;
-use noether_server::{Server, Settings, create_first_user};
+use noether_server::{
+    Rights, Server, Settings, UserError, create_user, grant, list_changes, list_users, revoke,
+    set_password,
+};
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
 
@@ -29,20 +35,36 @@ Start the server:
   --no-login            accepts requests without login: any program on this computer
                         will be able to read and write all the data
 
-Create the first user, with the server stopped:
-  create-user
-  --dir PATH            directory of the database, created if it does not exist
+The other commands need the server to be stopped, and all of them need --dir.
+
+create-user             creates a user, who starts without access to anything
+set-password            replaces the password of a user
   --user NAME           name of the user
   --password-file PATH  reads the password from the only line of this file; without
                         it, asks for the password in the terminal. On Linux and
-                        macOS, only its owner can have permission to read it";
+                        macOS, only its owner can have permission to read it
+
+grant                   lets a user do more in a namespace
+revoke                  takes that away
+  --user NAME           name of the user
+  --namespace NAME      a namespace that exists
+  --read                reading values and ranges
+  --write               inserting, replacing and removing values
+
+list-users              shows every user and what each one can do
+list-changes            shows every change of access, from the oldest";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, PartialEq)]
 enum Command {
     Start(Arguments),
-    CreateUser(NewUser),
+    CreateUser(Credential),
+    SetPassword(Credential),
+    Grant(AccessChange),
+    Revoke(AccessChange),
+    ListUsers(PathBuf),
+    ListChanges(PathBuf),
 }
 
 #[derive(Debug, PartialEq)]
@@ -54,10 +76,18 @@ struct Arguments {
 }
 
 #[derive(Debug, PartialEq)]
-struct NewUser {
+struct Credential {
     dir: PathBuf,
     user: String,
     password_file: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+struct AccessChange {
+    dir: PathBuf,
+    user: String,
+    namespace: String,
+    rights: Rights,
 }
 
 fn main() -> ExitCode {
@@ -67,7 +97,20 @@ fn main() -> ExitCode {
     }
     let result = parse(env::args().skip(1)).and_then(|command| match command {
         Command::Start(arguments) => start(arguments),
-        Command::CreateUser(new) => create_user(new),
+        Command::CreateUser(new) => {
+            save_password(new, true, create_user)?;
+            println!("user created, without access to any namespace yet; see grant in --help");
+            Ok(())
+        }
+        Command::SetPassword(new) => {
+            save_password(new, false, set_password)?;
+            println!("password replaced");
+            Ok(())
+        }
+        Command::Grant(change) => change_access(change, grant),
+        Command::Revoke(change) => change_access(change, revoke),
+        Command::ListUsers(dir) => list(&dir, |db| Ok(admin::users(&list_users(db)?))),
+        Command::ListChanges(dir) => list(&dir, |db| Ok(admin::changes(&list_changes(db)?))),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -80,17 +123,26 @@ fn main() -> ExitCode {
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
     let mut args = args.peekable();
-    match args.next_if(|arg| arg == "create-user") {
-        Some(_) => parse_new_user(args).map(Command::CreateUser),
+    let command = args.next_if(|arg| !arg.starts_with("--"));
+    match command.as_deref() {
         None => parse_start(args).map(Command::Start),
+        Some("create-user") => parse_credential(args).map(Command::CreateUser),
+        Some("set-password") => parse_credential(args).map(Command::SetPassword),
+        Some("grant") => parse_access_change(args).map(Command::Grant),
+        Some("revoke") => parse_access_change(args).map(Command::Revoke),
+        Some("list-users") => parse_dir(args).map(Command::ListUsers),
+        Some("list-changes") => parse_dir(args).map(Command::ListChanges),
+        // Not repeated, as in `value`.
+        Some(_) => Err("unknown command; see --help".into()),
     }
 }
 
 fn parse_start(mut args: impl Iterator<Item = String>) -> Result<Arguments, Failure> {
+    let mut seen = Vec::new();
     let (mut dir, mut no_login) = (None, false);
     let mut namespaces = Vec::new();
     let mut port = DEFAULT_PORT;
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &["--namespace"])? {
         if name == "--no-login" {
             no_login = true;
             continue;
@@ -110,9 +162,10 @@ fn parse_start(mut args: impl Iterator<Item = String>) -> Result<Arguments, Fail
     })
 }
 
-fn parse_new_user(mut args: impl Iterator<Item = String>) -> Result<NewUser, Failure> {
+fn parse_credential(mut args: impl Iterator<Item = String>) -> Result<Credential, Failure> {
+    let mut seen = Vec::new();
     let (mut dir, mut user, mut password_file) = (None, None, None);
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
         let value = value(&name, &["--dir", "--user", "--password-file"], &mut args)?;
         match &name[..] {
             "--dir" => dir = Some(value.into()),
@@ -120,11 +173,67 @@ fn parse_new_user(mut args: impl Iterator<Item = String>) -> Result<NewUser, Fai
             _ => password_file = Some(value.into()),
         }
     }
-    Ok(NewUser {
+    Ok(Credential {
         dir: dir.ok_or("--dir is missing; see --help")?,
         user: user.ok_or("--user is missing; see --help")?,
         password_file,
     })
+}
+
+fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
+    let mut seen = Vec::new();
+    let (mut dir, mut user, mut namespace) = (None, None, None);
+    let mut rights = Rights::default();
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
+        match &name[..] {
+            "--read" => rights.read = true,
+            "--write" => rights.write = true,
+            _ => {
+                let value = value(&name, &["--dir", "--user", "--namespace"], &mut args)?;
+                match &name[..] {
+                    "--dir" => dir = Some(value.into()),
+                    "--user" => user = Some(value),
+                    _ => namespace = Some(value),
+                }
+            }
+        }
+    }
+    if rights.is_empty() {
+        return Err("--read, --write or both are missing; see --help".into());
+    }
+    Ok(AccessChange {
+        dir: dir.ok_or("--dir is missing; see --help")?,
+        user: user.ok_or("--user is missing; see --help")?,
+        namespace: namespace.ok_or("--namespace is missing; see --help")?,
+        rights,
+    })
+}
+
+fn parse_dir(mut args: impl Iterator<Item = String>) -> Result<PathBuf, Failure> {
+    let mut seen = Vec::new();
+    let mut dir = None;
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
+        dir = Some(value(&name, &["--dir"], &mut args)?.into());
+    }
+    Ok(dir.ok_or("--dir is missing; see --help")?)
+}
+
+/// The next option. Only the ones in `repeatable` can come again: with any other, one of
+/// the values would be left out without notice.
+fn option(
+    args: &mut impl Iterator<Item = String>,
+    seen: &mut Vec<String>,
+    repeatable: &[&str],
+) -> Result<Option<String>, Failure> {
+    let Some(name) = args.next() else {
+        return Ok(None);
+    };
+    // One that was seen is known, so it is not a password.
+    if seen.contains(&name) && !repeatable.contains(&&name[..]) {
+        return Err(format!("{name} can only be given once").into());
+    }
+    seen.push(name.clone());
+    Ok(Some(name))
 }
 
 /// Value of an option that has to be one of `known`.
@@ -162,15 +271,63 @@ fn open(dir: &Path) -> Result<Db, Failure> {
     Ok(db)
 }
 
-fn create_user(new: NewUser) -> Result<(), Failure> {
+/// Opens a database for a command that makes no sense in a new one, which would be
+/// created by mistake.
+fn open_existing(dir: &Path) -> Result<Db, Failure> {
+    // An interrupted creation can leave an empty control file.
+    let control = fs::metadata(dir.join("control"));
+    let started = control.is_ok_and(|file| file.is_file() && file.len() > 0);
+    if !started || !dir.join("data").is_file() || !dir.join("wal").is_dir() {
+        return Err("there is no database in this directory, or part of it is missing".into());
+    }
+    open(dir)
+}
+
+/// Closes the database whether `run` works or not, so that the next opening is fast.
+fn with<T>(db: Db, run: impl FnOnce(&Db) -> Result<T, UserError>) -> Result<T, Failure> {
+    let result = run(&db);
+    let closed = db.close();
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
+fn save_password(
+    new: Credential,
+    can_create: bool,
+    save: fn(&Db, &str, &str) -> Result<(), UserError>,
+) -> Result<(), Failure> {
     let password = match &new.password_file {
         Some(path) => password_from_file(path)?,
         None => password_from_terminal()?,
     };
-    let db = open(&new.dir)?;
-    create_first_user(&db, &new.user, &password)?;
-    db.close()?;
-    println!("user created");
+    let db = match can_create {
+        true => open(&new.dir)?,
+        false => open_existing(&new.dir)?,
+    };
+    with(db, |db| save(db, &new.user, &password))
+}
+
+fn change_access(
+    change: AccessChange,
+    apply: fn(&Db, &str, &[u8], Rights) -> Result<bool, UserError>,
+) -> Result<(), Failure> {
+    let db = open_existing(&change.dir)?;
+    let (user, namespace) = (&change.user, change.namespace.as_bytes());
+    let changed = with(db, |db| apply(db, user, namespace, change.rights))?;
+    println!(
+        "{}",
+        if changed {
+            "access changed"
+        } else {
+            "nothing to change"
+        }
+    );
+    Ok(())
+}
+
+fn list(dir: &Path, text: fn(&Db) -> Result<String, UserError>) -> Result<(), Failure> {
+    print!("{}", with(open_existing(dir)?, text)?);
     Ok(())
 }
 
@@ -256,7 +413,13 @@ fn start(arguments: Arguments) -> Result<(), Failure> {
             eprintln!("warning: no login; any program on this computer can use all the data");
             Server::bind_without_login(db, arguments.port, settings).await?
         } else {
-            eprintln!("warning: there are no permissions yet; every user can use all the data");
+            // Databases from before permissions start like this.
+            if let Ok(users) = list_users(&db)
+                && !users.is_empty()
+                && users.iter().all(|user| user.access.is_empty())
+            {
+                eprintln!("warning: no user can read or write anything yet; see grant in --help");
+            }
             Server::bind(db, arguments.port, settings).await?
         };
         println!("listening on {}", server.local_addr()?);
@@ -323,7 +486,7 @@ mod tests {
     #[test]
     fn a_new_user_needs_a_name_and_a_directory() {
         let new = |password_file: Option<&str>| {
-            Ok(Command::CreateUser(NewUser {
+            Ok(Command::CreateUser(Credential {
                 dir: "x".into(),
                 user: "ana".into(),
                 password_file: password_file.map(PathBuf::from),
@@ -347,9 +510,93 @@ mod tests {
             "--no-login --dir x --host 0.0.0.0",
             "--no-login --dir x extra",
             "--dir x create-user",
+            "create-users --dir x --user ana",
+            "list-users",
+            "list-users --dir x --user ana",
+            "list-changes --dir x extra",
+            "set-password --dir x",
+            "grant --dir x --user ana --namespace app",
+            "grant --dir x --user ana --read",
+            "grant --dir x --namespace app --read",
+            "grant --user ana --namespace app --read",
+            "grant --dir x --user ana --namespace a --namespace b --read",
+            "revoke --dir x --user ana --namespace app",
+            "revoke --dir x --user ana --namespace app --admin",
             "create-user --dir x --user ana --no-login",
         ] {
             assert!(parse_all(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn repeated_options_are_refused() {
+        for (args, options) in [
+            (
+                "--no-login --port 5 --dir x",
+                &["--no-login", "--port 5", "--dir x"][..],
+            ),
+            (
+                "create-user --user a --password-file f --dir x",
+                &["--user a", "--user b", "--password-file f", "--dir y"],
+            ),
+            (
+                "set-password --user a --password-file f --dir x",
+                &["--user a", "--user b", "--password-file f", "--dir y"],
+            ),
+            (
+                "grant --user a --namespace n --read --write --dir x",
+                &[
+                    "--user a",
+                    "--user b",
+                    "--namespace m",
+                    "--read",
+                    "--write",
+                    "--dir y",
+                ],
+            ),
+            (
+                "revoke --user a --namespace n --read --write --dir x",
+                &[
+                    "--user a",
+                    "--user b",
+                    "--namespace m",
+                    "--read",
+                    "--write",
+                    "--dir y",
+                ],
+            ),
+            ("list-users --dir x", &["--dir x", "--dir y"]),
+            ("list-changes --dir x", &["--dir x", "--dir y"]),
+        ] {
+            assert!(parse_all(args).is_ok(), "{args}");
+            for option in options {
+                let e = parse_all(&format!("{args} {option}")).unwrap_err();
+                assert!(
+                    e.ends_with("can only be given once"),
+                    "{args} {option}: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn access_changes_name_every_right() {
+        for (args, read, write) in [
+            ("--read", true, false),
+            ("--write", false, true),
+            ("--write --read", true, true),
+        ] {
+            let change = || AccessChange {
+                dir: "x".into(),
+                user: "ana".into(),
+                namespace: "app".into(),
+                rights: Rights { read, write },
+            };
+            let args = format!("--dir x --user ana {args} --namespace app");
+            let grant = parse_all(&format!("grant {args}"));
+            assert_eq!(grant, Ok(Command::Grant(change())));
+            let revoke = parse_all(&format!("revoke {args}"));
+            assert_eq!(revoke, Ok(Command::Revoke(change())));
         }
     }
 
@@ -361,8 +608,12 @@ mod tests {
             "hunter2",
             "-phunter2",
         ] {
-            let args = format!("create-user --dir x --user ana {args}");
-            let e = parse_all(&args).unwrap_err();
+            for command in ["create-user", "set-password"] {
+                let args = format!("{command} --dir x --user ana {args}");
+                let e = parse_all(&args).unwrap_err();
+                assert!(!e.contains("hunter2"), "{e}");
+            }
+            let e = parse_all(args).unwrap_err();
             assert!(!e.contains("hunter2"), "{e}");
         }
     }

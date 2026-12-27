@@ -15,6 +15,10 @@ use crate::error::{Result, corrupt};
 use crate::page::{self, Identity, Kind, MAX_INTERNAL, Page, PageId, Reference, Value};
 use crate::pager::{Attempt, Change, Pager, Read, Stop, Write};
 
+/// Values outside the leaf that [`Tree::drop_part`] frees at once. The first page of
+/// each has to be in the cache at the same time.
+const DROPPED_VALUES: usize = 8;
+
 /// Result of a scan.
 #[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -66,6 +70,22 @@ struct Leaf<L> {
     lsn: u64,
     /// First key that is not in this leaf, or `None` in the last one.
     end: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+enum Content<'v> {
+    Value(&'v [u8]),
+    NewTree,
+}
+
+impl<'v> Content<'v> {
+    /// Of a new tree, only the size is right until its root is known.
+    fn value(self) -> &'v [u8] {
+        match self {
+            Content::Value(value) => value,
+            Content::NewTree => &[0; size_of::<PageId>()],
+        }
+    }
 }
 
 enum Found {
@@ -238,6 +258,17 @@ impl<'a, D: Dir> Tree<'a, D> {
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<u64> {
+        self.put_content(key, Content::Value(value))
+    }
+
+    /// Creates an empty tree and puts its root as the value of `key`, all in one
+    /// record, so that no crash leaves a tree that nothing refers to.
+    pub fn put_new_tree(&self, key: &[u8]) -> Result<u64> {
+        self.put_content(key, Content::NewTree)
+    }
+
+    fn put_content(&self, key: &[u8], content: Content<'_>) -> Result<u64> {
+        let value = content.value();
         let identity = if page::fits_inline(key, value) {
             0
         } else {
@@ -251,7 +282,7 @@ impl<'a, D: Dir> Tree<'a, D> {
             } else {
                 vec![self.leaf_for_write(key)?.latch]
             };
-            self.try_put(path, key, value, identity, &whole_path)
+            self.try_put(path, key, content, identity, &whole_path)
         })
     }
 
@@ -259,10 +290,12 @@ impl<'a, D: Dir> Tree<'a, D> {
         &self,
         mut path: Vec<Write<'a>>,
         key: &[u8],
-        value: &[u8],
+        content: Content<'_>,
         identity: Identity,
         whole_path: &Cell<bool>,
     ) -> Attempt<u64> {
+        let value = content.value();
+        let is_new_tree = matches!(content, Content::NewTree);
         let slot = path.pop().ok_or(Stop::Restart)?;
         let mut leaf = slot.page.clone();
         let mut old_pages = Vec::new();
@@ -293,7 +326,7 @@ impl<'a, D: Dir> Tree<'a, D> {
             whole_path.set(true);
             return Err(Stop::Restart);
         }
-        if fits && inline && old_pages.is_empty() {
+        if fits && inline && old_pages.is_empty() && !is_new_tree {
             let _ = leaf.insert_cell(position, &cell);
             return self.pager.commit(vec![Change { slot, page: leaf }]);
         }
@@ -317,6 +350,13 @@ impl<'a, D: Dir> Tree<'a, D> {
                 identity,
             };
             cell = page::leaf_cell(key, &Value::Overflow(reference));
+        }
+
+        if is_new_tree {
+            let (id, slot) = allocation.take()?;
+            let page = Page::new(Kind::Leaf, id, 0);
+            changes.push(Change { slot, page });
+            cell = page::leaf_cell(key, &Value::Inline(&id.to_le_bytes()));
         }
 
         // From the leaf up, until a page has room.
@@ -358,6 +398,11 @@ impl<'a, D: Dir> Tree<'a, D> {
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<u64> {
+        self.delete_and_free(key, None)
+    }
+
+    /// Removes a key and frees a page with it. Without the key, does nothing.
+    pub fn delete_and_free(&self, key: &[u8], also: Option<PageId>) -> Result<u64> {
         let whole_path = Cell::new(false);
         self.pager.run(|| {
             let mut path = Vec::new();
@@ -385,34 +430,74 @@ impl<'a, D: Dir> Tree<'a, D> {
                 return Err(Stop::Restart);
             }
             let mut freed = self.pages_of(&slot.page, i)?;
+            freed.extend(also);
             let mut leaf = slot.page.clone();
             leaf.remove_cell(i);
             if freed.is_empty() && (leaf.count() > 0 || leaf.id() == self.root) {
                 return self.pager.commit(vec![Change { slot, page: leaf }]);
             }
 
-            let mut allocation = self.allocator.begin(self.pager);
-            // From the leaf up, removes the pages that are left with nothing.
-            let (mut slot, mut page) = (slot, leaf);
-            let mut empty = page.count() == 0;
-            let mut unused = Vec::new();
-            while empty && page.id() != self.root {
-                freed.push(page.id());
-                unused.push(slot);
-                slot = path.pop().ok_or(Stop::Restart)?;
-                page = slot.page.clone();
-                empty = page.count() == 0;
-                if !empty {
-                    page.remove_child(page.child_index(key));
-                }
+            self.prune(path, Change { slot, page: leaf }, freed, key)
+        })
+    }
+
+    /// Commits a leaf that lost cells, and frees the pages that they used. From the
+    /// leaf up, also removes the pages that are left with nothing.
+    fn prune(
+        &self,
+        mut path: Vec<Write<'a>>,
+        leaf: Change<'a>,
+        mut freed: Vec<PageId>,
+        key: &[u8],
+    ) -> Attempt<u64> {
+        let mut allocation = self.allocator.begin(self.pager);
+        let Change { mut slot, mut page } = leaf;
+        let mut empty = page.count() == 0;
+        let mut unused = Vec::new();
+        while empty && page.id() != self.root {
+            freed.push(page.id());
+            unused.push(slot);
+            slot = path.pop().ok_or(Stop::Restart)?;
+            page = slot.page.clone();
+            empty = page.count() == 0;
+            if !empty {
+                page.remove_child(page.child_index(key));
             }
-            if empty && !page.is_leaf() {
-                page = Page::new(Kind::Leaf, self.root, 0);
+        }
+        if empty && !page.is_leaf() {
+            page = Page::new(Kind::Leaf, self.root, 0);
+        }
+        for id in freed {
+            allocation.free(id)?;
+        }
+        allocation.commit(vec![Change { slot, page }])
+    }
+
+    /// Removes the first leaf, or a part of it if it has many large values. Returns
+    /// `None` if there is nothing left but an empty root.
+    ///
+    /// What is left is always a valid tree. Nobody else can be using it.
+    pub fn drop_part(&self) -> Result<Option<u64>> {
+        // Before every key, so it leads to the first leaf.
+        let key = &[];
+        self.pager.run(|| {
+            let mut path = self.path_for_write(key, |page| page.count() > 0)?;
+            let slot = path.pop().ok_or(Stop::Restart)?;
+            let mut page = slot.page.clone();
+            if page.count() == 0 {
+                return Ok(None);
             }
-            for id in freed {
-                allocation.free(id)?;
+            let mut freed = Vec::new();
+            let mut values = 0;
+            while page.count() > 0 && values < DROPPED_VALUES {
+                let last = page.count() - 1;
+                let pages = self.pages_of(&page, last)?;
+                values += usize::from(!pages.is_empty());
+                freed.extend(pages);
+                page.remove_cell(last);
             }
-            allocation.commit(vec![Change { slot, page }])
+            self.prune(path, Change { slot, page }, freed, key)
+                .map(Some)
         })
     }
 

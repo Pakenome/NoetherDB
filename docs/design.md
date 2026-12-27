@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), with login (part of D13), but only on the same computer and without permissions: see [what is missing](#server-parts-still-missing).
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), with login and permissions per namespace (part of D13), but only on the same computer: see [what is missing](#server-parts-still-missing).
 
 NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -58,13 +58,29 @@ Bitmap pages record which pages are in use. Only operations that add or free pag
 - **Decision:** each namespace has its own tree. The root page of each tree never moves: when the root splits, its contents move down to new pages.
 - **Reason:** a scan cannot cross into another namespace, not even through a prefix calculation error. A fixed root removes the need for an extra latch on the root pointer.
 
+The catalog, which is one more tree, maps each name to its root.
+
+**Creating a namespace** is a single WAL record, with the root page, the bitmap and the name. So a crash leaves it whole or leaves nothing. The same holds for every operation that takes or frees pages, such as splits, new roots and large values: the pages and what refers to them change in the same record.
+
+- **Limit:** versions before this rule used two records, and a crash between them left one page marked as in use for good. `verify` counts such pages as `leaked`. They only waste space, 4 KiB each. The database does not recover them, because knowing that nothing refers to a page requires reading every tree, and doing so at each opening would make it slow.
+
+**Removing a namespace** has two parts:
+
+1. The catalog gets an entry for the removed tree, under a key longer than any name, and then loses the name. The removal is confirmed when both are durable. After a crash between the two, the database finds both when it opens, drops the entry, and the namespace stays whole.
+2. A thread frees the pages, one leaf at a time. After each step, what is left is a valid tree, so a crash loses no page. The last step frees the root and removes the entry, in a single WAL record. After reopening, it goes on from where it stopped. If the catalog is damaged, the database opens but frees nothing.
+
+- **Who was using it:** the removal waits for the operations in progress on the namespace. Later ones, through an old reference, get `NamespaceRemoved`, but only when the removal is durable (D5). A write from before the removal still gets its own result.
+- **Same name:** it can be created again at once, with another tree, and starts empty. Old references do not reach it.
+- **Reason:** the removal does not depend on the size of the namespace, and no operation ever sees a page that already belongs to another one. The formats of the pages, the WAL and the control file did not change.
+- **Cost:** the space comes back gradually, and only inside the data file, which does not shrink.
+
 ### D3. Per-page latches, always top-down
 
 - **Decision:** latch coupling. Reads use shared latches. Writes descend with shared latches and take an exclusive latch only on the leaf. If the leaf must be split or removed, the descent restarts with exclusive latches, releasing ancestors as soon as they are safe.
 - **Reason:** almost every write affects only the leaf, so the root does not become a bottleneck. A single acquisition order prevents deadlock.
 - **Rule:** no page latch is held during a disk read, an `fsync`, or an `.await`. If a page is not in the cache, the operation releases its latches, loads the page, and restarts the descent.
 
-There is no global tree lock. Two shared points remain: the cache table, which is split into partitions, and the reservation of a WAL position, which is a short critical section. Both will be measured.
+There is no global tree lock. Three shared points remain: the cache table, which is split into partitions; the reservation of a WAL position, which is a short critical section; and a lock per namespace, which operations share and only its removal takes exclusively. They will be measured.
 
 ### D4. Scans without pointers between leaves
 
@@ -133,6 +149,8 @@ Space limits:
   - **the reserve,** the data file stops growing. A `put` that needs a new page returns `DISK_FULL`, unless a `delete` freed one;
   - **half of it,** every `put` returns `DISK_FULL`;
   - **a quarter of it,** `delete` does too, because it also writes to the WAL. The last quarter is for writes already on their way.
+- Removing a namespace works for as long as `delete` does. If the catalog needs one more page for it, the data file can grow, down to the same quarter. Without this, a full disk could prevent the operation that frees the most space.
+- Freeing the pages of a removed namespace follows the same limits as the writes, waits for the WAL every 32 steps, and is slowed down with them. So a large namespace does not fill the WAL at once.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
 - A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
 - Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB until its record is in the log, and as its real size from there until it is durable. So with many of them at once, refusals can start a little earlier.
@@ -145,16 +163,27 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 #### Storage parts still missing
 
-- Quotas and removal of namespaces.
+- Quotas of namespaces.
 
 #### Server parts still missing
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
-- Permissions (D13). **Any user who logs in can read and write every namespace.** With `--no-login`, any program on the computer can.
-- More than one user, and changing or removing a password. Today there is only the command that creates the first user.
-- The maximum share of the queue per user (D10), because there is only one user.
-- Administration over the network. Namespaces are created with `--namespace` when the server starts.
+- Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
+- The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
+- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
+- Namespace administrators, and more than one server administrator.
+- Removing a user.
+- Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
+- Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
+
+Required before accepting connections from outside:
+
+- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
+- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
+- Recording who created each user and who changed each password.
+- A solution for the login block between users who share an IP (D13).
 
 ### D10. Tokio for the network, dedicated threads for storage
 
@@ -247,7 +276,19 @@ Permissions:
 - The default is to deny. No administration role includes reading or writing data.
 - An administrator can grant access to themselves. Preventing this would be an illusion, because they could use another account. For this reason, every permission change is explicit and recorded: who made it, for whom, on which namespace, and when.
 - The first credential has server administration. The last server administrator cannot be removed.
-- The check lives in a single place, before the request reaches the storage.
+- The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
+- Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
+- Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
+- The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
+- **Limits:** the server does not notice
+  - someone who changes the files on purpose, who can also change the count;
+  - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
+  - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
+- **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
+- **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
+- Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 
 ### D14. Sensitive data in memory and logs
