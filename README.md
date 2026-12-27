@@ -71,7 +71,7 @@ cargo run --release -p noether-server -- create-user --dir my-data --user ana
 cargo run --release -p noether-server -- --dir my-data --namespace users
 ```
 
-It listens on `127.0.0.1:18820` until you press Ctrl+C. There are no permissions yet, so **anyone who logs in can read and write all the data**. To read the password from a file, use `--password-file`. With `--no-login`, the server needs no user, and any program on the computer can use all the data. There is no client library either: the messages are in [protocol.rs](crates/noether-server/src/protocol.rs), and the [design](docs/design.md#server-parts-still-missing) lists what is missing.
+It listens on `127.0.0.1:18820` until you press Ctrl+C. There are no permissions yet, so **anyone who logs in can read and write all the data**. To read the password from a file, use `--password-file`. On Linux and macOS, only you can have permission to read it (`chmod 600`); on Windows, this is not checked. With `--no-login`, the server needs no user, and any program on the computer can use all the data. There is no client library either: the messages are in [protocol.rs](crates/noether-server/src/protocol.rs), and the [design](docs/design.md#server-parts-still-missing) lists what is missing.
 
 ## Next steps
 

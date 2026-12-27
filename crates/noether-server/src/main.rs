@@ -34,7 +34,8 @@ Create the first user, with the server stopped:
   --dir PATH            directory of the database, created if it does not exist
   --user NAME           name of the user
   --password-file PATH  reads the password from the only line of this file; without
-                        it, asks for the password in the terminal";
+                        it, asks for the password in the terminal. On Linux and
+                        macOS, only its owner can have permission to read it";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -185,6 +186,25 @@ fn password_from_terminal() -> Result<Zeroizing<String>, Failure> {
     Ok(password)
 }
 
+/// Refuses a password file that other users can read. It looks at the open file, so it
+/// cannot be swapped for another one after this.
+#[cfg(unix)]
+fn check_private(file: &File) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = file.metadata();
+    let metadata = metadata.map_err(|e| format!("could not check the password file: {e}"))?;
+    if metadata.permissions().mode() & 0o044 == 0 {
+        return Ok(());
+    }
+    Err("other users can read the password file; run chmod 600 on it".into())
+}
+
+/// There is no such check on Windows.
+#[cfg(not(unix))]
+fn check_private(_: &File) -> Result<(), Failure> {
+    Ok(())
+}
+
 /// The errors never show what is in the file.
 fn password_from_file(path: &Path) -> Result<Zeroizing<String>, Failure> {
     let failed = |e| format!("could not read the password file: {e}");
@@ -192,6 +212,7 @@ fn password_from_file(path: &Path) -> Result<Zeroizing<String>, Failure> {
     // never grows, which would leave copies behind.
     let mut bytes = Zeroizing::new([0; MAX_PASSWORD + 3]);
     let mut file = File::open(path).map_err(failed)?;
+    check_private(&file)?;
     let mut len = 0;
     while len < bytes.len() {
         match file.read(&mut bytes[len..]) {

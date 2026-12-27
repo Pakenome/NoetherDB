@@ -211,6 +211,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 - Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.
+- **Arquivo de senha:** no Linux e no macOS, o `create-user` recusa um que grupo ou outros possam ler. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
 - TLS usa rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
 
 ### D13. Autenticação e autorização

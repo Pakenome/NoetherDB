@@ -456,6 +456,19 @@ fn program(args: &[&str], folder: &Path) -> Command {
     command
 }
 
+/// Writes a password file that only its owner can read, or the program refuses it.
+fn write_private(file: &Path, contents: &[u8]) {
+    fs::write(file, contents).unwrap();
+    #[cfg(unix)]
+    set_mode(file, 0o600);
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// Everything that the program wrote, which can never have the password.
 fn text(output: &Output) -> String {
     let text = [&output.stdout[..], &output.stderr[..]].concat();
@@ -476,7 +489,7 @@ fn the_program_needs_a_user_and_never_shows_the_password() {
     fs::create_dir(&files.0).unwrap();
     let file = files.0.join("password");
     let create = |contents: &[u8]| {
-        fs::write(&file, contents).unwrap();
+        write_private(&file, contents);
         let args = ["create-user", "--user", USER, "--password-file"];
         let args = [&args[..], &[file.to_str().unwrap()]].concat();
         program(&args, dir).output().unwrap()
@@ -729,7 +742,7 @@ fn a_user_is_created_completely_or_not_at_all() {
     let files = Folder::new();
     fs::create_dir(&files.0).unwrap();
     let file = files.0.join("password");
-    fs::write(&file, PASSWORD).unwrap();
+    write_private(&file, PASSWORD.as_bytes());
     let file = file.to_str().unwrap();
     let create = ["create-user", "--user", USER, "--password-file", file];
     let (mut before, mut after) = (0, 0);
@@ -783,9 +796,9 @@ fn the_password_file_can_have_the_largest_password_and_must_exist() {
     assert!(!folder.0.exists());
 
     let largest = "h".repeat(MAX_PASSWORD);
-    fs::write(&file, format!("{largest}h")).unwrap();
+    write_private(&file, format!("{largest}h").as_bytes());
     assert!(!program(&args, &folder.0).output().unwrap().status.success());
-    fs::write(&file, format!("{largest}\r\n")).unwrap();
+    write_private(&file, format!("{largest}\r\n").as_bytes());
     let output = program(&args, &folder.0).output().unwrap();
     assert!(output.status.success(), "{}", text(&output));
 
@@ -930,4 +943,29 @@ fn leaving_during_the_wait_frees_the_place_but_keeps_the_wait() {
         .iter()
         .filter(|r| **r == Err(ErrorCode::LoginFailed));
     assert_eq!(failed.count(), 1, "{results:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_password_file_that_others_can_read_is_refused() {
+    let (folder, files) = (Folder::new(), Folder::new());
+    fs::create_dir(&files.0).unwrap();
+    let file = files.0.join("password");
+    write_private(&file, PASSWORD.as_bytes());
+    let args = ["create-user", "--user", USER, "--password-file"];
+    let args = [&args[..], &[file.to_str().unwrap()]].concat();
+    for mode in [0o640, 0o604, 0o644] {
+        set_mode(&file, mode);
+        let output = program(&args, &folder.0).output().unwrap();
+        assert!(!output.status.success(), "{mode:o}");
+        assert!(text(&output).contains("chmod 600"), "{mode:o}");
+        // The database is not even created.
+        assert!(!folder.0.exists());
+    }
+    for mode in [0o600, 0o400] {
+        let folder = Folder::new();
+        set_mode(&file, mode);
+        let output = program(&args, &folder.0).output().unwrap();
+        assert!(output.status.success(), "{mode:o}: {}", text(&output));
+    }
 }

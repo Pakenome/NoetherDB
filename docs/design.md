@@ -211,6 +211,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 - There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.
+- **Password file:** on Linux and macOS, `create-user` refuses one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
 - TLS uses rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
 ### D13. Authentication and authorization
