@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
@@ -366,6 +366,75 @@ fn the_commands_manage_users_and_access() {
     assert_eq!(Response::decode(&new), Ok((1, Response::Done)));
     assert_eq!(Response::decode(&answers[0]), Ok((1, Response::NotFound)));
     assert_eq!(Response::decode(&answers[1]), Ok((1, denied())));
+}
+
+/// Everything in a directory, with the contents of the files.
+fn contents(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.push((path.clone(), None));
+            all.extend(contents(&path));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            all.push((path, Some(bytes)));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// Only `create-user` and starting the server create a database.
+#[test]
+fn commands_for_an_existing_database_leave_other_directories_alone() {
+    let files = Folder::new();
+    let file = password_file(&files, PASSWORD);
+    let set_password = ["set-password", "--user", USER, "--password-file", &file];
+    let commands = [
+        vec!["list-users"],
+        vec!["list-changes"],
+        on("grant", USER, &["--read"]),
+        on("revoke", USER, &["--read"]),
+        set_password.to_vec(),
+    ];
+    let refused = |dir: &Path| {
+        let before = contents(dir);
+        for command in &commands {
+            let (success, shown) = run(command, dir);
+            assert!(!success && shown.contains("no database"), "{shown}");
+            assert!(contents(dir) == before, "{command:?} changed the directory");
+        }
+    };
+    let folder = Folder::new();
+    let dir = &folder.0;
+    fs::create_dir(dir).unwrap();
+    refused(dir);
+    fs::write(dir.join("notes"), b"mine").unwrap();
+    refused(dir);
+    // Files of someone else, with the same name as the ones of a database.
+    fs::write(dir.join("control"), b"mine").unwrap();
+    refused(dir);
+    fs::write(dir.join("data"), b"mine").unwrap();
+    refused(dir);
+    // A database whose creation was interrupted.
+    fs::write(dir.join("control"), b"").unwrap();
+    fs::write(dir.join("data"), b"").unwrap();
+    fs::create_dir(dir.join("wal")).unwrap();
+    refused(dir);
+    works(
+        &["create-user", "--user", USER, "--password-file", &file],
+        dir,
+    );
+    works(&["list-users"], dir);
+    // A real one that lost a part.
+    for part in ["control", "data", "wal"] {
+        let (from, to) = (dir.join(part), dir.join("moved"));
+        fs::rename(&from, &to).unwrap();
+        refused(dir);
+        fs::rename(&to, &from).unwrap();
+    }
+    works(&["list-users"], dir);
 }
 
 /// Databases from before permissions have a user and no record of any change.

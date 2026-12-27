@@ -8,7 +8,7 @@
 
 mod admin;
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -254,10 +254,13 @@ fn open(dir: &Path) -> Result<Db, Failure> {
 /// Opens a database for a command that makes no sense in a new one, which would be
 /// created by mistake.
 fn open_existing(dir: &Path) -> Result<Db, Failure> {
-    match dir.is_dir() {
-        true => open(dir),
-        false => Err("there is no database in this directory".into()),
+    // An interrupted creation can leave an empty control file.
+    let control = fs::metadata(dir.join("control"));
+    let started = control.is_ok_and(|file| file.is_file() && file.len() > 0);
+    if !started || !dir.join("data").is_file() || !dir.join("wal").is_dir() {
+        return Err("there is no database in this directory, or part of it is missing".into());
     }
+    open(dir)
 }
 
 /// Closes the database whether `run` works or not, so that the next opening is fast.
