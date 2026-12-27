@@ -30,7 +30,7 @@ pub struct Settings {
     /// Requests of a connection still without an answer. The server does not read
     /// more until one is answered.
     pub requests_per_connection: usize,
-    /// Threads that use the storage. A write keeps one busy until it is durable.
+    /// Threads that use the storage. A write leaves its thread once it is in the log.
     pub threads: usize,
     /// Requests that wait for a thread. More are refused as busy.
     pub queue: usize,

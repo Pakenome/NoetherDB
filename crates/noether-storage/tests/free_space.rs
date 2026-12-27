@@ -37,6 +37,8 @@ struct Plan {
     delay: AtomicU64,
     /// The same, only for the second question of each pair in the background.
     late: AtomicU64,
+    /// Milliseconds that a sync of the log takes.
+    sync: AtomicU64,
     questions: AtomicUsize,
     background_questions: AtomicUsize,
     /// Least free space seen after any write.
@@ -158,6 +160,9 @@ impl LogFile for SlowFile {
     }
 
     fn sync(&self) -> io::Result<()> {
+        if !self.is_data {
+            thread::sleep(Duration::from_millis(self.owner.plan.sync.load(Relaxed)));
+        }
         self.file.sync()
     }
 }
@@ -635,4 +640,108 @@ fn an_answer_older_than_a_growth_does_not_bring_space_back() {
         assert!(spare >= 0, "{} KiB below the limit", -spare);
         db.verify().unwrap();
     }
+}
+
+/// Many more writes than threads are on their way to the log, with little space. What
+/// was accepted fits, without the half of the reserve that is not for the log, and
+/// the checkpoint and the closing still work.
+#[test]
+fn accepted_writes_that_nobody_waits_for_always_fit() {
+    within(60, || {
+        for (sync, delay, extra) in [(0, 0, 3), (5, 0, 9), (5, 20, 12), (30, 5, 12), (30, 50, 20)] {
+            let context = format!("sync {sync}, delay {delay}, extra {extra}");
+            let dir = Slow::default();
+            let db = open(&dir).unwrap();
+            let space = db.create_namespace(b"a").unwrap();
+            // Free pages, so that only the log grows from here on.
+            for t in 0..40u8 {
+                space.put(&[t], &[1; 60_000]).unwrap();
+            }
+            for t in 0..20u8 {
+                space.delete(&[t]).unwrap();
+            }
+            db.checkpoint().unwrap();
+            dir.plan.sync.store(sync, Relaxed);
+            dir.plan.delay.store(delay, Relaxed);
+            dir.leave(RESERVE / 2 + extra * MIB);
+            dir.plan.lowest.store(u64::MAX, Relaxed);
+            let (accepted, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (told, failed) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+            thread::scope(|scope| {
+                for t in 20..26u8 {
+                    let (space, accepted, refused) = (&space, &accepted, &refused);
+                    let (told, failed) = (&told, &failed);
+                    scope.spawn(move || {
+                        for i in 0..80 {
+                            match space.start_put(&[t], &[i; 60_000]) {
+                                Ok(put) => {
+                                    accepted.fetch_add(1, Relaxed);
+                                    let (told, failed) = (Arc::clone(told), Arc::clone(failed));
+                                    put.then(move |result| {
+                                        failed.fetch_add(usize::from(result.is_err()), Relaxed);
+                                        told.fetch_add(1, Relaxed);
+                                    });
+                                }
+                                Err(Error::DiskFull) => _ = refused.fetch_add(1, Relaxed),
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                    });
+                }
+            });
+            db.checkpoint().unwrap();
+            db.verify().unwrap();
+            let (accepted, refused) = (accepted.into_inner(), refused.into_inner());
+            db.close().unwrap();
+            let spare = dir.plan.lowest.load(Relaxed) as i64 - (RESERVE / 2) as i64;
+            println!(
+                "{context}: accepted {accepted}, refused {refused}, {} KiB",
+                spare / 1024
+            );
+            assert_eq!(told.load(Relaxed), accepted, "{context}");
+            assert_eq!(failed.load(Relaxed), 0, "{context}");
+            assert!(spare >= 0, "{context}: {} bytes below the limit", -spare);
+        }
+    });
+}
+
+/// The disk stops, so the writes wait and the system knows nothing about them. New
+/// answers must not bring their space back.
+#[test]
+fn writes_that_wait_for_the_disk_keep_their_space() {
+    within(60, || {
+        let dir = Slow::default();
+        let db = open(&dir).unwrap();
+        let space = db.create_namespace(b"a").unwrap();
+        for _ in 0..3 {
+            space.put(b"k", &[1; 60_000]).unwrap();
+        }
+        db.checkpoint().unwrap();
+        space.put(b"k", &[1; 60_000]).unwrap();
+        let extra = 700 * KIB;
+        dir.leave(RESERVE / 2 + extra);
+        dir.plan.lowest.store(u64::MAX, Relaxed);
+        dir.disk.hold_syncs();
+        let mut accepted = 0;
+        for i in 0..30u8 {
+            match space.start_put(b"k", &[i; 60_000]) {
+                Ok(put) => {
+                    put.then(|result| result.unwrap());
+                    accepted += 1;
+                }
+                Err(Error::DiskFull) => break,
+                Err(e) => panic!("{e}"),
+            }
+            // Long enough for the thread to ask again.
+            if i % 3 == 0 {
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+        dir.disk.release_syncs();
+        db.close().unwrap();
+        println!("accepted {accepted}");
+        assert!(accepted >= 5, "refused too early, after {accepted}");
+        assert!(accepted * 60_000 <= extra, "accepted {accepted}");
+        assert!(dir.plan.lowest.load(Relaxed) >= RESERVE / 2);
+    });
 }

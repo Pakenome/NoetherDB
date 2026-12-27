@@ -71,7 +71,8 @@ pub struct Report {
 
 /// An open database.
 ///
-/// Can be shared between threads. Operations block until their result is durable.
+/// Can be shared between threads. Operations block until their result is durable,
+/// except the ones that return a [`Pending`].
 /// Dropping it is safe, but [`Db::close`] makes the next opening faster.
 pub struct Db<D: Dir = StdDir> {
     core: Arc<Core<D>>,
@@ -103,6 +104,61 @@ struct Signal {
 pub struct Namespace<'a, D: Dir = StdDir> {
     core: &'a Core<D>,
     root: PageId,
+}
+
+/// Result of an operation that may depend on changes that are not durable yet.
+///
+/// A crash can still undo them, so the result is only available once they are. For a
+/// write, dropping this does not undo it: its outcome is just not known.
+#[must_use = "the operation is not confirmed yet"]
+pub struct Pending<'a, T, D: Dir = StdDir> {
+    core: &'a Core<D>,
+    value: T,
+    lsn: u64,
+}
+
+impl<'a, T, D: Dir> Pending<'a, T, D> {
+    /// Whether [`Pending::wait`] would return at once.
+    pub fn is_durable(&self) -> bool {
+        self.core.pager.wal.is_durable(Lsn(self.lsn))
+    }
+
+    /// Blocks until the result is durable.
+    pub fn wait(self) -> Result<T> {
+        let Pager { wal, health, .. } = &self.core.pager;
+        let durable = wal.wait_durable(Lsn(self.lsn));
+        durable.map_err(|e| health.note(e.into()))?;
+        Ok(self.value)
+    }
+
+    /// Calls `done` once the result is durable, or with the error if that fails,
+    /// without blocking.
+    ///
+    /// `done` is always called exactly once, even if the database is closed or dropped
+    /// meanwhile. It runs here if the answer is already known, and otherwise on the
+    /// thread that writes the log. So it must be quick, because every write waits for
+    /// it, and must not use the database or drop it.
+    pub fn then(self, done: impl FnOnce(Result<T>) + Send + 'static)
+    where
+        T: Send + 'static,
+    {
+        let Pager { wal, health, .. } = &self.core.pager;
+        let (health, value) = (Arc::clone(health), self.value);
+        wal.on_durable(Lsn(self.lsn), move |durable| {
+            // Before anyone hears of the failure, the database is already stopped.
+            let durable = durable.map_err(|e| health.note(e.into()));
+            done(durable.map(|()| value));
+        });
+    }
+
+    /// Changes the result that will be available.
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Pending<'a, U, D> {
+        Pending {
+            core: self.core,
+            value: change(self.value),
+            lsn: self.lsn,
+        }
+    }
 }
 
 impl Db {
@@ -302,30 +358,46 @@ impl<D: Dir> Drop for Db<D> {
     }
 }
 
-impl<D: Dir> Namespace<'_, D> {
+impl<'a, D: Dir> Namespace<'a, D> {
     /// Value of a key, or `None`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.start_get(key)?.wait()
+    }
+
+    /// Like [`Namespace::get`], but does not wait for what it read to be durable.
+    pub fn start_get(&self, key: &[u8]) -> Result<Pending<'a, Option<Vec<u8>>, D>> {
         check_key(key)?;
-        self.core.finish(self.core.tree(self.root).get(key))
+        self.core.pending(self.core.tree(self.root).get(key))
     }
 
     /// Inserts or replaces a value.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.start_put(key, value)?.wait()
+    }
+
+    /// Like [`Namespace::put`], but returns once the change is in the log, without
+    /// waiting for it to be durable. It can still wait for room in the log.
+    pub fn start_put(&self, key: &[u8], value: &[u8]) -> Result<Pending<'a, (), D>> {
         check_key(key)?;
         if value.len() > MAX_VALUE {
             return Err(Error::ValueTooLarge);
         }
         let _expected = self.core.make_room(self.core.reserve / 2)?;
         let lsn = self.core.tree(self.root).put(key, value)?;
-        self.core.finish(Ok(((), lsn)))
+        self.core.pending(Ok(((), lsn)))
     }
 
     /// Removes a key. Does not tell whether it existed.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
+        self.start_delete(key)?.wait()
+    }
+
+    /// Like [`Namespace::delete`], but returns as [`Namespace::start_put`] does.
+    pub fn start_delete(&self, key: &[u8]) -> Result<Pending<'a, (), D>> {
         check_key(key)?;
         let _expected = self.core.make_room(self.core.reserve / 4)?;
         let lsn = self.core.tree(self.root).delete(key)?;
-        self.core.finish(Ok(((), lsn)))
+        self.core.pending(Ok(((), lsn)))
     }
 
     /// Keys and values in a range, in byte order.
@@ -340,6 +412,18 @@ impl<D: Dir> Namespace<'_, D> {
         limit: usize,
         max_bytes: usize,
     ) -> Result<Scan> {
+        self.start_range_scan(start, end, limit, max_bytes)?.wait()
+    }
+
+    /// Like [`Namespace::range_scan`], but does not wait for what it read to be
+    /// durable.
+    pub fn start_range_scan(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Pending<'a, Scan, D>> {
         if limit == 0 || limit > MAX_SCAN {
             return Err(Error::InvalidLimit);
         }
@@ -351,7 +435,7 @@ impl<D: Dir> Namespace<'_, D> {
             }
         }
         let tree = self.core.tree(self.root);
-        self.core.finish(tree.scan(start, end, limit, max_bytes))
+        self.core.pending(tree.scan(start, end, limit, max_bytes))
     }
 }
 
@@ -367,14 +451,17 @@ impl<D: Dir> Core<D> {
 
     /// Answers only when everything the result depends on is durable.
     fn finish<T>(&self, result: Result<(T, u64)>) -> Result<T> {
+        self.pending(result)?.wait()
+    }
+
+    fn pending<T>(&self, result: Result<(T, u64)>) -> Result<Pending<'_, T, D>> {
         let (value, lsn) = result?;
-        let durable = self.pager.wal.wait_durable(Lsn(lsn));
-        durable.map_err(|e| self.pager.note(e.into()))?;
-        Ok(value)
+        let core = self;
+        Ok(Pending { core, value, lsn })
     }
 
     /// Waits until the log can take one more write, leaving `floor` bytes free on
-    /// the disk. The result must live until the write is durable.
+    /// the disk. The result must live until the write is in the log.
     fn make_room(&self, floor: u64) -> Result<Expected<'_>> {
         self.wait_for_log_space()?;
         let Pager { space, wal, .. } = &self.pager;

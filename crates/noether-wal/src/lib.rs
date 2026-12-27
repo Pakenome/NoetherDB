@@ -1,6 +1,7 @@
 //! Write-ahead log with CRC32 checksums and batched fsync.
 //!
-//! A record is durable once [`Wal::wait_durable`] returns for its [`Lsn`].
+//! A record is durable once [`Wal::wait_durable`] returns for its [`Lsn`], or
+//! [`Wal::on_durable`] tells so without a waiting thread.
 //! Records that arrive while a batch is being synced go together in the next
 //! one. The format and the reasons behind it are in `docs/design.md` (D6 to D9).
 //!
