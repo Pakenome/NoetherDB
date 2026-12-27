@@ -29,4 +29,4 @@ Vulnerabilities do not go in issues or PRs: follow [SECURITY.md](SECURITY.md).
 
 ## License
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the project, as defined in the Apache-2.0 license, shall be dual licensed under MIT OR Apache-2.0, without any additional terms.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the project shall be licensed under [AGPL-3.0-only](LICENSE), without any additional terms.
