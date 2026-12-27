@@ -23,6 +23,7 @@ tokio = { workspace = true, features = [
 zeroize.workspace = true
 
 [dev-dependencies]
+noether-wal.workspace = true
 proptest.workspace = true
 
 # Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.

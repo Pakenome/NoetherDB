@@ -13,13 +13,13 @@ use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::Settings;
+use crate::access::{Access, Rights};
 use crate::input::Input;
 use crate::login::Logins;
 use crate::protocol::{
     ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
     Response, frame_len,
 };
-use crate::users::is_internal;
 use crate::work::{Job, lock};
 
 /// Time to wait for the client to close its side. Closing with bytes still to read
@@ -119,13 +119,13 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
         );
         tokio::pin!(send);
         let receive = async {
-            let may_go_on = match &shared.logins {
+            let access = match &shared.logins {
                 Some(logins) => log_in(&mut input, ip, logins, &answers, &pending, shared).await,
-                None => true,
+                None => Some(Access::Everything),
             };
-            if may_go_on {
+            if let Some(access) = access {
                 let mut input = Input::new(&mut input, BUFFER);
-                receive(&mut input, &answers, &pending, shared).await;
+                receive(&mut input, &access, &answers, &pending, shared).await;
             }
             // Without it, `send` would wait for more answers.
             drop(answers);
@@ -165,7 +165,8 @@ async fn send(
     Ok(())
 }
 
-/// Answers nothing but logins, until one is accepted. Returns whether it was.
+/// Answers nothing but logins, until one is accepted. Returns what the user can do, or
+/// nothing if the connection has to end.
 async fn log_in(
     input: &mut OwnedReadHalf,
     ip: IpAddr,
@@ -173,7 +174,7 @@ async fn log_in(
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
-) -> bool {
+) -> Option<Access> {
     let slots = Arc::new(Semaphore::new(shared.settings.requests_per_connection));
     let mut deadline = Instant::now() + shared.settings.login_deadline;
     loop {
@@ -187,7 +188,7 @@ async fn log_in(
             io::Result::Ok((slot, read))
         };
         let Ok(Ok((slot, read))) = timeout_at(deadline, reading).await else {
-            return false;
+            return None;
         };
         let reply = |id| Reply {
             id,
@@ -208,12 +209,12 @@ async fn log_in(
         };
         if id != 0 && !pending.add(id) {
             reply(0).send(&Response::Error(ErrorCode::Malformed));
-            return false;
+            return None;
         }
         if let Some(code) = refused {
             reply(id).send(&Response::Error(code));
             if code.closes_connection() {
-                return false;
+                return None;
             }
             continue;
         }
@@ -222,12 +223,12 @@ async fn log_in(
             attempt = logins.attempt(frame, ip) => attempt,
             // A password already being checked still counts. One that waits was not
             // checked, so whoever comes back finds the same wait.
-            () = client_left(input) => return false,
+            () = client_left(input) => return None,
         };
         match attempt {
-            Ok(()) => {
+            Ok(access) => {
                 reply(id).send(&Response::Done);
-                return true;
+                return Some(access);
             }
             Err(denied) => {
                 reply(id).send(&Response::Error(denied.code));
@@ -253,6 +254,7 @@ async fn client_left(input: &mut OwnedReadHalf) {
 
 async fn receive(
     input: &mut Input<&mut OwnedReadHalf>,
+    access: &Access,
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
@@ -274,7 +276,7 @@ async fn receive(
             Err(_) => return,
         };
         let (id, needed) = match Request::decode(&frame) {
-            Ok((id, request)) => (id, needed(&request)),
+            Ok((id, request)) => (id, check(&request, access)),
             Err(Refused { id, code }) => (id, Err(code)),
         };
         // Zero comes only with an error that closes the connection.
@@ -312,23 +314,32 @@ async fn receive(
     }
 }
 
-/// Largest answer to a request, in bytes. Every request passes here before it reaches
-/// the storage.
-fn needed(request: &Request<'_>) -> Result<usize, ErrorCode> {
-    match request {
-        Request::Get { namespace, .. }
-        | Request::Scan { namespace, .. }
-        | Request::Put { namespace, .. }
-        | Request::Delete { namespace, .. }
-            if is_internal(namespace) =>
-        {
-            Err(ErrorCode::NoAccess)
+/// The only place where permissions are checked. Every request passes here before it
+/// reaches the storage. Returns the size of its largest answer, in bytes.
+///
+/// A namespace that does not exist is refused here too, unless access to it was granted.
+/// So neither the answer nor its time tells whether a namespace exists.
+fn check(request: &Request<'_>, access: &Access) -> Result<usize, ErrorCode> {
+    let read = Rights {
+        read: true,
+        write: false,
+    };
+    let write = Rights {
+        read: false,
+        write: true,
+    };
+    let (namespace, needed, largest) = match *request {
+        Request::Get { namespace, .. } => (namespace, read, MAX_VALUE_ANSWER),
+        Request::Scan { namespace, .. } => (namespace, read, MAX_FRAME),
+        Request::Put { namespace, .. } | Request::Delete { namespace, .. } => {
+            (namespace, write, SMALL_ANSWER)
         }
-        Request::Get { .. } => Ok(MAX_VALUE_ANSWER),
-        Request::Scan { .. } => Ok(MAX_FRAME),
-        Request::Put { .. } | Request::Delete { .. } => Ok(SMALL_ANSWER),
         // Without login, or after it. A connection logs in only once.
-        Request::Login { .. } => Err(ErrorCode::LoginFailed),
+        Request::Login { .. } => return Err(ErrorCode::LoginFailed),
+    };
+    match access.allows(namespace, needed) {
+        true => Ok(largest),
+        false => Err(ErrorCode::NoAccess),
     }
 }
 

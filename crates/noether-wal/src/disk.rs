@@ -41,7 +41,7 @@ const LOCK_FILE: &str = "lock";
 #[derive(Debug)]
 pub struct StdDir {
     path: PathBuf,
-    _lock: File,
+    lock: File,
 }
 
 impl StdDir {
@@ -68,7 +68,16 @@ impl StdDir {
         private(&mut options);
         let lock = options.open(path.join(LOCK_FILE))?;
         lock.try_lock().map_err(io::Error::from)?;
-        Ok(StdDir { path, _lock: lock })
+        Ok(StdDir { path, lock })
+    }
+}
+
+/// Closing the file is not enough on Unix: a program started by another thread holds a
+/// copy of it for a moment, and the lock would last as long as the copy.
+impl Drop for StdDir {
+    fn drop(&mut self) {
+        // If this fails, closing the file still releases the lock.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -234,4 +243,28 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn sync_dir(_: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_of_the_lock_does_not_outlive_the_directory() {
+        let name = format!("noether-wal-lock-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&path);
+        let dir = StdDir::open(&path).unwrap();
+        // What a program started at this moment holds.
+        let copy = dir.lock.try_clone().unwrap();
+        let in_use = StdDir::open(&path).unwrap_err();
+        assert_eq!(in_use.kind(), io::ErrorKind::WouldBlock);
+        drop(dir);
+        let again = StdDir::open(&path);
+        drop(copy);
+        let kept = StdDir::open(&path).unwrap_err();
+        drop(again.expect("the copy kept the lock"));
+        fs::remove_dir_all(&path).unwrap();
+        assert_eq!(kept.kind(), io::ErrorKind::WouldBlock);
+    }
 }

@@ -2,7 +2,7 @@
 
 **English** · [Português](threat-model.pt-BR.md)
 
-Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL, the storage, the protocol, the connection limits, and the login are implemented, except for the parts still missing in the [storage](design.md#storage-parts-still-missing) and in the [server](design.md#server-parts-still-missing). Without permissions, anyone who logs in can read and write all the data, and with `--no-login`, so can every program on the computer. The decisions cited (D1 to D16) are in [design.md](design.md).
+Status: **proposal under review**. The defenses below are phase 1 requirements. Only those of the WAL, the storage, the protocol, the connection limits, the login, and the permissions to read and write are implemented, except for the parts still missing in the [storage](design.md#storage-parts-still-missing) and in the [server](design.md#server-parts-still-missing). With `--no-login`, there are no permissions: every program on the computer can read and write all the data. The decisions cited (D1 to D16) are in [design.md](design.md).
 
 ## What we protect
 
@@ -39,7 +39,7 @@ Key names are treated as sensitive data, just like values.
 | Default credential | None exists; creating one is mandatory (D12) | Weak password chosen by the operator |
 | Password brute force | Argon2id and increasing delay per user and IP (D13); connection cap per IP (D11) | Attack distributed across many IPs |
 | Username discovery | Same error and same work for a nonexistent user (D13) | Small timing differences |
-| Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake |
+| Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake; an older version of the server, or the whole database going back to an older state (D13) |
 | Malicious frame | Limits before allocation, parser without `unsafe`, fuzzing (D11, D15) | Flaws not yet found |
 | Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
 | Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can delay logins. By failing on purpose with the name of someone else, they can block the logins of that person while the attack lasts. To be rethought before accepting connections from outside |
@@ -47,7 +47,7 @@ Key names are treated as sensitive data, just like values.
 | Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
 | Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
 | Another user reads the data directory | Owner-only access, checked at startup (D12) | No check on Windows in phase 1 |
-| Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine |
+| Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine. Today only local commands make changes, so it does not tell which person did it |
 | Discovery of keys or namespaces by someone who cannot read | `delete` does not report whether the key existed; same error for a nonexistent or denied namespace (D11) | Timing differences |
 | Slow or idle connections | Login, read, write, and idle deadlines (D11) | Shared IPs may hit the limit together |
 | Abusive scan | Required `limit`, with a maximum (D11) | Many valid scans still consume I/O |

@@ -140,8 +140,8 @@ impl Server {
     /// Listens on `127.0.0.1`. Port zero lets the system choose one. Every connection
     /// has to log in before anything else.
     ///
-    /// Fails if there is no user: see [`crate::create_first_user`]. There are no
-    /// permissions yet, so **every user can read and write all the data**.
+    /// Fails if there is no user: see [`crate::create_user`]. Each user can only
+    /// read and write what [`crate::grant`] gave them.
     pub async fn bind(db: Db, port: u16, settings: Settings) -> io::Result<Self> {
         check(&settings)?;
         let loading = spawn_blocking(move || Users::load(&db).map(|users| (db, users)));
