@@ -11,6 +11,13 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# Only our own crates may be AGPL, not the dependencies.
+exceptions = [
+    { crate = "noether-bench", allow = ["AGPL-3.0-only"] },
+    { crate = "noether-server", allow = ["AGPL-3.0-only"] },
+    { crate = "noether-storage", allow = ["AGPL-3.0-only"] },
+    { crate = "noether-wal", allow = ["AGPL-3.0-only"] },
+]
 
 [bans]
 multiple-versions = "warn"
