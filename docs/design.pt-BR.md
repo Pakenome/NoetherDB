@@ -255,10 +255,15 @@ Permissões:
 - A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
 - A checagem fica em um só ponto, antes de a requisição chegar ao storage. Um namespace negado, interno ou que não existe recebe ali a mesma resposta.
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
-- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada ou se faltar um número no meio, porque ela poderia ser a que retirou um acesso.
-- **Limite:** se faltarem as últimas mudanças, nada mostra isso, e um acesso retirado por último volta. Isso acontece com uma cópia antiga do banco, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`.
+- Cada mudança traz o próprio número, e a contagem das mudanças fica em outro namespace interno: zero antes da primeira, e atualizada depois de cada uma.
+- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
+- Uma mudança a mais que a contagem é o que sobra de uma queda entre as duas gravações, também depois da primeira. Ela é aceita, e a contagem é corrigida antes de qualquer outra mudança. Até lá, a perda só dessa mudança não seria percebida.
+- **Limites:** o servidor não percebe
+  - quem altera os arquivos de propósito, porque também pode alterar a contagem;
+  - um registro com outros direitos, se o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
+  - a volta do banco inteiro a um estado anterior, porque a contagem volta junto. Isso acontece com uma cópia antiga, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`.
 - **Versões de antes das permissões as ignoram.** Elas abrem o mesmo banco, e qualquer usuário que faça login pode ler e gravar tudo. Não use uma delas em um banco que depende das permissões.
-- **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 400 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
+- **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
 - Criar um usuário e trocar uma senha não ficam registrados. Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.

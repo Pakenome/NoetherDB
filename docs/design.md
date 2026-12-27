@@ -255,10 +255,15 @@ Permissions:
 - The first credential has server administration. The last server administrator cannot be removed.
 - The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
-- The changes are read once, when the server starts. It refuses to start if one is damaged or if a number is missing in the middle, because that one could have taken an access away.
-- **Limit:** if the last changes are missing, nothing shows it, and an access that was revoked last comes back. This happens with an old copy of the database, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`.
+- Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
+- The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
+- **Limits:** the server does not notice
+  - someone who changes the files on purpose, who can also change the count;
+  - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
+  - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
-- **Limit:** the record is never trimmed, so it grows with each change, by less than 400 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
+- **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
 - Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.

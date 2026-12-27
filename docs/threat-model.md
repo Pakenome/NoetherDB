@@ -39,7 +39,7 @@ Key names are treated as sensitive data, just like values.
 | Default credential | None exists; creating one is mandatory (D12) | Weak password chosen by the operator |
 | Password brute force | Argon2id and increasing delay per user and IP (D13); connection cap per IP (D11) | Attack distributed across many IPs |
 | Username discovery | Same error and same work for a nonexistent user (D13) | Small timing differences |
-| Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake; an older version of the server, or the loss of the last change of access (D13) |
+| Access to another namespace | Deny by default, single check, and separate trees (D2, D13) | Permission granted by mistake; an older version of the server, or the whole database going back to an older state (D13) |
 | Malicious frame | Limits before allocation, parser without `unsafe`, fuzzing (D11, D15) | Flaws not yet found |
 | Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
 | Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can delay logins. By failing on purpose with the name of someone else, they can block the logins of that person while the attack lasts. To be rethought before accepting connections from outside |

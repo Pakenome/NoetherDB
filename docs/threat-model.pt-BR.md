@@ -39,7 +39,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Credencial padrão | Não existe; a criação é obrigatória (D12) | Senha fraca escolhida pelo operador |
 | Força bruta de senha | Argon2id e espera crescente por usuário e IP (D13); teto de conexões por IP (D11) | Ataque distribuído por muitos IPs |
 | Descoberta de nomes de usuário | Mesmo erro e mesmo trabalho para usuário inexistente (D13) | Diferenças pequenas de tempo |
-| Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano; uma versão anterior do servidor, ou a perda da última mudança de acesso (D13) |
+| Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano; uma versão anterior do servidor, ou a volta do banco inteiro a um estado anterior (D13) |
 | Frame malicioso | Limites antes de alocar, parser sem `unsafe`, fuzzing (D11, D15) | Falhas ainda não encontradas |
 | Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
 | Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local pode atrasar logins. Errando de propósito com o nome de outra pessoa, pode barrar o login dela enquanto o ataque durar. A repensar antes de aceitar conexões de fora |
