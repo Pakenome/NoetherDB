@@ -12,9 +12,8 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::Settings;
-use crate::access::Access;
 use crate::protocol::{ErrorCode, Request};
-use crate::users::Users;
+use crate::users::{Session, Users};
 use crate::work::lock;
 
 /// Failures before attempts start to wait.
@@ -27,7 +26,7 @@ const FORGET: Duration = Duration::from_secs(15 * 60);
 const MAX_FAILURES: usize = 10_000;
 
 pub(crate) struct Logins {
-    users: Users,
+    pub(crate) users: Users,
     failures: Mutex<Failures>,
     /// Places for logins that wait for a verification.
     queue: Semaphore,
@@ -62,12 +61,12 @@ impl Logins {
         }
     }
 
-    /// Checks a frame with a login, already decoded once. Returns what the user can do.
+    /// Checks a frame with a login, already decoded once.
     pub(crate) async fn attempt(
         self: &Arc<Self>,
         frame: Zeroizing<Vec<u8>>,
         ip: IpAddr,
-    ) -> Result<Access, Denied> {
+    ) -> Result<Session, Denied> {
         let Ok((_, Request::Login { user, .. })) = Request::decode(&frame) else {
             unreachable!("only logins come here");
         };
@@ -92,14 +91,14 @@ impl Logins {
         let checking = spawn_blocking(move || {
             let _permits = permits;
             let accepted = match Request::decode(&frame) {
-                Ok((_, Request::Login { user, password })) => logins.users.verify(user, password),
+                Ok((_, Request::Login { user, password })) => logins.users.log_in(user, password),
                 _ => None,
             };
             lock(&logins.failures).finish(key, Instant::now(), accepted.is_some());
             accepted
         });
         let code = match checking.await {
-            Ok(Some(access)) => return Ok(access),
+            Ok(Some(session)) => return Ok(session),
             Ok(None) => ErrorCode::LoginFailed,
             Err(_) => ErrorCode::Internal,
         };

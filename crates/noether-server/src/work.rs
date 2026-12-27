@@ -67,6 +67,11 @@ impl<D: Dir> Workers<D> {
         Ok(workers)
     }
 
+    /// Whoever takes it has to let it go before [`Workers::finish`].
+    pub(crate) fn db(&self) -> Arc<Db<D>> {
+        Arc::clone(&self.db)
+    }
+
     pub(crate) fn queue(&self) -> SyncSender<Job> {
         self.jobs.clone()
     }

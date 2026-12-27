@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
@@ -20,6 +20,7 @@ use crate::protocol::{
     ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
     Response, frame_len,
 };
+use crate::users::{Session, SessionOwner};
 use crate::work::{Job, lock};
 
 /// Time to wait for the client to close its side. Closing with bytes still to read
@@ -110,6 +111,16 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
     let (answers, to_send) = unbounded_channel();
     let pending = Pending::default();
     let mut stopped = shared.stopped.clone();
+    let everything = SessionOwner::new(Access::Everything);
+    let (logged_in, session) = oneshot::channel::<Session>();
+    let ended = async {
+        match session.await {
+            Ok(mut session) => session.ended().await,
+            // It never logged in.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::pin!(ended);
     let sent = {
         let send = send(
             &mut output,
@@ -119,25 +130,34 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
         );
         tokio::pin!(send);
         let receive = async {
-            let access = match &shared.logins {
+            let session = match &shared.logins {
                 Some(logins) => log_in(&mut input, ip, logins, &answers, &pending, shared).await,
-                None => Some(Access::Everything),
+                None => Some(everything.session()),
             };
-            if let Some(access) = access {
+            if let Some(session) = session {
+                let _ = logged_in.send(session.clone());
                 let mut input = Input::new(&mut input, BUFFER);
-                receive(&mut input, &access, &answers, &pending, shared).await;
+                receive(&mut input, &session, &answers, &pending, shared).await;
             }
             // Without it, `send` would wait for more answers.
             drop(answers);
         };
         let still_open = tokio::select! {
+            // First, so that nothing else is sent to a user who can no longer be here.
+            biased;
+            () = &mut ended => false,
             () = receive => true,
             _ = stopped.wait_for(|stopped| *stopped) => true,
             // The client does not receive answers, so there is no point in going on.
             _ = &mut send => false,
         };
         // It ends once every request already received has its answer.
-        still_open && send.await.is_ok()
+        still_open
+            && tokio::select! {
+                biased;
+                () = &mut ended => false,
+                sent = &mut send => sent.is_ok(),
+            }
     };
     if sent && output.shutdown().await.is_ok() {
         let _ = timeout(LINGER, discard(&mut input)).await;
@@ -165,8 +185,8 @@ async fn send(
     Ok(())
 }
 
-/// Answers nothing but logins, until one is accepted. Returns what the user can do, or
-/// nothing if the connection has to end.
+/// Answers nothing but logins, until one is accepted. Returns nothing if the
+/// connection has to end.
 async fn log_in(
     input: &mut OwnedReadHalf,
     ip: IpAddr,
@@ -174,7 +194,7 @@ async fn log_in(
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
-) -> Option<Access> {
+) -> Option<Session> {
     let slots = Arc::new(Semaphore::new(shared.settings.requests_per_connection));
     let mut deadline = Instant::now() + shared.settings.login_deadline;
     loop {
@@ -226,9 +246,9 @@ async fn log_in(
             () = client_left(input) => return None,
         };
         match attempt {
-            Ok(access) => {
+            Ok(session) => {
                 reply(id).send(&Response::Done);
-                return Some(access);
+                return Some(session);
             }
             Err(denied) => {
                 reply(id).send(&Response::Error(denied.code));
@@ -254,7 +274,7 @@ async fn client_left(input: &mut OwnedReadHalf) {
 
 async fn receive(
     input: &mut Input<&mut OwnedReadHalf>,
-    access: &Access,
+    session: &Session,
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
@@ -276,7 +296,12 @@ async fn receive(
             Err(_) => return,
         };
         let (id, needed) = match Request::decode(&frame) {
-            Ok((id, request)) => (id, check(&request, access)),
+            // From here on, the request is accepted. A change of access that returned
+            // before this is already seen.
+            Ok((id, request)) => match session.with_access(|access| check(&request, access)) {
+                Some(checked) => (id, checked),
+                None => return,
+            },
             Err(Refused { id, code }) => (id, Err(code)),
         };
         // Zero comes only with an error that closes the connection.

@@ -6,15 +6,18 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Bound;
+use std::sync::Mutex;
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{self, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use noether_storage::{Db, Dir, MAX_SCAN, Namespace};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::access::{Access, Action, Permissions, finish_removals};
 use crate::protocol::{MAX_PASSWORD, Request};
+use crate::work::lock;
 
 /// First byte of the names of internal namespaces.
 const INTERNAL: u8 = 0;
@@ -61,6 +64,8 @@ pub enum UserError {
     UnreadableAccess,
     /// The system could not provide memory or random numbers for the hash.
     Hash(password_hash::Error),
+    /// The server already stopped, so nothing was changed.
+    Stopped,
     /// The storage failed.
     Storage(noether_storage::Error),
 }
@@ -92,6 +97,7 @@ impl fmt::Display for UserError {
                 "a stored change of access is damaged, missing or was written by another version",
             ),
             UserError::Hash(e) => write!(f, "could not hash the password: {e}"),
+            UserError::Stopped => f.write_str("the server already stopped"),
             UserError::Storage(e) => e.fmt(f),
         }
     }
@@ -297,17 +303,66 @@ fn argon2() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-/// Every user and what each one can do, read when the server starts. They cannot change
-/// while it runs, because only one program can have the database open.
+/// Every user and what each one can do, read when the server starts and after each change
+/// made by it. No other program can change them, because only one can have the database
+/// open.
 pub(crate) struct Users {
-    users: HashMap<String, User>,
+    users: Mutex<HashMap<String, User>>,
     /// Checked for users that do not exist, so that they take the same work.
     nobody: PasswordHash,
 }
 
+/// Replaced by another one when the password changes.
 struct User {
     hash: PasswordHash,
-    access: Access,
+    sessions: SessionOwner,
+}
+
+/// What the sessions of a user can do. Dropping it ends all of them.
+pub(crate) struct SessionOwner(watch::Sender<Option<Access>>);
+
+impl SessionOwner {
+    pub(crate) fn new(access: Access) -> Self {
+        SessionOwner(watch::Sender::new(Some(access)))
+    }
+
+    pub(crate) fn session(&self) -> Session {
+        Session(self.0.subscribe())
+    }
+
+    /// Once it returns, no session can use the access from before.
+    fn replace(&self, access: Access) {
+        self.0.send_replace(Some(access));
+    }
+}
+
+impl Drop for SessionOwner {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
+/// A login that was accepted, for as long as the user stays and keeps the password.
+#[derive(Clone)]
+pub(crate) struct Session(watch::Receiver<Option<Access>>);
+
+impl Session {
+    /// Uses what the user can do now. A change waits for it. `None` if the session ended.
+    pub(crate) fn with_access<T>(&self, run: impl FnOnce(&Access) -> T) -> Option<T> {
+        self.0.borrow().as_ref().map(run)
+    }
+
+    pub(crate) async fn ended(&mut self) {
+        // It fails only if the owner is gone, which is the same.
+        let _ = self.0.wait_for(Option::is_none).await;
+    }
+}
+
+/// For tests that expect a login to be refused.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Session")
+    }
 }
 
 impl Users {
@@ -321,51 +376,111 @@ impl Users {
             if permissions.is_removed(&name) {
                 return Ok(());
             }
-            let access = permissions.take(&name);
-            users.insert(name, User { hash, access });
+            let sessions = SessionOwner::new(permissions.take(&name));
+            users.insert(name, User { hash, sessions });
             Ok(())
         })?;
+        let users = Mutex::new(users);
         Ok(Users { users, nobody })
+    }
+
+    /// Reads one user again, after a change. The sessions stay only if the user and the
+    /// password are still the same. If this fails, nobody knows what the user can do, so
+    /// the user is out.
+    pub(crate) fn reload<D: Dir>(&self, db: &Db<D>, name: &str) -> Result<(), UserError> {
+        let stored = self.read_one(db, name);
+        let mut users = lock(&self.users);
+        match stored {
+            Ok(Some((hash, access))) => match users.get(name) {
+                Some(user) if user.hash == hash => user.sessions.replace(access),
+                _ => {
+                    let sessions = SessionOwner::new(access);
+                    users.insert(name.into(), User { hash, sessions });
+                }
+            },
+            Ok(None) => drop(users.remove(name)),
+            Err(e) => {
+                users.remove(name);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_one<D: Dir>(
+        &self,
+        db: &Db<D>,
+        name: &str,
+    ) -> Result<Option<(PasswordHash, Access)>, UserError> {
+        let mut permissions = Permissions::load(db)?;
+        if !user_exists(db, name, &permissions)? {
+            return Ok(None);
+        }
+        let users = db.namespace(USERS)?.ok_or(UserError::Unreadable)?;
+        let record = users.get(name.as_bytes())?.ok_or(UserError::Unreadable)?;
+        let read = read(name.as_bytes(), &record, &self.nobody);
+        let (_, hash) = read.ok_or(UserError::Unreadable)?;
+        Ok(Some((hash, permissions.take(name))))
     }
 
     /// Without any user.
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         let nobody = argon2().hash_password(b"x").unwrap();
-        let users = HashMap::new();
+        let users = Mutex::default();
         Users { users, nobody }
     }
 
     /// Changes what a user can do.
     #[cfg(test)]
-    pub(crate) fn with_access(mut self, user: &str, access: Access) -> Self {
-        self.users.get_mut(user).unwrap().access = access;
+    pub(crate) fn with_access(self, user: &str, access: Access) -> Self {
+        self.set_access(user, access);
         self
+    }
+
+    /// The same, with the connections already open.
+    #[cfg(test)]
+    pub(crate) fn set_access(&self, user: &str, access: Access) {
+        lock(&self.users)[user].sessions.replace(access);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&self, user: &str) {
+        lock(&self.users).remove(user);
     }
 
     /// One user, who can reach everything.
     #[cfg(test)]
     pub(crate) fn one(user: &str, password: &str) -> Self {
-        let mut users = Users::none();
+        let users = Users::none();
         let hash = argon2().hash_password(password.as_bytes()).unwrap();
-        let access = Access::Everything;
-        users.users.insert(user.into(), User { hash, access });
+        let sessions = SessionOwner::new(Access::Everything);
+        lock(&users.users).insert(user.into(), User { hash, sessions });
         users
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.users.is_empty()
+        lock(&self.users).is_empty()
     }
 
-    /// Checks a password, and returns what the user can do. It takes tens of milliseconds
-    /// and 19 MiB, also when the user does not exist.
+    /// Checks a password. It takes tens of milliseconds and 19 MiB, also when the user
+    /// does not exist.
+    pub(crate) fn log_in(&self, user: &str, password: &str) -> Option<Session> {
+        // Nothing waits for the verification.
+        let (hash, session) = match lock(&self.users).get(user) {
+            Some(user) => (user.hash.clone(), Some(user.sessions.session())),
+            None => (self.nobody.clone(), None),
+        };
+        let matches = argon2().verify_password(password.as_bytes(), &hash);
+        // The user can be gone, or have another password, since it began.
+        let is_open = |session: &Session| session.with_access(|_| ()).is_some();
+        session.filter(|session| matches.is_ok() && is_open(session))
+    }
+
+    /// The same, and returns what the user can do.
+    #[cfg(test)]
     pub(crate) fn verify(&self, user: &str, password: &str) -> Option<Access> {
-        let found = self.users.get(user);
-        let hash = found.map_or(&self.nobody, |user| &user.hash);
-        let matches = argon2().verify_password(password.as_bytes(), hash);
-        found
-            .filter(|_| matches.is_ok())
-            .map(|user| user.access.clone())
+        self.log_in(user, password)?.with_access(Access::clone)
     }
 }
 
