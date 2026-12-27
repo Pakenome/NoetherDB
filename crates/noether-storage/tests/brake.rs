@@ -360,7 +360,7 @@ fn every_write_has_one_true_answer_whenever_the_disk_fails() {
         });
         failures += usize::from(answers.iter().flatten().any(|(_, _, r)| r.is_err()));
         drop(db);
-        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let (data, log) = data.crash_both(&log, &mut rng);
         let db = open(&data, &log, HOUR);
         for (key, n, _) in answers.iter().flatten().filter(|(_, _, r)| r.is_ok()) {
             let value = space(&db).get(&key.to_be_bytes()).unwrap();

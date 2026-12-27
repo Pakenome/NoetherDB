@@ -125,7 +125,7 @@ fn many_crashes_in_a_row_lose_no_page_and_mix_nothing() {
                 disk.fail_write_after(0);
                 disk.fail_sync_after(0);
             }
-            (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+            (data, log) = data.crash_both(&log, &mut rng);
             drop(db);
             crashes.fetch_add(1, SeqCst);
         }
