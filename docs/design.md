@@ -173,7 +173,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Removing a namespace with a command. Today only the library can.
+- Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:

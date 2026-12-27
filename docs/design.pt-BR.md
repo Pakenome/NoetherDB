@@ -173,7 +173,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - A parte máxima da fila por usuário (D10). Um usuário pode encher a fila e atrasar os outros.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Remover um namespace por comando. Hoje só a biblioteca pode.
+- Remover um namespace por comando. Só a biblioteca pode, e ela não conhece os acessos: um namespace novo com o mesmo nome fica com os acessos dados ao antigo.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:

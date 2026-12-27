@@ -71,6 +71,16 @@ fn wait_until_freed(db: &Db<Disk>, pages: u64, context: &str) {
     }
 }
 
+/// The power goes out for both disks at once. They are copied in turns, and without this
+/// a checkpoint between the two would delete log that the first copy still needs.
+fn power_cut(data: &Disk, log: &Disk, rng: &mut Rng) -> (Disk, Disk) {
+    for disk in [log, data] {
+        disk.fail_write_after(0);
+        disk.fail_sync_after(0);
+    }
+    (data.crash(rng), log.crash(rng))
+}
+
 fn is_removed<T>(result: Result<T>) -> bool {
     matches!(result, Err(Error::NamespaceRemoved))
 }
@@ -171,7 +181,7 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
             thread::yield_now();
         }
         let mut rng = Rng(round as u64);
-        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let (data, log) = power_cut(&data, &log, &mut rng);
         drop(db);
         let db = open(&data, &log).unwrap();
         let context = format!("round {round}, {result:?}");
@@ -253,7 +263,7 @@ fn behaves_like_a_map_of_maps() {
                     db = open(&data, &log).unwrap();
                 }
                 _ => {
-                    (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+                    (data, log) = power_cut(&data, &log, &mut rng);
                     drop(db);
                     db = open(&data, &log).unwrap();
                 }
