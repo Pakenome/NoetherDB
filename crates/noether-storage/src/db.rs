@@ -228,9 +228,18 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
 impl Db {
     /// Opens the database in a directory, or creates it. The log goes in `wal`,
     /// inside it.
+    ///
+    /// Only one [`Db`] can have it open at a time, and the others fail with
+    /// [`Error::InUse`]. Refuses to open if acknowledged data is known to be lost.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
-        let data = StdDir::open(&path)?;
-        let log = StdDir::open(path.as_ref().join("wal"))?;
+        let lock = |path: &Path| {
+            StdDir::open(path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock => Error::InUse,
+                _ => Error::Io(e),
+            })
+        };
+        let path = path.as_ref();
+        let (data, log) = (lock(path)?, lock(&path.join("wal"))?);
         Db::open_in(data, log, options)
     }
 }

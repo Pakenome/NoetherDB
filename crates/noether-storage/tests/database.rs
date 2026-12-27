@@ -490,7 +490,7 @@ fn works_on_the_real_file_system() {
     let _ = std::fs::remove_dir_all(&path);
     for round in 0..3u8 {
         let db = Db::open(&path, options()).unwrap();
-        assert!(Db::open(&path, options()).is_err(), "opened twice");
+        assert!(matches!(Db::open(&path, options()), Err(Error::InUse)));
         let space = match db.namespace(b"a").unwrap() {
             Some(space) => space,
             None => db.create_namespace(b"a").unwrap(),

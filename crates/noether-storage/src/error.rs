@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The operating system reported a failure. Nothing was acknowledged.
     Io(io::Error),
+    /// Another program, or this one, already has the database open.
+    InUse,
     /// A write or sync failed. The database accepts nothing until it is reopened.
     ///
     /// A write that ends with this error may or may not appear after reopening.
@@ -71,6 +73,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "storage I/O error: {e}"),
+            Error::InUse => f.write_str("the database is already open"),
             Error::Failed(kind) => write!(
                 f,
                 "the database stopped after a disk failure ({kind}); reopen it"

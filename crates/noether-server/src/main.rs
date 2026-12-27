@@ -425,9 +425,7 @@ fn value(
 
 fn open(dir: &Path) -> Result<Db, Failure> {
     let db = Db::open(dir, Options::default()).map_err(|e| match e {
-        Error::Io(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            Failure::from("another program is using this database")
-        }
+        Error::InUse => Failure::from("another program is using this database"),
         e => e.into(),
     })?;
     if db.discarded().is_some() {
