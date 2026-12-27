@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo e dos limites de conexão estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Sem login, qualquer programa do computador pode ler e gravar todos os dados. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo, dos limites de conexão e do login estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Sem permissões, quem fizer login pode ler e gravar todos os dados, e com `--no-login`, qualquer programa do computador também pode. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
 
 ## O que protegemos
 
@@ -42,7 +42,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano |
 | Frame malicioso | Limites antes de alocar, parser sem `unsafe`, fuzzing (D11, D15) | Falhas ainda não encontradas |
 | Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
-| Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local ainda pode atrasar logins |
+| Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local ainda pode atrasar logins, inclusive errando de propósito com o nome de outra pessoa |
 | Um usuário ocupa toda a fila | Parte máxima da fila por usuário (D10) | Várias contas combinadas |
 | Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
 | Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto |
