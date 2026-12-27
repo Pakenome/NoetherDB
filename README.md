@@ -13,7 +13,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
 > **Status: under development, do not use in production.**
-> The storage works as a Rust library. The server does not exist yet, so there is no access over the network, and no login or permissions. The disk format can still change.
+> The storage works as a Rust library, and there is a first server that only accepts connections from the same computer. There is no TLS, login or permissions yet. The disk format can still change.
 
 ## What works today
 
@@ -62,10 +62,18 @@ fn main() -> Result<()> {
 
 A key has up to 512 bytes and a value up to 64 KiB. By default, the database keeps 256 MiB of free space on the disk and uses up to 256 MiB of memory for pages.
 
+## Server
+
+```sh
+cargo run --release -p noether-server -- --dir my-data --namespace users --no-login
+```
+
+It listens on `127.0.0.1:18820` until you press Ctrl+C. There is no login yet, so **any program on the computer can read and write all the data**, and `--no-login` confirms that you accept that. There is no client library either: the messages are in [protocol.rs](crates/noether-server/src/protocol.rs), and the [design](docs/design.md#server-parts-still-missing) lists what is missing.
+
 ## Next steps
 
 1. Measure the latency of the storage.
-2. The server: binary protocol, TLS, login and permissions per namespace.
+2. The rest of the server: TLS, login and permissions per namespace.
 3. The [storage parts still missing](docs/design.md#storage-parts-still-missing).
 
 ## Documents
@@ -81,7 +89,7 @@ A key has up to 512 bytes and a value up to 64 KiB. By default, the database kee
 | --- | --- | --- |
 | `noether-storage` | File-backed paged B+ tree with a page cache | Implemented, with [parts missing](docs/design.md#storage-parts-still-missing) |
 | `noether-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
-| `noether-server` | Binary TCP protocol and TLS via rustls | Only the protocol messages; the server is planned |
+| `noether-server` | Binary TCP protocol and TLS via rustls | Works only on the same computer, with [parts missing](docs/design.md#server-parts-still-missing) |
 | `noether-bench` | Constant-rate load generator | Measures the storage; over the network is planned |
 
 ## License
