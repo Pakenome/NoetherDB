@@ -2358,3 +2358,15 @@ fn damaged_changes_do_not_stop_a_creation() {
     assert!(matches!(result, Err(UserError::UnreadableAccess)));
     assert!(db.namespace(b"new").unwrap().is_some());
 }
+
+#[test]
+fn a_namespace_being_removed_cannot_get_a_quota() {
+    let disks = with_bia();
+    let db = disks.open();
+    forge(&db, "", Action::RemoveNamespace(b"app".into()));
+    let result = crate::set_quota(&db, b"app", Some(5));
+    assert!(matches!(result, Err(UserError::NoSuchNamespace)));
+    create_namespace(&db, b"app").unwrap();
+    let all = crate::describe_namespaces(&db).unwrap();
+    assert!(all.iter().all(|space| matches!(space.quota, Ok(None))));
+}

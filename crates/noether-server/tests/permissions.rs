@@ -425,6 +425,8 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         vec!["create-namespace", "--namespace", "app"],
         vec!["remove-user", "--user", USER],
         vec!["remove-namespace", "--namespace", "app", "--confirm", "app"],
+        vec!["set-quota", "--namespace", "app", "--pages", "5"],
+        vec!["set-quota", "--namespace", "app", "--no-limit"],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
