@@ -16,6 +16,9 @@ pub enum Error {
     /// There is too little free space on the disk for this write, which had no
     /// effect. Reads still work, and so do writes once there is space again.
     DiskFull,
+    /// The write needs more pages than the quota of the namespace has left, and had no
+    /// effect. Reads and deletes still work.
+    QuotaExceeded,
     /// The log refused an operation.
     Log(noether_wal::Error),
     /// Stored data is damaged or missing.
@@ -53,6 +56,7 @@ impl fmt::Display for Error {
                 "the database stopped after a disk failure ({kind}); reopen it"
             ),
             Error::DiskFull => f.write_str("too little free space on the disk"),
+            Error::QuotaExceeded => f.write_str("the quota of the namespace is used up"),
             Error::Log(e) => e.fmt(f),
             Error::Corrupt {
                 page: Some(page),

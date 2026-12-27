@@ -70,10 +70,25 @@ The catalog, which is one more tree, maps each name to its root.
 2. A thread frees the pages, one leaf at a time. After each step, what is left is a valid tree, so a crash loses no page. The last step frees the root and removes the entry, in a single WAL record. After reopening, it goes on from where it stopped. If the catalog is damaged, the database opens but frees nothing.
 
 - **Who was using it:** the removal waits for the operations in progress on the namespace. Later ones, through an old reference, get `NamespaceRemoved`, but only when the removal is durable (D5). A write from before the removal still gets its own result.
+- **Unknown entries:** only the exact key of a removed tree is freed. Any other key longer than a name comes from a newer version, so it is kept, and `verify` reports it as an error.
 - **List of namespaces:** in byte order, with a limit and a way to continue, like `range_scan`, and with the same consistency (D5). It leaves out the removed ones. The storage gives all the names, so hiding the internal ones is up to the server.
 - **Same name:** it can be created again at once, with another tree, and starts empty. Old references do not reach it.
 - **Reason:** the removal does not depend on the size of the namespace, and no operation ever sees a page that already belongs to another one. The formats of the pages, the WAL and the control file did not change.
 - **Cost:** the space comes back gradually, and only inside the data file, which does not shrink.
+
+**Quota of a namespace:** a limit on its pages of 4 KiB, with the root, the internal pages, and the pages of large values. This is the space it takes from the disk, and `verify` compares the count with the real pages.
+
+- **Where it is:** in an entry of the catalog with the limit and the pages in use, tied to the root of the tree. So a namespace created again with the same name does not inherit it. A version without quotas can free a root and leave its quota behind, so creating a namespace also removes any quota of its root, in the same WAL record. The formats of the pages, the WAL and the control file did not change.
+- **Always right:** the count changes in the same WAL record as the pages, so a crash keeps both or neither. The page with the count stays latched until the record is in the log, so writes at the same time cannot go over the limit together.
+- **At the limit:** a `put` that needs more pages than it frees fails with `QuotaExceeded`, and changes nothing. One that fits in the pages in use works, and so does `delete`. The refusal is told only when what used up the quota is durable (D5).
+- **Lowering the limit** below what is in use removes nothing: the namespace just cannot grow.
+- **Cost:** without a quota, a write only checks that there is none. With one, the operations that take or free pages also change one page of the catalog. They already go one at a time through the allocator, but now stay there a little longer.
+- **Limits:**
+  - `delete` may not lower the use at once, because a leaf is freed only when it is empty. Until then, the space only serves keys that go to the same leaf.
+  - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing.
+  - Versions from before quotas ignore them and do not count, and their `verify` reports the entry as damage. Back in this version, `verify` tells that the count is wrong. Taking the quota away and setting it again counts from the start.
+  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An old quota whose root is not in use limits nobody, but `verify` reports it until a namespace takes that root.
+  - A quota entry with the wrong size is damage, and it is not ignored: the writes that take or free pages fail, **`delete` included**, and so does changing the limit. Taking the quota away and setting it again fixes it.
 
 ### D3. Per-page latches, always top-down
 
@@ -81,7 +96,7 @@ The catalog, which is one more tree, maps each name to its root.
 - **Reason:** almost every write affects only the leaf, so the root does not become a bottleneck. A single acquisition order prevents deadlock.
 - **Rule:** no page latch is held during a disk read, an `fsync`, or an `.await`. If a page is not in the cache, the operation releases its latches, loads the page, and restarts the descent.
 
-There is no global tree lock. Three shared points remain: the cache table, which is split into partitions; the reservation of a WAL position, which is a short critical section; and a lock per namespace, which operations share and only its removal takes exclusively. They will be measured.
+There is no global tree lock. Three shared points remain: the cache table, which is split into partitions; the reservation of a WAL position, which is a short critical section; and two locks per namespace, which operations share: one is taken exclusively only by its removal, and the other, only for writes, by a change of its quota. They will be measured.
 
 ### D4. Scans without pointers between leaves
 
@@ -158,13 +173,13 @@ Space limits:
 - **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
   - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
 - **Limit:** if other programs use up the whole reserve between two checks (every 100 ms, or 500 ms at worst), a write to the WAL can fail. That stops the database, reads included, until it is reopened. Acknowledged data is not lost. File systems that copy on write, such as Btrfs and ZFS, or that compress, can also need space to overwrite a page.
-- Each namespace can have a byte quota.
+- Each namespace can have a quota of pages (D2). Changing one works for as long as `delete` does, unless the catalog needs one more page.
 
 A leaf is freed only when it becomes empty. This is simpler than merging pages, but it can waste space after many `delete` operations.
 
 #### Storage parts still missing
 
-- Quotas of namespaces.
+None from phase 1.
 
 #### Server parts still missing
 
@@ -173,6 +188,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but the program only changes users and access by local commands, with the server stopped.
 - Using the changes with the server running (D13) from the program. Only the library has them.
 - Namespace administrators, and more than one server administrator.
+- Quotas of namespaces (D2). Only the library can set one, and the server answers a write above it with an internal error.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
