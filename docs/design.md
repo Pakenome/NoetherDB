@@ -155,7 +155,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
 - Removing a user.
-- Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
+- Listing the namespaces. `list-users` only shows the ones that someone can reach.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:

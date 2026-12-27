@@ -64,11 +64,11 @@ A key has up to 512 bytes and a value up to 64 KiB. By default, the database kee
 
 ## Server
 
-Create a user, which asks for a password. Start the server once to create the namespace, and stop it with Ctrl+C. Then let the user read and write there, and start it again:
+Create a user, which asks for a password, and a namespace. Let the user read and write there, and start the server:
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- --dir my-data --namespace users
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
 cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```

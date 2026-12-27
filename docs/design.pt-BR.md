@@ -155,7 +155,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Remover um usuário.
-- Criar um namespace por comando. Hoje `--namespace` o cria quando o servidor inicia, então dar acesso a um novo exige iniciar e parar.
+- Listar os namespaces. `list-users` só mostra os que alguém pode acessar.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:

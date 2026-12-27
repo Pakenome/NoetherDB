@@ -64,11 +64,11 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 
 ## Servidor
 
-Crie um usuário, com a senha pedida na hora. Inicie o servidor uma vez para criar o namespace e pare com Ctrl+C. Depois, permita que o usuário leia e grave ali e inicie de novo:
+Crie um usuário, com a senha pedida na hora, e um namespace. Permita que o usuário leia e grave ali e inicie o servidor:
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- --dir my-data --namespace users
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
 cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
