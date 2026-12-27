@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use common::*;
 use noether_server::protocol::{ErrorCode, Request, Response};
-use noether_server::{Rights, Server, Settings, create_user, grant, revoke, set_password};
+use noether_server::{
+    Rights, Server, Settings, UserError, create_namespace, create_user, grant, revoke, set_password,
+};
 use noether_storage::Db;
 
 const READ: Rights = Rights {
@@ -413,6 +415,7 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
     let commands = [
         vec!["list-users"],
         vec!["list-changes"],
+        vec!["create-namespace", "--namespace", "app"],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
@@ -454,6 +457,69 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         fs::rename(&to, &from).unwrap();
     }
     works(&["list-users"], dir);
+}
+
+/// Everything is set up with the server stopped, and it works in the first start.
+#[test]
+fn a_new_database_is_ready_in_the_first_start() {
+    let (files, folder) = (Folder::new(), Folder::new());
+    let dir = &folder.0;
+    let file = password_file(&files, PASSWORD);
+    let create = ["create-namespace", "--namespace", "app"];
+    // Only a user creates the database.
+    assert!(run(&create, dir).1.contains("no database"));
+    assert!(!dir.exists());
+    works(
+        &["create-user", "--user", USER, "--password-file", &file],
+        dir,
+    );
+    assert!(
+        run(&on("grant", USER, &["--read"]), dir)
+            .1
+            .contains("no namespace")
+    );
+    assert!(works(&create, dir).contains("namespace created"));
+    // It gives no access by itself.
+    assert!(works(&["list-users"], dir).contains("no access"));
+    works(&on("grant", USER, &["--read", "--write"]), dir);
+
+    let (mut child, address) = run_program(&["--port", "0"], dir).unwrap();
+    let busy = run(&["create-namespace", "--namespace", "late"], dir);
+    let mut client = connect_to(&address);
+    client.ask(login(USER, PASSWORD), Response::Done);
+    let [get, put, ..] = requests(b"app");
+    client.ask(put, Response::Done);
+    client.ask(get, Response::Value(b"x"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!busy.0 && busy.1.contains("another program"), "{}", busy.1);
+
+    // The one that exists keeps its data and its access.
+    let access = works(&["list-users"], dir);
+    let (success, shown) = run(&create, dir);
+    assert!(!success && shown.contains("already exists"), "{shown}");
+    assert_eq!(works(&["list-users"], dir), access);
+    for name in ["", &"x".repeat(256)] {
+        let (success, shown) = run(&["create-namespace", "--namespace", name], dir);
+        assert!(!success && shown.contains("empty or too large"), "{shown}");
+    }
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    assert_eq!(app.get(b"ana").unwrap().as_deref(), Some(&b"x"[..]));
+    assert!(db.namespace(b"late").unwrap().is_none());
+    db.close().unwrap();
+}
+
+/// No program can receive such a name as an argument, but the library can.
+#[test]
+fn internal_namespaces_cannot_be_created_by_hand() {
+    let (_folder, db) = database();
+    create_user(&db, USER, PASSWORD).unwrap();
+    for name in [&b"\0"[..], b"\0new", INTERNAL, CHANGES] {
+        let refused = create_namespace(&db, name);
+        assert!(matches!(refused, Err(UserError::InternalNamespace)));
+    }
+    assert!(db.namespace(b"\0new").unwrap().is_none());
 }
 
 /// Databases from before permissions have a user and no record of any change.

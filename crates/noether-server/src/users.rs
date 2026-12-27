@@ -48,6 +48,8 @@ pub enum UserError {
     NoSuchUser,
     /// There is no namespace with this name.
     NoSuchNamespace,
+    /// The name of the namespace starts with a zero byte, like the internal ones.
+    InternalNamespace,
     /// A stored user is damaged, or was written by another version.
     Unreadable,
     /// A stored change of access is damaged, missing, or was written by another version.
@@ -70,6 +72,9 @@ impl fmt::Display for UserError {
             UserError::AlreadyExists => f.write_str("there is already a user with this name"),
             UserError::NoSuchUser => f.write_str("there is no user with this name"),
             UserError::NoSuchNamespace => f.write_str("there is no namespace with this name"),
+            UserError::InternalNamespace => {
+                f.write_str("names that start with a zero byte are only for internal namespaces")
+            }
             UserError::Unreadable => {
                 f.write_str("a stored user is damaged or was written by another version")
             }
@@ -163,6 +168,16 @@ pub(crate) fn user_names<D: Dir>(db: &Db<D>) -> Result<Vec<String>, UserError> {
         Ok(())
     })?;
     Ok(names)
+}
+
+/// Creates an empty namespace for data, which no user can reach until [`crate::grant`].
+/// One that already exists is an error of the storage, and stays as it is.
+pub fn create_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError> {
+    if is_internal(name) {
+        return Err(UserError::InternalNamespace);
+    }
+    db.create_namespace(name)?;
+    Ok(())
 }
 
 /// Finds an internal namespace, or creates it.
