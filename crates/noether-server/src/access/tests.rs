@@ -1,10 +1,14 @@
 use std::ops::Bound;
+use std::thread;
+use std::time::Instant;
 
 use noether_storage::{Error, Options};
 use proptest::prelude::*;
 
 use super::*;
-use crate::users::{Users, create_user, new_record, remove_user, set_password, store_new_user};
+use crate::users::{
+    Users, create_user, list_namespaces, new_record, remove_user, set_password, store_new_user,
+};
 
 #[allow(dead_code)]
 #[path = "../../../noether-wal/tests/common/mod.rs"]
@@ -87,7 +91,7 @@ fn rights() -> impl Strategy<Value = Rights> {
 proptest! {
     #[test]
     fn a_change_has_only_one_encoding(
-        kind in 0..6,
+        kind in 0..8,
         rights in rights().prop_filter("something changes", |r| !r.is_empty()),
         by in proptest::option::of("[a-zç]{1,30}"),
         user in "[a-zç]{1,30}",
@@ -103,9 +107,15 @@ proptest! {
             2 => Action::CreateUser,
             3 => Action::SetPassword,
             4 => Action::RemoveUser,
+            5 => Action::RemoveNamespace(name),
+            6 => Action::NamespaceRemoved(name),
             _ => Action::MakeAdministrator,
         };
         let when = UNIX_EPOCH + Duration::from_secs(seconds);
+        // These are about no user.
+        let is_removal =
+            matches!(action, Action::RemoveNamespace(_) | Action::NamespaceRemoved(_));
+        let user = if is_removal { String::new() } else { user };
         let change = Change { when, by, user, action };
         let record = change.encode(number);
         prop_assert_eq!(Change::decode(number, &record), Some(change));
@@ -114,7 +124,7 @@ proptest! {
 
     #[test]
     fn no_bytes_are_read_in_two_ways(
-        start in (1..3_u8, 1..8_u8, 0..5_u8),
+        start in (1..3_u8, 1..10_u8, 0..5_u8),
         rest in proptest::collection::vec(0..5_u8, 0..40),
     ) {
         let record = [&[start.0, start.1, start.2][..], &7_u64.to_le_bytes(), &rest].concat();
@@ -1264,6 +1274,7 @@ fn forge(db: &Db<Disk>, user: &str, action: Action) {
 #[test]
 fn changes_that_no_command_makes_are_refused() {
     use Action::{CreateUser, Grant, MakeAdministrator, RemoveUser, Revoke, SetPassword};
+    use Action::{NamespaceRemoved, RemoveNamespace};
     let app = || b"app".to_vec();
     let cases = [
         vec![("ana", RemoveUser)],
@@ -1282,6 +1293,14 @@ fn changes_that_no_command_makes_are_refused() {
         vec![("bia", RemoveUser), ("bia", Revoke(app(), BOTH))],
         vec![("bia", RemoveUser), ("bia", MakeAdministrator)],
         vec![("bia", RemoveUser), ("ana", RemoveUser)],
+        vec![("", NamespaceRemoved(app()))],
+        vec![("", RemoveNamespace(app())), ("", RemoveNamespace(app()))],
+        vec![("", RemoveNamespace(app())), ("bia", Grant(app(), BOTH))],
+        vec![("", RemoveNamespace(app())), ("bia", Revoke(app(), BOTH))],
+        vec![
+            ("", RemoveNamespace(app())),
+            ("", NamespaceRemoved(b"other".into())),
+        ],
         // A command would have found this user, who is not stored.
         vec![
             ("bia", RemoveUser),
@@ -1311,6 +1330,7 @@ fn changes_that_no_command_makes_are_refused() {
             for user in [&b"ana"[..], b"bia"] {
                 assert!(users.get(user).unwrap().is_some(), "{case:?}");
             }
+            assert!(db.namespace(b"app").unwrap().is_some(), "{case:?}");
         }
     }
 }
@@ -1421,4 +1441,194 @@ fn space_that_comes_back_does_not_bring_an_old_password() {
         }
     }
     assert!(interrupted > 0);
+}
+
+/// `bia` can use both namespaces, and `app` takes many pages.
+fn with_data() -> Disks {
+    let disks = with_bia();
+    let db = disks.open();
+    grant(&db, "ana", b"app", READ_ONLY).unwrap();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for n in 0..60_u8 {
+        app.put(&[n; 300], &[n; 3000]).unwrap();
+    }
+    let other = db.namespace(b"other").unwrap().unwrap();
+    other.put(b"key", b"kept").unwrap();
+    db.close().unwrap();
+    disks
+}
+
+fn rights_of(db: &Db<Disk>, user: &str, namespace: &[u8]) -> Rights {
+    let access = Permissions::load(db).unwrap().take(user);
+    Rights {
+        read: access.allows(namespace, READ_ONLY),
+        write: access.allows(namespace, WRITE_ONLY),
+    }
+}
+
+#[test]
+fn a_removed_namespace_leaves_nothing_to_another_with_the_same_name() {
+    let disks = with_data();
+    let db = disks.open();
+    let before = list_changes(&db).unwrap();
+    let internal = |e| matches!(e, UserError::InternalNamespace);
+    let missing = |e| matches!(e, UserError::NoSuchNamespace);
+    for name in [CHANGES, COUNT, b"\0users", b"\0new"] {
+        assert!(remove_namespace(&db, name).err().is_some_and(internal));
+    }
+    for name in [&b""[..], b"App", b"ap", &[b'x'; MAX_NAME + 1]] {
+        assert!(remove_namespace(&db, name).err().is_some_and(missing));
+    }
+    assert_eq!(list_changes(&db).unwrap(), before);
+
+    remove_namespace(&db, b"app").unwrap();
+    assert!(remove_namespace(&db, b"app").err().is_some_and(missing));
+    assert!(grant(&db, "bia", b"app", BOTH).err().is_some_and(missing));
+    assert_eq!(list_namespaces(&db).unwrap(), [b"other".to_vec()]);
+    create_namespace(&db, b"app").unwrap();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    assert!(app.get(&[1; 300]).unwrap().is_none());
+    for user in ["ana", "bia"] {
+        assert_eq!(rights_of(&db, user, b"app"), NONE);
+    }
+    // The other one did not change.
+    assert_eq!(rights_of(&db, "bia", b"other"), READ_ONLY);
+    let other = db.namespace(b"other").unwrap().unwrap();
+    assert_eq!(other.get(b"key").unwrap().as_deref(), Some(&b"kept"[..]));
+
+    let after = list_changes(&db).unwrap();
+    assert_eq!(after[..before.len()], before);
+    let new: Vec<_> = after[before.len()..]
+        .iter()
+        .map(|change| (&change.user[..], change.by.as_deref(), &change.action))
+        .collect();
+    let name = || b"app".to_vec();
+    let expected = [
+        Action::RemoveNamespace(name()),
+        Action::NamespaceRemoved(name()),
+    ];
+    assert_eq!(new, expected.each_ref().map(|action| ("", None, action)));
+
+    // The new one works, and no later opening takes it for the old one.
+    grant(&db, "bia", b"app", READ_ONLY).unwrap();
+    app.put(b"key", b"new").unwrap();
+    drop((app, other));
+    db.close().unwrap();
+    let db = disks.open();
+    assert_eq!(rights_of(&db, "bia", b"app"), READ_ONLY);
+    let app = db.namespace(b"app").unwrap().unwrap();
+    assert_eq!(app.get(b"key").unwrap().as_deref(), Some(&b"new"[..]));
+}
+
+/// The storage frees the pages of a removed namespace in the background.
+fn wait_until_freed(db: &Db<Disk>, pages: u64) {
+    let start = Instant::now();
+    loop {
+        let report = db.verify().unwrap();
+        assert_eq!(report.leaked, 0);
+        if report.pages <= pages {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{report:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Either everything is there, or there is no data and no access. What is created
+/// afterwards stays, and the pages are freed.
+#[test]
+fn a_crash_never_leaves_a_name_with_old_access_or_data() {
+    let disks = with_data();
+    let (mut whole, mut finished) = (0, 0);
+    let remove = |db: &Db<Disk>| remove_namespace(db, b"app");
+    each_cut(&disks, remove, |crashed, done| {
+        let db = crashed.open();
+        // As the next opening finds it, before anything reads the changes.
+        let was_stored = db.namespace(b"app").unwrap().is_some();
+        let removals = |db: &Db<Disk>| {
+            let changes = list_changes(db).unwrap().into_iter();
+            changes
+                .filter(|change| matches!(change.action, Action::RemoveNamespace(_)))
+                .count()
+        };
+        if removals(&db) == 0 {
+            assert!(!done);
+            whole += 1;
+            assert_eq!(rights_of(&db, "bia", b"app"), BOTH);
+            assert_eq!(rights_of(&db, "ana", b"app"), READ_ONLY);
+            let app = db.namespace(b"app").unwrap().unwrap();
+            for n in 0..60_u8 {
+                assert_eq!(app.get(&[n; 300]).unwrap(), Some(vec![n; 3000]));
+            }
+            return;
+        }
+        finished += u32::from(was_stored);
+        assert_eq!(list_namespaces(&db).unwrap(), [b"other".to_vec()]);
+        create_namespace(&db, b"app").unwrap();
+        for user in ["ana", "bia"] {
+            assert_eq!(rights_of(&db, user, b"app"), NONE);
+        }
+        let app = db.namespace(b"app").unwrap().unwrap();
+        assert!(app.get(&[1; 300]).unwrap().is_none());
+        app.put(b"key", b"new").unwrap();
+        drop(app);
+        db.close().unwrap();
+        let db = crashed.open();
+        assert_eq!(removals(&db), 1);
+        assert_eq!(rights_of(&db, "bia", b"other"), READ_ONLY);
+        let app = db.namespace(b"app").unwrap().unwrap();
+        assert_eq!(app.get(b"key").unwrap().as_deref(), Some(&b"new"[..]));
+        wait_until_freed(&db, 12);
+    });
+    // Each case happened.
+    assert!(whole > 0 && finished > 0, "{whole} {finished}");
+}
+
+/// The removal is recorded, and there is no space to finish it until later.
+#[test]
+fn a_namespace_that_cannot_be_removed_yet_is_already_out() {
+    for was_detached in [false, true] {
+        let disks = with_data();
+        let db = disks.open();
+        let mut permissions = Permissions::load(&db).unwrap();
+        let removal = Action::RemoveNamespace(b"app".into());
+        permissions.record(&db, "", removal).unwrap();
+        if was_detached {
+            db.remove_namespace(b"app").unwrap();
+        }
+        db.close().unwrap();
+        disks.data.set_free_space(Some(0));
+        let mut options = Options::default();
+        options.cache_pages = 256;
+        let db = Db::open_in(disks.data.clone(), disks.log.clone(), options).unwrap();
+        assert_eq!(rights_of(&db, "bia", b"app"), NONE);
+        let is_full = |e| matches!(e, UserError::Storage(Error::DiskFull));
+        let missing = |e| matches!(e, UserError::NoSuchNamespace);
+        assert!(grant(&db, "bia", b"app", BOTH).err().is_some_and(missing));
+        // Without this, someone could write to what is about to be removed.
+        assert!(create_namespace(&db, b"app").err().is_some_and(is_full));
+        assert!(finish_removals(&db).err().is_some_and(is_full));
+        assert!(list_namespaces(&db).err().is_some_and(is_full));
+        disks.data.set_free_space(None);
+        create_namespace(&db, b"app").unwrap();
+        let app = db.namespace(b"app").unwrap().unwrap();
+        app.put(b"key", b"new").unwrap();
+        drop(app);
+        db.close().unwrap();
+        let db = disks.open();
+        assert_eq!(rights_of(&db, "bia", b"app"), NONE);
+        let app = db.namespace(b"app").unwrap().unwrap();
+        assert_eq!(app.get(b"key").unwrap().as_deref(), Some(&b"new"[..]));
+    }
+}
+
+/// A program that uses the storage directly can remove a namespace without a record.
+#[test]
+fn a_namespace_removed_without_a_record_gives_no_access_when_created_again() {
+    let disks = with_data();
+    let db = disks.open();
+    db.remove_namespace(b"app").unwrap();
+    create_namespace(&db, b"app").unwrap();
+    assert_eq!(rights_of(&db, "bia", b"app"), NONE);
+    assert_eq!(rights_of(&db, "bia", b"other"), READ_ONLY);
 }

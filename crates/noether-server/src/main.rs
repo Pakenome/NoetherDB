@@ -19,7 +19,7 @@ use std::{env, io};
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
     Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_changes,
-    list_namespaces, list_users, remove_user, revoke, set_password,
+    list_namespaces, list_users, remove_namespace, remove_user, revoke, set_password,
 };
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
@@ -51,6 +51,11 @@ remove-user             removes a user and every access that the user had
 create-namespace        creates an empty namespace, that no user can reach yet
   --namespace NAME      a name that does not exist yet
 
+remove-namespace        removes a namespace with ALL THE DATA in it, and every access
+                        to it. There is no way back
+  --namespace NAME      a namespace that exists
+  --confirm NAME        the same name again
+
 grant                   lets a user do more in a namespace
 revoke                  takes that away
   --user NAME           name of the user
@@ -71,6 +76,7 @@ enum Command {
     SetPassword(Credential),
     RemoveUser(OneUser),
     CreateNamespace(NewNamespace),
+    RemoveNamespace(NamespaceRemoval),
     Grant(AccessChange),
     Revoke(AccessChange),
     ListUsers(PathBuf),
@@ -86,6 +92,12 @@ struct OneUser {
 
 #[derive(Debug, PartialEq)]
 struct NewNamespace {
+    dir: PathBuf,
+    name: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct NamespaceRemoval {
     dir: PathBuf,
     name: String,
 }
@@ -142,6 +154,14 @@ fn main() -> ExitCode {
             println!("namespace created, and no user can reach it yet; see grant in --help");
             Ok(())
         }
+        Command::RemoveNamespace(old) => {
+            let db = open_existing(&old.dir)?;
+            with(db, |db| remove_namespace(db, old.name.as_bytes()))?;
+            println!(
+                "namespace removed, with every access; its space is freed while the server runs"
+            );
+            Ok(())
+        }
         Command::Grant(change) => change_access(change, grant),
         Command::Revoke(change) => change_access(change, revoke),
         Command::ListUsers(dir) => list(&dir, |db| Ok(admin::users(&list_users(db)?))),
@@ -174,6 +194,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
             let (dir, name) = parse_name(args, "--namespace")?;
             Ok(Command::CreateNamespace(NewNamespace { dir, name }))
         }
+        Some("remove-namespace") => parse_removal(args).map(Command::RemoveNamespace),
         Some("grant") => parse_access_change(args).map(Command::Grant),
         Some("revoke") => parse_access_change(args).map(Command::Revoke),
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
@@ -245,6 +266,31 @@ fn parse_name(
         dir.ok_or("--dir is missing; see --help")?,
         other_value.ok_or(format!("{other} is missing; see --help"))?,
     ))
+}
+
+fn parse_removal(mut args: impl Iterator<Item = String>) -> Result<NamespaceRemoval, Failure> {
+    let mut seen = Vec::new();
+    let (mut dir, mut namespace, mut confirm) = (None, None, None);
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
+        let value = value(&name, &["--dir", "--namespace", "--confirm"], &mut args)?;
+        match &name[..] {
+            "--dir" => dir = Some(value.into()),
+            "--namespace" => namespace = Some(value),
+            _ => confirm = Some(value),
+        }
+    }
+    let name = namespace.ok_or("--namespace is missing; see --help")?;
+    if confirm.as_ref() != Some(&name) {
+        return Err(
+            "this deletes all the data of the namespace, with no way back; \
+                    to confirm, repeat its name in --confirm"
+                .into(),
+        );
+    }
+    Ok(NamespaceRemoval {
+        dir: dir.ok_or("--dir is missing; see --help")?,
+        name,
+    })
 }
 
 fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
@@ -586,6 +632,12 @@ mod tests {
             "set-password --dir x",
             "create-namespace --dir x",
             "remove-user --dir x",
+            "remove-namespace --dir x --namespace app",
+            "remove-namespace --dir x --namespace app --confirm",
+            "remove-namespace --dir x --namespace app --confirm App",
+            "remove-namespace --dir x --confirm app",
+            "remove-namespace --namespace app --confirm app",
+            "remove-namespace --dir x app --confirm app",
             "remove-user --user ana",
             "remove-user --dir x --user ana --namespace app",
             "create-namespace --namespace app",
@@ -648,6 +700,10 @@ mod tests {
             (
                 "create-namespace --namespace n --dir x",
                 &["--namespace n", "--namespace m", "--dir y"],
+            ),
+            (
+                "remove-namespace --namespace n --confirm n --dir x",
+                &["--namespace m", "--confirm n", "--confirm m", "--dir y"],
             ),
             ("list-users --dir x", &["--dir x", "--dir y"]),
             ("list-namespaces --dir x", &["--dir x", "--dir y"]),

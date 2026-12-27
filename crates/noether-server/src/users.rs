@@ -13,7 +13,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use noether_storage::{Db, Dir, MAX_SCAN, Namespace};
 use zeroize::Zeroizing;
 
-use crate::access::{Access, Action, Permissions};
+use crate::access::{Access, Action, Permissions, finish_removals};
 use crate::protocol::{MAX_PASSWORD, Request};
 
 /// First byte of the names of internal namespaces.
@@ -228,18 +228,9 @@ pub(crate) fn user_names<D: Dir>(
     Ok(names)
 }
 
-/// Creates an empty namespace for data, which no user can reach until [`crate::grant`].
-/// One that already exists is an error of the storage, and stays as it is.
-pub fn create_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError> {
-    if is_internal(name) {
-        return Err(UserError::InternalNamespace);
-    }
-    db.create_namespace(name)?;
-    Ok(())
-}
-
 /// The name of every namespace for data, in byte order. The internal ones are left out.
 pub fn list_namespaces<D: Dir>(db: &Db<D>) -> Result<Vec<Vec<u8>>, UserError> {
+    finish_removals(db)?;
     let mut all = Vec::new();
     let mut from = Bound::Unbounded;
     loop {
