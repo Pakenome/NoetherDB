@@ -20,6 +20,8 @@ use crate::login::Logins;
 use crate::protocol::{LEN, MAX_FRAME, MAX_VALUE_ANSWER, frame_len};
 use crate::users::Users;
 
+mod share;
+
 /// Enough for a slow machine, but a test that hangs still fails.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Fewer than the requests that wait in every test.
@@ -173,7 +175,10 @@ fn start_with(
     db: Db<Memory>,
 ) -> Running {
     for name in [&b"app"[..], b"other"] {
-        let space = db.create_namespace(name).unwrap();
+        let space = match db.namespace(name).unwrap() {
+            Some(space) => space,
+            None => db.create_namespace(name).unwrap(),
+        };
         space.put(b"old", b"1").unwrap();
     }
     let workers = Workers::start(db, THREADS, settings.queue).unwrap();

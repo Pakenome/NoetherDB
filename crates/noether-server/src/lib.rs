@@ -11,6 +11,7 @@ mod connection;
 mod input;
 mod live;
 mod login;
+mod pools;
 mod server;
 mod users;
 mod work;

@@ -599,12 +599,13 @@ fn stopping_answers_what_was_received_and_closes_the_rest() {
 #[test]
 fn no_limit_can_be_turned_off() {
     type Change = fn(&mut Settings);
-    let changes: [Change; 11] = [
+    let changes: [Change; 12] = [
         |s| s.connections = 0,
         |s| s.connections_per_ip = 0,
         |s| s.requests_per_connection = 0,
         |s| s.threads = 0,
         |s| s.queue = 0,
+        |s| s.requests_per_user = 0,
         |s| s.memory = MAX_FRAME,
         |s| s.memory = usize::MAX,
         |s| s.frame_deadline = Duration::ZERO,
@@ -617,5 +618,22 @@ fn no_limit_can_be_turned_off() {
         let mut settings = Settings::default();
         change(&mut settings);
         assert!(settings.check().is_err(), "{settings:?}");
+    }
+}
+
+/// Without login nobody knows whose a request is, so there is no part of each user.
+#[test]
+fn without_login_the_limit_of_each_user_does_not_apply() {
+    let mut settings = Settings::default();
+    settings.requests_per_user = 1;
+    let server = start(settings);
+    let mut client = server.connect();
+    for id in 1..=300_u64 {
+        client.send(id, put(b"k", b"v"));
+    }
+    for _ in 1..=300 {
+        let frame = client.frame();
+        let (_, response) = Response::decode(&frame).unwrap();
+        assert_eq!(response, Response::Done);
     }
 }

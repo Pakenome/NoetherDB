@@ -170,7 +170,6 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
-- The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but the program only changes users and access by local commands, with the server stopped.
 - Using the changes with the server running (D13) from the program. Only the library has them.
 - Namespace administrators, and more than one server administrator.
@@ -178,7 +177,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 Required before accepting connections from outside:
 
-- From the list above: TLS and the maximum share of the queue per user.
+- From the list above: TLS.
 - Creating a user, and creating or removing a namespace, while the server runs. Giving and revoking access, changing a password, and removing a user already work (D13).
 - Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
@@ -192,6 +191,12 @@ Required before accepting connections from outside:
   - **If the `fsync` fails,** all of them get an error. When the server stops, it waits for the log before it closes the database.
   - **What still holds a thread:** a write waits for room when the next batch is full (D8), when the log reaches its maximum size, or when there is little free space (D9). Reading a page from disk also does, and so does cleaning the cache when it has too many changed pages. If this takes all the threads, reads wait too.
 - **Fair sharing:** each user can occupy at most part of the queue, and each connection has a cap on requests in flight.
+  - **What counts:** every request of the user in progress, in all their connections: in the queue, in a thread, waiting for the disk, or with the answer still to be sent. Counting only the queue would let one user take all the threads and the memory.
+  - **At the limit,** the request gets `BUSY`, as with a full queue, and the connection goes on. The others are not affected.
+  - **When a place comes back:** right before its answer is sent, so a client that waits for each answer never finds its own place still taken. If the client leaves, the place comes back when the request ends, so reconnecting does not give more.
+  - **Memory:** the server only keeps a count for users with a connection or a request in progress. Only a right password creates one, so invented names do not.
+  - **With `--no-login`,** nobody knows whose a request is, so this limit does not apply. The other ones do, but one program can fill the queue and delay the others.
+  - **Limit:** it does not give each user an equal turn. Requests are still answered in order of arrival, so the others can wait behind the part of a busy user. Several users together can still fill the queue, or the storage threads if the disk is slow.
 - **Reason:** blocking disk I/O inside Tokio would delay unrelated connections. An unbounded queue would trade a visible error for growing latency.
 
 ### D11. Binary protocol with explicit limits
@@ -221,7 +226,8 @@ Required before accepting connections from outside:
 | Connections in total / per IP | 1,024 / 64 |
 | Requests in flight per connection | 32 |
 | Storage threads | 64 |
-| Storage queue / maximum share per user | 1,024 / 256 |
+| Storage queue | 1,024 |
+| Requests in progress per user, in all connections | 256 |
 | Memory for requests and answers | 256 MiB |
 | Deadline for TLS and login | 5 s |
 | Deadline to receive a started frame | 10 s |
@@ -291,6 +297,8 @@ Permissions:
 - Removing a namespace is recorded twice: before anything else, with the end of every access to it, and when it is over. From the first record on, nobody can use it, and the next opening finishes what a crash interrupted, also without login. After the second one, a namespace with the same name is a new one: it starts empty and without access. So a crash never leaves the name free with old accesses, and no opening removes the new one by mistake.
   - The command deletes all the data, with no way back, so the name has to be repeated in `--confirm`. The space is freed later, while the database is open (D2). The old bytes can stay in the files until something else is written over them, and copies of the database have them too.
   - **Limit:** a tampered record that becomes a removal makes the next opening of the server or the next command, even `list-users`, delete the data of the namespace, with no way back.
+  - **Limit:** the command needs to write its record first, so with less than 128 MiB free it is refused, although the storage could still remove the namespace (D9). Below 256 MiB, it can also be refused if the record needs a new page. To free space then, `delete` works down to 64 MiB.
+  - **Limit:** if the removal is interrupted after the first record, and a version from before permissions then writes to the namespace, the new version still finishes the removal, and deletes what was written later too.
   - If a program removes a namespace directly through the storage, there is no record. Creating it again through the server first records the end of the old accesses. **Limit:** if the program also creates it again directly, the old accesses stay, and the server has no way to notice.
 - If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
 - **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
@@ -298,7 +306,7 @@ Permissions:
 - **Changes while the server runs:** the library can give and revoke access, replace a password, and remove a user, with effect on the connections already open. Each change is first stored, with the same rules and the same record as the local commands, and then the server reads that user again. They are made one at a time.
   - **When it counts:** once the change returns, no request is accepted with the access from before. A request is accepted when its permission is checked, right after the whole request arrives. The check and the change use the same lock, so there is no moment between them.
   - **Requests in progress when an access is revoked:** the ones already accepted go on and are answered, even if they are still in the queue. So a write accepted before can reach the disk after the change returned. Refusing them would not undo the ones already in the storage, and the client could not tell one case from the other. The limits of D11 bound how many there are.
-  - **A new password, or a removed user:** every connection of that user is closed, without waiting for the answers. The same password again also closes them. A request still in the queue is dropped when its turn comes, and one that a thread already took ends without an answer, so a write can have been made or not, as in any connection that breaks. A login that was being checked with the old password is refused, or its connection is closed.
+  - **A new password, or a removed user:** every connection of that user is closed, without waiting for the answers. The same password again also closes them. A request still in the queue is dropped when its turn comes, and one that a thread already took ends without an answer. Until then, it still counts in the part of the queue of that user (D10), also for new connections. So a write can have been made or not, as in any connection that breaks. A login that was being checked with the old password is refused, or its connection is closed.
   - **If a change fails,** it can have been stored or not. The server reads the user again anyway, and applies what is stored. If it cannot read that, it closes the connections of the user, who stays out until a change of that user works or the server starts again.
   - **Cost:** each change reads the whole record again, so it takes longer as the record grows. It does not hold back requests while it reads.
 - A change made by a local command, or by the library while the server runs, has "local operator" as its author, because the server does not know who is using the computer.

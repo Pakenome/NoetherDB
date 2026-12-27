@@ -170,7 +170,6 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
-- A parte máxima da fila por usuário (D10). Um usuário pode encher a fila e atrasar os outros.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas o programa só muda usuários e acessos por comandos locais, com o servidor parado.
 - Usar pelo programa as mudanças com o servidor ligado (D13). Só a biblioteca as tem.
 - Administradores de namespace, e mais de um administrador do servidor.
@@ -178,7 +177,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 Obrigatório antes de aceitar conexões de fora:
 
-- Da lista acima: TLS e a parte máxima da fila por usuário.
+- Da lista acima: TLS.
 - Criar um usuário, e criar ou remover um namespace, com o servidor ligado. Dar e retirar acesso, trocar uma senha e remover um usuário já funcionam (D13).
 - Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
@@ -192,6 +191,12 @@ Obrigatório antes de aceitar conexões de fora:
   - **Se o `fsync` falha,** todas recebem erro. Na parada, o servidor espera o log antes de fechar o banco.
   - **O que ainda prende uma thread:** uma escrita espera por espaço quando o próximo lote está cheio (D8), quando o log chega ao tamanho máximo ou quando há pouco espaço livre (D9). Ler uma página do disco também prende, assim como limpar o cache quando ele tem páginas alteradas demais. Se isso ocupar todas as threads, as leituras também esperam.
 - **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
+  - **O que conta:** toda requisição do usuário em andamento, em todas as conexões dele: na fila, em uma thread, esperando o disco ou com a resposta ainda por enviar. Contar só a fila deixaria um usuário ocupar todas as threads e a memória.
+  - **No limite,** a requisição recebe `BUSY`, como na fila cheia, e a conexão continua. Os outros não são afetados.
+  - **Quando a vaga volta:** logo antes de a resposta ser enviada, então um cliente que espera cada resposta nunca encontra a própria vaga ainda ocupada. Se o cliente sai, a vaga volta quando a requisição termina, então reconectar não dá mais vagas.
+  - **Memória:** o servidor só guarda a contagem de usuários com alguma conexão ou requisição em andamento. Só uma senha certa cria uma, então nomes inventados não criam.
+  - **Com `--no-login`,** ninguém sabe de quem é cada requisição, então esse limite não vale. Os outros valem, mas um programa pode encher a fila e atrasar os demais.
+  - **Limite:** isso não dá a cada usuário a mesma vez. As requisições ainda são atendidas por ordem de chegada, então os outros podem esperar atrás da parte de um usuário ocupado. Vários usuários juntos ainda podem encher a fila, ou as threads do storage se o disco estiver lento.
 - **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
 
 ### D11. Protocolo binário com limites explícitos
@@ -221,7 +226,8 @@ Obrigatório antes de aceitar conexões de fora:
 | Conexões no total / por IP | 1.024 / 64 |
 | Requisições em andamento por conexão | 32 |
 | Threads do storage | 64 |
-| Fila do storage / parte máxima por usuário | 1.024 / 256 |
+| Fila do storage | 1.024 |
+| Requisições em andamento por usuário, em todas as conexões | 256 |
 | Memória para requisições e respostas | 256 MiB |
 | Prazo para TLS e login | 5 s |
 | Prazo para receber um frame iniciado | 10 s |
@@ -291,6 +297,8 @@ Permissões:
 - Remover um namespace é registrado duas vezes: antes de tudo, com o fim de todos os acessos a ele, e quando termina. A partir do primeiro registro, ninguém pode usá-lo, e a próxima abertura termina o que uma queda interrompeu, também sem login. Depois do segundo, um namespace com o mesmo nome é outro: começa vazio e sem acessos. Assim, uma queda nunca deixa o nome livre com acessos antigos, e nenhuma abertura remove o novo por engano.
   - O comando apaga todos os dados, sem volta, então o nome precisa ser repetido em `--confirm`. O espaço é liberado depois, com o banco aberto (D2). Os bytes antigos podem ficar nos arquivos até algo ser gravado por cima, e as cópias do banco também os guardam.
   - **Limite:** um registro adulterado que vire uma remoção faz a próxima abertura do servidor ou o próximo comando, até `list-users`, apagar os dados do namespace, sem volta.
+  - **Limite:** o comando precisa gravar o registro antes, então com menos de 128 MiB livres ele é recusado, embora o storage ainda pudesse remover o namespace (D9). Abaixo de 256 MiB, também pode ser recusado se o registro precisar de uma página nova. Para liberar espaço nesse caso, o `delete` funciona até 64 MiB.
+  - **Limite:** se a remoção for interrompida depois do primeiro registro, e uma versão de antes das permissões gravar depois nesse namespace, a versão nova ainda termina a remoção, e apaga também o que foi gravado depois.
   - Se um programa remover um namespace direto pelo storage, não há registro. Criá-lo de novo pelo servidor registra antes o fim dos acessos antigos. **Limite:** se o programa também o recriar direto, os acessos antigos continuam, e o servidor não tem como perceber.
 - Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
 - **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
@@ -298,7 +306,7 @@ Permissões:
 - **Mudanças com o servidor ligado:** a biblioteca pode dar e retirar acesso, trocar uma senha e remover um usuário, valendo para as conexões já abertas. Cada mudança é primeiro guardada, com as mesmas regras e o mesmo registro dos comandos locais, e depois o servidor lê aquele usuário de novo. Elas são feitas uma por vez.
   - **Quando vale:** depois que a mudança retorna, nenhuma requisição é aceita com o acesso de antes. Uma requisição é aceita quando a permissão dela é conferida, logo depois de chegar inteira. A conferência e a mudança usam a mesma trava, então não há um momento entre as duas.
   - **Requisições em andamento quando um acesso é retirado:** as já aceitas continuam e são respondidas, mesmo que ainda estejam na fila. Assim, uma escrita aceita antes pode chegar ao disco depois que a mudança retornou. Recusá-las não desfaria as que já estão no storage, e o cliente não saberia distinguir os dois casos. Os limites de D11 dizem quantas podem existir.
-  - **Senha nova ou usuário removido:** todas as conexões do usuário são fechadas, sem esperar as respostas. Repetir a mesma senha também as fecha. Uma requisição ainda na fila é descartada quando chega a vez dela, e uma que uma thread já pegou termina sem resposta, então uma escrita pode ter sido feita ou não, como em qualquer conexão que cai. Um login que estava sendo conferido com a senha antiga é recusado, ou a conexão dele é fechada.
+  - **Senha nova ou usuário removido:** todas as conexões do usuário são fechadas, sem esperar as respostas. Repetir a mesma senha também as fecha. Uma requisição ainda na fila é descartada quando chega a vez dela, e uma que uma thread já pegou termina sem resposta. Até lá, ela ainda conta na parte da fila daquele usuário (D10), também para conexões novas. Então uma escrita pode ter sido feita ou não, como em qualquer conexão que cai. Um login que estava sendo conferido com a senha antiga é recusado, ou a conexão dele é fechada.
   - **Se uma mudança falhar,** ela pode ter sido guardada ou não. O servidor lê o usuário de novo mesmo assim, e aplica o que está guardado. Se não conseguir ler, fecha as conexões do usuário, que fica de fora até uma mudança dele funcionar ou o servidor iniciar de novo.
   - **Custo:** cada mudança lê o registro inteiro de novo, então demora mais conforme ele cresce. As requisições não esperam essa leitura.
 - Uma mudança feita por comando local, ou pela biblioteca com o servidor ligado, tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -12,6 +12,7 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::Settings;
+use crate::pools::Pools;
 use crate::protocol::{ErrorCode, Request};
 use crate::users::{Session, Users};
 use crate::work::lock;
@@ -33,8 +34,18 @@ pub(crate) struct Logins {
     /// Verifications at once.
     all: Arc<Semaphore>,
     /// The same, for each address.
-    by_ip: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
-    per_ip: usize,
+    by_ip: Pools<IpAddr>,
+    /// Requests in progress of each user. Only a right password gets here, so nobody
+    /// can add names that do not exist.
+    pub(crate) by_user: Pools<String>,
+}
+
+/// A login that was accepted.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct LoggedIn {
+    pub(crate) session: Session,
+    /// The part of the queue of this user, which all their connections share.
+    pub(crate) share: Arc<Semaphore>,
 }
 
 /// A login that was refused.
@@ -56,8 +67,8 @@ impl Logins {
             failures: Mutex::default(),
             queue: Semaphore::new(settings.login_queue),
             all: Arc::new(Semaphore::new(settings.logins)),
-            by_ip: Mutex::default(),
-            per_ip: settings.logins_per_ip,
+            by_ip: Pools::new(settings.logins_per_ip),
+            by_user: Pools::new(settings.requests_per_user),
         }
     }
 
@@ -66,7 +77,7 @@ impl Logins {
         self: &Arc<Self>,
         frame: Zeroizing<Vec<u8>>,
         ip: IpAddr,
-    ) -> Result<Session, Denied> {
+    ) -> Result<LoggedIn, Denied> {
         let Ok((_, Request::Login { user, .. })) = Request::decode(&frame) else {
             unreachable!("only logins come here");
         };
@@ -79,7 +90,7 @@ impl Logins {
             let _place = self.queue.try_acquire().map_err(|_| BUSY)?;
             // First the one of the address, so that an address with many logins does
             // not hold back the others.
-            let by_ip = acquire(self.slots(ip)).await;
+            let by_ip = acquire(self.by_ip.of(&ip)).await;
             (by_ip, acquire(Arc::clone(&self.all)).await)
         };
         // Others may have failed meanwhile, or taken this turn.
@@ -94,11 +105,15 @@ impl Logins {
                 Ok((_, Request::Login { user, password })) => logins.users.log_in(user, password),
                 _ => None,
             };
+            let user = key.1.clone();
             lock(&logins.failures).finish(key, Instant::now(), accepted.is_some());
-            accepted
+            accepted.map(|session| LoggedIn {
+                session,
+                share: logins.by_user.of(&user),
+            })
         });
         let code = match checking.await {
-            Ok(Some(session)) => return Ok(session),
+            Ok(Some(logged_in)) => return Ok(logged_in),
             Ok(None) => ErrorCode::LoginFailed,
             Err(_) => ErrorCode::Internal,
         };
@@ -106,17 +121,6 @@ impl Logins {
             code,
             verified: true,
         })
-    }
-
-    fn slots(&self, ip: IpAddr) -> Arc<Semaphore> {
-        let mut by_ip = lock(&self.by_ip);
-        if let Some(slots) = by_ip.get(&ip).and_then(Weak::upgrade) {
-            return slots;
-        }
-        by_ip.retain(|_, slots| slots.strong_count() > 0);
-        let slots = Arc::new(Semaphore::new(self.per_ip));
-        by_ip.insert(ip, Arc::downgrade(&slots));
-        slots
     }
 }
 
@@ -217,7 +221,7 @@ mod tests {
             let logins = Arc::clone(&logins);
             async move { logins.attempt(frame, [10, 0, 0, ip].into()).await }
         };
-        let first = logins.slots([10, 0, 0, 1].into());
+        let first = logins.by_ip.of(&IpAddr::from([10, 0, 0, 1]));
         let held = first.try_acquire_many(2).unwrap();
         // Its places are all taken, so more logins only wait.
         assert!(first.try_acquire().is_err());
@@ -350,7 +354,7 @@ mod tests {
 
         // In the queue, for the address and for all of them.
         lock(&logins.failures).0.get_mut(&ana).unwrap().next = Instant::now();
-        let slots = logins.slots(address);
+        let slots = logins.by_ip.of(&address);
         for limit in [&slots, &logins.all] {
             let all = limit.available_permits();
             let held = limit.try_acquire_many(all as u32).unwrap();
