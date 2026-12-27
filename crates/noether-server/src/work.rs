@@ -1,8 +1,9 @@
 //! Threads that use the storage, so that waiting for the disk never delays the network.
 //!
 //! A request that depends on a change still on its way to the disk leaves its thread, and
-//! is answered by another one when the log tells that the change is durable. Each still
-//! holds its place in its connection and its memory, which limits how many there are.
+//! is answered by another one when the log tells that the change is durable. The same
+//! happens to a write that the storage holds back. Each still holds its place in its
+//! connection and its memory, which limits how many there are.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -26,7 +27,7 @@ pub(crate) struct Job {
     pub(crate) reply: Reply,
 }
 
-/// A result that had to wait for the log.
+/// A result that had to wait.
 type Finished = (Reply, Result<Outcome, Failure>);
 
 pub(crate) struct Workers<D: Dir = StdDir> {
@@ -101,7 +102,7 @@ fn work<D: Dir>(
         let result = catch_unwind(AssertUnwindSafe(|| run(db, &frame)));
         drop(frame);
         match result.unwrap_or(Err(Failure::Panic)) {
-            Ok(pending) if !pending.is_durable() => {
+            Ok(pending) if !pending.is_ready() => {
                 let finished = finished.clone();
                 pending.then(move |result| {
                     // The other side ends only after every sender is gone.

@@ -13,6 +13,7 @@
 mod readme {}
 
 mod alloc;
+mod brake;
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../noether-wal/tests/common/mod.rs"]

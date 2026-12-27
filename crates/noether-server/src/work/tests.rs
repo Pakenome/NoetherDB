@@ -153,7 +153,6 @@ fn open(data: &Memory, log: &Memory) -> Db<Memory> {
     Db::open_in(data.clone(), log.clone(), options).unwrap()
 }
 
-/// Each namespace has its own tree, so a change in `app` does not hold back `other`.
 fn start(settings: Settings) -> Running {
     start_as(settings, Users::one("ana", "x"))
 }
@@ -161,6 +160,17 @@ fn start(settings: Settings) -> Running {
 fn start_as(settings: Settings, users: Users) -> Running {
     let (data, log) = <(Memory, Memory)>::default();
     let db = open(&data, &log);
+    start_with(settings, users, data, log, db)
+}
+
+/// Each namespace has its own tree, so a change in `app` does not hold back `other`.
+fn start_with(
+    settings: Settings,
+    users: Users,
+    data: Memory,
+    log: Memory,
+    db: Db<Memory>,
+) -> Running {
     for name in [&b"app"[..], b"other"] {
         let space = db.create_namespace(name).unwrap();
         space.put(b"old", b"1").unwrap();
@@ -269,6 +279,7 @@ impl Drop for Running {
         // So that a test that fails does not hang.
         if thread::panicking() {
             self.release(false);
+            self.data.0.gate.set(false, false);
         }
     }
 }
@@ -472,6 +483,64 @@ fn waiting_reads_keep_their_memory() {
     server.stop(true).join().unwrap().close().unwrap();
 }
 
+/// Close to the limit of the log, and with a checkpoint that does not end, writes get
+/// no answer, although they are durable. They hold no thread, so reads go on.
+#[test]
+fn writes_held_back_near_the_log_limit_leave_the_threads_free() {
+    const LOG: usize = 4 << 20;
+    let (data, log) = <(Memory, Memory)>::default();
+    let mut options = Options::default();
+    options.cache_pages = 4096;
+    options.max_log_size = LOG as u64;
+    // Longer than any test, so only the checkpoint ends it.
+    options.max_write_delay = Duration::from_secs(60 * 60);
+    let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+    let log_size = {
+        let log = log.clone();
+        move || {
+            let files = lock(&log.0.files);
+            let segments = files.iter().filter(|(name, _)| name.ends_with(".wal"));
+            segments
+                .map(|(_, file)| lock(&file.bytes).len())
+                .sum::<usize>()
+        }
+    };
+    let mut server = start_with(Settings::default(), Users::one("ana", "x"), data, log, db);
+    server.data.0.gate.set(true, false);
+    {
+        let db = Arc::clone(server.db.as_ref().unwrap());
+        let app = db.namespace(b"app").unwrap().unwrap();
+        // The answers to these do not matter.
+        while log_size() < LOG / 100 * 85 {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+        }
+    }
+    let mut idle = server.connect();
+    for id in 1..=WRITES {
+        // Changes nothing, so it is already durable when a thread gets to it.
+        let (namespace, key) = (&b"other"[..], &b"missing"[..]);
+        idle.send(id, Request::Delete { namespace, key });
+    }
+    idle.expect_silence();
+    let (mut writer, mut reader) = (server.connect(), server.connect());
+    writer.send_puts(1..=WRITES);
+    server.wait_until_applied(1..=WRITES);
+    for id in 1..=WRITES {
+        // Depends on a write that is durable, but not answered.
+        reader.send_get(id, b"app", &id.to_be_bytes());
+    }
+    reader.expect_all(1..=WRITES, &Response::Value(b"new"));
+    writer.expect_silence();
+    idle.expect_silence();
+    server.data.0.gate.set(false, false);
+    writer.expect_all(1..=WRITES, &Response::Done);
+    idle.expect_all(1..=WRITES, &Response::Done);
+    drop((idle, writer, reader));
+    server.stop(true).join().unwrap().close().unwrap();
+    check_writes(&server);
+}
+
 /// Many clients, a disk that starts to fail at any moment, and a stop. Each request
 /// has one answer, and each success is in the database afterwards.
 #[test]
@@ -620,4 +689,63 @@ fn refusals_do_not_wait_for_the_disk() {
     let db = open(&server.data, &server.log);
     let other = db.namespace(b"other").unwrap().unwrap();
     assert_eq!(other.get(b"old").unwrap().as_deref(), Some(&b"1"[..]));
+}
+
+/// Writes held back are only answers that are late: a client that leaves gives its
+/// places back once they end, and a stop that cannot wait does not lose the writes.
+#[test]
+fn leaving_or_stopping_with_writes_held_back() {
+    let (data, log) = <(Memory, Memory)>::default();
+    let mut options = Options::default();
+    options.cache_pages = 4096;
+    options.max_log_size = 4 << 20;
+    options.max_write_delay = Duration::from_secs(60 * 60);
+    let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+    let settings = Settings {
+        memory: 3 * MAX_VALUE_ANSWER + 4000,
+        ..Settings::default()
+    };
+    let mut server = start_with(settings, Users::one("ana", "x"), data, log, db);
+    server.data.0.gate.set(true, false);
+    {
+        let db = Arc::clone(server.db.as_ref().unwrap());
+        let app = db.namespace(b"app").unwrap().unwrap();
+        // Until a durable write is held back.
+        loop {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+            let probe = app.start_delete(b"nothing").unwrap();
+            if probe.is_durable() && !probe.is_ready() {
+                break;
+            }
+        }
+        // The delay is still short there. Further on, it is longer than any test.
+        for _ in 0..5 {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+        }
+    }
+    for client in 0..5 {
+        let first = client * 4 + 1;
+        let mut writer = server.connect();
+        writer.send_puts(first..=first + 3);
+        server.wait_until_applied(first..=first + 3);
+    }
+    // They were not answered, but all others still work.
+    let mut reader = server.connect();
+    reader.send_get(1, b"app", &1u64.to_be_bytes());
+    reader.expect_all(1..=1, &Response::Value(b"new"));
+    let mut writer = server.connect();
+    writer.send_puts(21..=24);
+    server.wait_until_applied(21..=24);
+    writer.expect_silence();
+    let stopping = server.stop(false);
+    writer.expect_end();
+    server.data.0.gate.set(false, false);
+    stopping.join().unwrap().close().unwrap();
+    let db = open(&server.data, &server.log);
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for id in 1..=24u64 {
+        assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
+    }
 }
