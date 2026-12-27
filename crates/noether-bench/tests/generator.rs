@@ -57,6 +57,18 @@ fn a_pause_delays_everything_planned_during_it() {
     assert_eq!((outcome.planned, outcome.finished), (1000, 1000));
 }
 
+/// The generator itself must not be what is late. The computer can delay some runs, but
+/// not all of them.
+#[test]
+fn keeps_up_with_what_is_quick() {
+    let load = load(1000, 1, ms(200));
+    let keeps_up = || {
+        let outcome = run(&load, 1, |_| Ok::<_, ()>(0)).unwrap();
+        outcome.is_sustained(&load) && outcome.latency[0].max() < 50_000_000
+    };
+    assert!((0..100).any(|_| keeps_up()), "always late");
+}
+
 #[test]
 fn reports_a_rate_that_was_not_reached() {
     let begins = Mutex::new(HashMap::<_, Vec<_>>::new());
