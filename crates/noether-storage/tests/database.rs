@@ -378,7 +378,7 @@ fn a_disk_failure_stops_the_database() {
         disks.0.heal();
         for seed in 0..8 {
             let mut rng = Rng(seed);
-            let db = open(&(disks.0.crash(&mut rng), disks.1.crash(&mut rng))).unwrap();
+            let db = open(&disks.0.crash_both(&disks.1, &mut rng)).unwrap();
             let space = db.namespace(b"a").unwrap().unwrap();
             assert_eq!(space.get(b"more").unwrap().unwrap(), b"3");
             assert_eq!(space.get(b"safe").unwrap().unwrap(), b"1");
@@ -401,7 +401,7 @@ fn creation_can_be_interrupted() {
             let opened = result.is_ok();
             drop(result);
             let mut rng = Rng(seed);
-            let disks = (disks.0.crash(&mut rng), disks.1.crash(&mut rng));
+            let disks = disks.0.crash_both(&disks.1, &mut rng);
             let db = open(&disks).unwrap();
             db.create_namespace(b"a").unwrap().put(b"k", b"v").unwrap();
             // Two pages, and three writes of the control file.

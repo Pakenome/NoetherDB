@@ -1901,7 +1901,7 @@ mod tests {
                     disk.fail_write_after(0);
                     disk.fail_sync_after(0);
                 }
-                let crashed = (data.crash(&mut rng), log.crash(&mut rng));
+                let crashed = data.crash_both(&log, &mut rng);
                 drop(db);
                 (data, log) = crashed;
                 cut += u32::from(result.is_err());
