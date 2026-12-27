@@ -1,0 +1,136 @@
+//! Text of the commands that list users and changes of access.
+
+use std::fmt::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use noether_server::{Action, Change, Rights, UserInfo};
+
+const DAY: u64 = 24 * 60 * 60;
+
+pub(crate) fn users(users: &[UserInfo]) -> String {
+    let mut text = String::new();
+    for user in users {
+        let role = match user.administrator {
+            true => " (server administrator)",
+            false => "",
+        };
+        line(
+            &mut text,
+            format_args!("{}{role}", name(user.name.as_bytes())),
+        );
+        for (namespace, access) in &user.access {
+            line(
+                &mut text,
+                format_args!("  {}: {}", name(namespace), rights(*access)),
+            );
+        }
+        if user.access.is_empty() {
+            line(&mut text, format_args!("  no access to any namespace"));
+        }
+    }
+    text
+}
+
+pub(crate) fn changes(changes: &[Change]) -> String {
+    let mut text = String::new();
+    for change in changes {
+        let by = change.by.as_ref().map(|by| name(by.as_bytes()));
+        let by = by.unwrap_or("local operator".into());
+        let user = name(change.user.as_bytes());
+        let what = match &change.action {
+            Action::Grant(namespace, given) => {
+                format!(
+                    "granted {} on {} to {user}",
+                    rights(*given),
+                    name(namespace)
+                )
+            }
+            Action::Revoke(namespace, taken) => {
+                format!(
+                    "revoked {} on {} from {user}",
+                    rights(*taken),
+                    name(namespace)
+                )
+            }
+            Action::MakeAdministrator => format!("made {user} the server administrator"),
+            _ => format!("another change to {user}"),
+        };
+        line(&mut text, format_args!("{} {by}: {what}", utc(change.when)));
+    }
+    text
+}
+
+fn line(text: &mut String, line: std::fmt::Arguments<'_>) {
+    writeln!(text, "{line}").expect("a string accepts everything");
+}
+
+/// In quotes and with special characters escaped, so that a name cannot be taken for
+/// another line or for something else in it.
+fn name(bytes: &[u8]) -> String {
+    match str::from_utf8(bytes) {
+        Ok(text) => format!("{text:?}"),
+        Err(_) => format!("\"{}\"", bytes.escape_ascii()),
+    }
+}
+
+fn rights(rights: Rights) -> &'static str {
+    match (rights.read, rights.write) {
+        (true, true) => "read and write",
+        (true, false) => "read",
+        (false, true) => "write",
+        (false, false) => "nothing",
+    }
+}
+
+/// Date and time in UTC, like `2026-12-28T09:30:00Z`.
+fn utc(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (days, rest) = (seconds / DAY, seconds % DAY);
+    // Years that start in March, so that the leap day is the last one. The calendar
+    // repeats every 400 years, which are 146,097 days.
+    let days = u128::from(days) + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, next) = match month {
+        0..10 => (month + 3, 0),
+        _ => (month - 9, 1),
+    };
+    let year = era * 400 + year + next;
+    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn dates_are_right() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (1_735_689_600, "2025-01-01T00:00:00Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+        ] {
+            assert_eq!(utc(UNIX_EPOCH + Duration::from_secs(seconds)), expected);
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_pretend_to_be_something_else() {
+        assert_eq!(name("ação".as_bytes()), "\"ação\"");
+        assert_eq!(name(b"a\nb\" \x1b[2J"), r#""a\nb\" \u{1b}[2J""#);
+        assert_eq!(name(b"\xff\n"), r#""\xff\n""#);
+    }
+}

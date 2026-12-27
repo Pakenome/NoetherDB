@@ -13,7 +13,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Ainda não há TLS nem permissões. O formato em disco ainda pode mudar.
+> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Cada usuário tem permissões por namespace. Ainda não há TLS. O formato em disco ainda pode mudar.
 
 ## O que já funciona
 
@@ -64,19 +64,21 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 
 ## Servidor
 
-Crie o primeiro usuário, com a senha pedida na hora, e inicie o servidor:
+Crie um usuário, com a senha pedida na hora. Inicie o servidor uma vez para criar o namespace e pare com Ctrl+C. Depois, permita que o usuário leia e grave ali e inicie de novo:
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
 cargo run --release -p noether-server -- --dir my-data --namespace users
+cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
+cargo run --release -p noether-server -- --dir my-data
 ```
 
-Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Ainda não há permissões, então **quem fizer login pode ler e gravar todos os dados**. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
+Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `list-users` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
 
 ## Próximos passos
 
 1. Medir a latência do storage.
-2. O resto do servidor: TLS e permissões por namespace.
+2. O resto do servidor: TLS e administração pela rede.
 3. As [partes do storage que ainda faltam](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam).
 
 ## Documentos

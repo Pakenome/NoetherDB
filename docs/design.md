@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), with login (part of D13), but only on the same computer and without permissions: see [what is missing](#server-parts-still-missing).
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), with login and permissions per namespace (part of D13), but only on the same computer: see [what is missing](#server-parts-still-missing).
 
 NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -168,11 +168,22 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 #### Server parts still missing
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
-- Permissions (D13). **Any user who logs in can read and write every namespace.** With `--no-login`, any program on the computer can.
-- More than one user, and changing or removing a password. Today there is only the command that creates the first user.
-- The maximum share of the queue per user (D10), because there is only one user.
-- Administration over the network. Namespaces are created with `--namespace` when the server starts, and only the library can remove them.
+- Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
+- The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
+- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
+- Namespace administrators, and more than one server administrator.
+- Removing a user.
+- Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
+- Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
+
+Required before accepting connections from outside:
+
+- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
+- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
+- Recording who created each user and who changed each password.
+- A solution for the login block between users who share an IP (D13).
 
 ### D10. Tokio for the network, dedicated threads for storage
 
@@ -265,7 +276,19 @@ Permissions:
 - The default is to deny. No administration role includes reading or writing data.
 - An administrator can grant access to themselves. Preventing this would be an illusion, because they could use another account. For this reason, every permission change is explicit and recorded: who made it, for whom, on which namespace, and when.
 - The first credential has server administration. The last server administrator cannot be removed.
-- The check lives in a single place, before the request reaches the storage.
+- The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
+- Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
+- Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
+- The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
+- **Limits:** the server does not notice
+  - someone who changes the files on purpose, who can also change the count;
+  - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
+  - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
+- **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
+- **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
+- Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 
 ### D14. Sensitive data in memory and logs
