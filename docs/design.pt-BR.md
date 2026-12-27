@@ -60,6 +60,10 @@ Páginas de bitmap registram quais páginas estão em uso. Só operações que a
 
 O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 
+**A criação de um namespace** é um único registro do WAL, com a página raiz, o bitmap e o nome. Assim, uma queda deixa o namespace inteiro ou não deixa nada. O mesmo vale para toda operação que pega ou libera páginas, como divisões, raízes novas e valores grandes: as páginas e o que aponta para elas mudam no mesmo registro.
+
+- **Limite:** versões anteriores a essa regra usavam dois registros, e uma queda entre eles deixava uma página marcada como em uso para sempre. O `verify` conta essas páginas em `leaked`. Elas só desperdiçam espaço, 4 KiB cada. O banco não as recupera, porque saber que nada aponta para uma página exige ler todas as árvores, e fazer isso a cada abertura a deixaria lenta.
+
 **A remoção de um namespace** tem duas partes:
 
 1. O catálogo ganha uma entrada para a árvore removida, com uma chave maior que qualquer nome, e depois perde o nome. A remoção é confirmada quando as duas mudanças estão duráveis. Depois de uma queda entre elas, o banco encontra as duas ao abrir, descarta a entrada, e o namespace continua inteiro.

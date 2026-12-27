@@ -72,6 +72,22 @@ struct Leaf<L> {
     end: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum Content<'v> {
+    Value(&'v [u8]),
+    NewTree,
+}
+
+impl<'v> Content<'v> {
+    /// Of a new tree, only the size is right until its root is known.
+    fn value(self) -> &'v [u8] {
+        match self {
+            Content::Value(value) => value,
+            Content::NewTree => &[0; size_of::<PageId>()],
+        }
+    }
+}
+
 enum Found {
     Nothing,
     Bytes(Vec<u8>),
@@ -242,6 +258,17 @@ impl<'a, D: Dir> Tree<'a, D> {
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<u64> {
+        self.put_content(key, Content::Value(value))
+    }
+
+    /// Creates an empty tree and puts its root as the value of `key`, all in one
+    /// record, so that no crash leaves a tree that nothing refers to.
+    pub fn put_new_tree(&self, key: &[u8]) -> Result<u64> {
+        self.put_content(key, Content::NewTree)
+    }
+
+    fn put_content(&self, key: &[u8], content: Content<'_>) -> Result<u64> {
+        let value = content.value();
         let identity = if page::fits_inline(key, value) {
             0
         } else {
@@ -255,7 +282,7 @@ impl<'a, D: Dir> Tree<'a, D> {
             } else {
                 vec![self.leaf_for_write(key)?.latch]
             };
-            self.try_put(path, key, value, identity, &whole_path)
+            self.try_put(path, key, content, identity, &whole_path)
         })
     }
 
@@ -263,10 +290,12 @@ impl<'a, D: Dir> Tree<'a, D> {
         &self,
         mut path: Vec<Write<'a>>,
         key: &[u8],
-        value: &[u8],
+        content: Content<'_>,
         identity: Identity,
         whole_path: &Cell<bool>,
     ) -> Attempt<u64> {
+        let value = content.value();
+        let is_new_tree = matches!(content, Content::NewTree);
         let slot = path.pop().ok_or(Stop::Restart)?;
         let mut leaf = slot.page.clone();
         let mut old_pages = Vec::new();
@@ -297,7 +326,7 @@ impl<'a, D: Dir> Tree<'a, D> {
             whole_path.set(true);
             return Err(Stop::Restart);
         }
-        if fits && inline && old_pages.is_empty() {
+        if fits && inline && old_pages.is_empty() && !is_new_tree {
             let _ = leaf.insert_cell(position, &cell);
             return self.pager.commit(vec![Change { slot, page: leaf }]);
         }
@@ -321,6 +350,13 @@ impl<'a, D: Dir> Tree<'a, D> {
                 identity,
             };
             cell = page::leaf_cell(key, &Value::Overflow(reference));
+        }
+
+        if is_new_tree {
+            let (id, slot) = allocation.take()?;
+            let page = Page::new(Kind::Leaf, id, 0);
+            changes.push(Change { slot, page });
+            cell = page::leaf_cell(key, &Value::Inline(&id.to_le_bytes()));
         }
 
         // From the leaf up, until a page has room.

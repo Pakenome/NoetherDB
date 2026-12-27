@@ -60,6 +60,10 @@ Bitmap pages record which pages are in use. Only operations that add or free pag
 
 The catalog, which is one more tree, maps each name to its root.
 
+**Creating a namespace** is a single WAL record, with the root page, the bitmap and the name. So a crash leaves it whole or leaves nothing. The same holds for every operation that takes or frees pages, such as splits, new roots and large values: the pages and what refers to them change in the same record.
+
+- **Limit:** versions before this rule used two records, and a crash between them left one page marked as in use for good. `verify` counts such pages as `leaked`. They only waste space, 4 KiB each. The database does not recover them, because knowing that nothing refers to a page requires reading every tree, and doing so at each opening would make it slow.
+
 **Removing a namespace** has two parts:
 
 1. The catalog gets an entry for the removed tree, under a key longer than any name, and then loses the name. The removal is confirmed when both are durable. After a crash between the two, the database finds both when it opens, drops the entry, and the namespace stays whole.

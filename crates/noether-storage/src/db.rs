@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
@@ -13,8 +12,8 @@ use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
 use crate::control::{self, State};
 use crate::error::{Error, Result, corrupt};
-use crate::page::{Kind, PAGE_SIZE, Page, PageId};
-use crate::pager::{self, DATA, Pager, lock};
+use crate::page::{PAGE_SIZE, Page, PageId};
+use crate::pager::{DATA, Pager, lock};
 use crate::record::{self, Change};
 use crate::space::{self, Expected};
 use crate::tree::{Identities, Scan, Tree};
@@ -349,25 +348,7 @@ impl<D: Dir> Db<D> {
             return Err(Error::NamespaceExists);
         }
         let _expected = core.make_room(core.reserve / 2)?;
-        // A crash between the two records only wastes this page.
-        let root = Cell::new(0);
-        core.pager.run(|| {
-            let mut allocation = core.allocator.begin(&core.pager);
-            let (id, slot) = allocation.take()?;
-            root.set(id);
-            let page = Page::new(Kind::Leaf, id, 0);
-            allocation.commit(vec![pager::Change { slot, page }])
-        })?;
-        let root = root.get();
-        let added = core.tree(CATALOG).put(name, &root.to_le_bytes());
-        if let Err(Error::DiskFull) = added {
-            core.pager.run(|| {
-                let mut allocation = core.allocator.begin(&core.pager);
-                allocation.free(root)?;
-                allocation.commit(Vec::new())
-            })?;
-        }
-        let lsn = added?;
+        let lsn = core.tree(CATALOG).put_new_tree(name)?;
         core.finish(Ok(((), lsn)))?;
         let live = core.find(name, &creation)?;
         let live = live.ok_or(corrupt(CATALOG, "a new namespace is missing"))?;
@@ -1076,8 +1057,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::common::Disk;
+    use crate::page::BITMAP_PAGES;
     use crate::page::{Reference, Value};
 
     fn new() -> Db<Disk> {
@@ -1160,6 +1144,171 @@ mod tests {
         assert!(parts > 10, "{parts}");
         check(catalog.delete_and_free(&key, Some(root)).unwrap(), false);
         assert_eq!(db.verify().unwrap(), kept);
+    }
+
+    type Contents = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+    fn contents(db: &Db<Disk>) -> Contents {
+        let mut names = Vec::new();
+        let visit = |name: &[u8], _| names.push(name.to_vec());
+        db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+        names.retain(|name| name.len() <= MAX_NAME);
+        let all = |name: Vec<u8>| {
+            let space = db.namespace(&name).unwrap().unwrap();
+            let all = space.range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX);
+            (name, all.unwrap().items.into_iter().collect())
+        };
+        names.into_iter().map(all).collect()
+    }
+
+    enum Step {
+        Create(Vec<u8>),
+        Remove(Vec<u8>),
+        Put(Vec<u8>, Vec<u8>, usize),
+        Delete(Vec<u8>, Vec<u8>),
+    }
+
+    /// Runs the steps, and then opens the database as if the power had gone out after
+    /// each record that they added to the log. Each step must be there whole or not at
+    /// all, and no page can be lost.
+    fn stop_after_every_record(data: &Disk, log: &Disk, steps: Vec<Step>) -> usize {
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let db = open(data.clone(), log.clone());
+        let (data, log) = (data.snapshot(), log.snapshot());
+        let leaked = db.verify().unwrap().leaked;
+        let wal = &db.core.pager.wal;
+        let start = wal.next_lsn();
+        // What there is after each step, and where the log was by then.
+        let mut states = vec![(start, contents(&db))];
+        for step in steps {
+            let mut now = states[states.len() - 1].1.clone();
+            match step {
+                Step::Create(name) => {
+                    db.create_namespace(&name).unwrap();
+                    now.insert(name, BTreeMap::new());
+                }
+                Step::Remove(name) => {
+                    assert!(db.remove_namespace(&name).unwrap());
+                    now.remove(&name);
+                }
+                Step::Put(name, key, len) => {
+                    let value = vec![states.len() as u8; len];
+                    let space = db.namespace(&name).unwrap().unwrap();
+                    space.put(&key, &value).unwrap();
+                    now.get_mut(&name).unwrap().insert(key, value);
+                }
+                Step::Delete(name, key) => {
+                    let space = db.namespace(&name).unwrap().unwrap();
+                    space.delete(&key).unwrap();
+                    now.get_mut(&name).unwrap().remove(&key);
+                }
+            }
+            states.push((wal.next_lsn(), now));
+        }
+        let mut records = Vec::new();
+        let keep = |_, record: &[u8]| {
+            records.push(record.to_vec());
+            Ok(())
+        };
+        wal.replay(start, keep).unwrap();
+        let (database, redo) = {
+            let control = lock(&db.core.control);
+            (control.1.database, Lsn(control.1.redo))
+        };
+        let check = |count: usize| {
+            let (data, log) = (data.snapshot(), log.snapshot());
+            let log_options = noether_wal::Options::default();
+            let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
+            assert_eq!(cut.next_lsn(), start);
+            for record in &records[..count] {
+                cut.append(record).unwrap();
+            }
+            cut.close().unwrap();
+            let db = open(data, log);
+            let context = format!("after {count} of {} records", records.len());
+            assert_eq!(db.verify().unwrap().leaked, leaked, "{context}");
+            let end = start.0 + count as u64;
+            // The last step that is whole, and the next one if it has just a part.
+            let last = states.partition_point(|(after, _)| after.0 <= end) - 1;
+            let next = states.get(last + 1).filter(|_| states[last].0.0 < end);
+            let found = contents(&db);
+            let matches = found == states[last].1 || next.is_some_and(|next| found == next.1);
+            assert!(matches, "{context}, step {last}");
+        };
+        thread::scope(|scope| {
+            for first in 0..4 {
+                let (check, count) = (&check, records.len());
+                scope.spawn(move || (first..=count).step_by(4).for_each(check));
+            }
+        });
+        records.len()
+    }
+
+    #[test]
+    fn a_crash_during_a_creation_loses_no_page() {
+        let (data, log) = <(Disk, Disk)>::default();
+        // The catalog splits, and gets one more level.
+        let steps = (0..40u16).map(|i| Step::Create(vec![(i * 7 % 40) as u8; 250]));
+        stop_after_every_record(&data, &log, steps.collect());
+    }
+
+    /// Splits, new roots, large values, and pages that are left empty.
+    #[test]
+    fn a_crash_during_any_change_loses_no_page() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let name = |i: usize| vec![b'a' + i as u8; 200];
+        let key = |i: usize| vec![(i * 37 % 150) as u8; 400];
+        let mut steps: Vec<_> = (0..2).map(|i| Step::Create(name(i))).collect();
+        for i in 0..150 {
+            let len = [100, 1000, 9000, 1][i % 4];
+            steps.push(Step::Put(name(i % 2), key(i), len));
+        }
+        // Other sizes, so that values move into the leaf and out of it.
+        for i in 0..40 {
+            let len = [60_000, 10, 1500][i % 3];
+            steps.push(Step::Put(name(i % 2), key(i), len));
+        }
+        steps.push(Step::Remove(name(1)));
+        steps.push(Step::Create(name(1)));
+        steps.extend((0..150).step_by(2).map(|i| Step::Delete(name(0), key(i))));
+        let records = stop_after_every_record(&data, &log, steps);
+        assert!(records >= 260, "{records}");
+    }
+
+    /// The first pages after a bitmap that is full need another one.
+    #[test]
+    fn a_crash_while_a_bitmap_is_added_loses_no_page() {
+        for free in 0..3 {
+            let (data, log) = <(Disk, Disk)>::default();
+            let db = Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+            db.create_namespace(b"a").unwrap();
+            // Nothing refers to these.
+            let mut left = BITMAP_PAGES - 3 - free;
+            while left > 0 {
+                let count = left.min(64);
+                let taken = db.core.pager.run(|| {
+                    let mut allocation = db.core.allocator.begin(&db.core.pager);
+                    for _ in 0..count {
+                        drop(allocation.take()?);
+                    }
+                    allocation.commit(Vec::new())
+                });
+                taken.unwrap();
+                left -= count;
+            }
+            db.close().unwrap();
+            let steps = vec![
+                Step::Create(b"b".to_vec()),
+                Step::Put(b"b".to_vec(), b"k".to_vec(), 9000),
+                Step::Create(b"c".to_vec()),
+                Step::Delete(b"b".to_vec(), b"k".to_vec()),
+            ];
+            stop_after_every_record(&data, &log, steps);
+        }
     }
 
     /// The thread that frees pages can be waiting for a checkpoint when the database
