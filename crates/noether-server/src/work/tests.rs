@@ -458,3 +458,98 @@ fn waiting_reads_keep_their_memory() {
     drop(client);
     server.stop(true).join().unwrap().close().unwrap();
 }
+
+/// Many clients, a disk that starts to fail at any moment, and a stop. Each request
+/// has one answer, and each success is in the database afterwards.
+#[test]
+fn every_request_has_one_answer_whenever_the_disk_fails() {
+    const CLIENTS: u64 = 4;
+    const REQUESTS: u64 = 120;
+    let mut failed_in_total = 0;
+    for round in 0..12u64 {
+        let mut server = start(Settings::default());
+        let mut threads = Vec::new();
+        for c in 0..CLIENTS {
+            let mut client = server.connect();
+            threads.push(thread::spawn(move || {
+                let mut confirmed = Vec::new();
+                let ids = c * 1000 + 1..=c * 1000 + REQUESTS;
+                let mut failed = 0;
+                for first in ids.step_by(10) {
+                    client.send_puts(first..=first + 9);
+                    let mut missing: Vec<_> = (first..=first + 9).collect();
+                    while !missing.is_empty() {
+                        let frame = client.receive();
+                        let (id, response) = Response::decode(&frame).unwrap();
+                        let position = missing.iter().position(|other| *other == id);
+                        missing.swap_remove(position.expect("answered twice"));
+                        match response {
+                            Response::Done => confirmed.push(id),
+                            other => {
+                                assert_eq!(other, INTERNAL);
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                (confirmed, failed)
+            }));
+        }
+        thread::sleep(Duration::from_millis(round * 2));
+        server.log.0.gate.set(false, round % 3 != 0);
+        let (mut confirmed, mut failed) = (Vec::new(), 0);
+        for thread in threads {
+            let (ids, errors) = thread.join().unwrap();
+            confirmed.extend(ids);
+            failed += errors;
+        }
+        assert_eq!(confirmed.len() + failed, (CLIENTS * REQUESTS) as usize);
+        failed_in_total += failed;
+        let closed = server.stop(true).join().unwrap().close();
+        assert_eq!(closed.is_err(), failed > 0, "round {round}");
+        server.release(false);
+        let db = open(&server.data, &server.log);
+        let app = db.namespace(b"app").unwrap().unwrap();
+        for id in confirmed {
+            assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
+        }
+    }
+    assert!(failed_in_total > 0);
+}
+
+/// A client that leaves with writes on their way gives back all it held.
+#[test]
+fn clients_that_leave_take_nothing_with_them() {
+    let mut server = start(Settings {
+        memory: 3 * MAX_VALUE_ANSWER + 4000,
+        ..Settings::default()
+    });
+    server.hold();
+    for client in 0..5 {
+        let mut writer = server.connect();
+        let first = client * 4 + 1;
+        writer.send_puts(first..=first + 3);
+        server.wait_until_applied(first..=first + 3);
+        drop(writer);
+    }
+    server.release(false);
+    let mut client = server.connect();
+    client.send_puts(21..=21);
+    client.expect_all(21..=21, &Response::Done);
+    let start = Instant::now();
+    loop {
+        for id in 1..=3 {
+            client.send_get(id, b"other", b"old");
+        }
+        let answers: Vec<_> = (1..=3).map(|_| client.receive()).collect();
+        let is_value =
+            |frame: &Vec<u8>| matches!(Response::decode(frame), Ok((_, Response::Value(_))));
+        if answers.iter().all(is_value) {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "the memory never came back");
+    }
+    drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+    check_writes(&server);
+}
