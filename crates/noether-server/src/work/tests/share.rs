@@ -313,3 +313,200 @@ fn places_match_a_simple_count() {
         server.stop(true).join().unwrap().close().unwrap();
     }
 }
+
+/// With the limits that the server really uses, the connections of a user add up.
+#[test]
+fn the_default_part_is_256_for_all_the_connections() {
+    let settings = Settings::default();
+    let each = settings.requests_per_connection as u64;
+    let mut server = start_shared(settings);
+    server.hold();
+    let mut clients: Vec<_> = (0..8).map(|_| server.connect_as("ana")).collect();
+    let ids = |n: usize| {
+        let first = 1000 + n as u64 * each;
+        first..=first + each - 1
+    };
+    for (n, client) in clients.iter_mut().enumerate() {
+        client.send_puts(ids(n));
+        server.wait_until_applied(ids(n));
+    }
+    assert_eq!(server.free_places("ana"), 0);
+    for _ in 0..3 {
+        let mut more = server.connect_as("ana");
+        more.send_puts(1..=each);
+        more.expect_all(1..=each, &BUSY);
+    }
+    let mut other = server.connect_as("bob");
+    other.send_puts(5000..=5000);
+    server.wait_until_applied(5000..=5000);
+    server.release(false);
+    other.expect_all(5000..=5000, &Response::Done);
+    for (n, client) in clients.iter_mut().enumerate() {
+        client.expect_all(ids(n), &Response::Done);
+    }
+    assert_eq!(server.free_places("ana"), 256);
+    drop((clients, other));
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// Clients that send a lot and leave in every way, also without receiving the answers or
+/// in the middle of a request. The other user never notices.
+#[test]
+fn no_place_is_lost_with_clients_that_misbehave() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let mut settings = settings();
+    settings.answer_deadline = Duration::from_millis(300);
+    let mut server = start_shared(settings);
+    let mut setup = server.connect_as("eve");
+    let (namespace, key, value) = (&b"other"[..], &b"large"[..], &vec![7; 60_000][..]);
+    setup.send(
+        2,
+        Request::Put {
+            namespace,
+            key,
+            value,
+        },
+    );
+    setup.expect_all(2..=2, &Response::Done);
+    let (stop, busy) = (AtomicBool::new(false), AtomicU64::new(0));
+    let clients: Vec<Vec<Client>> = (0..6)
+        .map(|_| (0..12).map(|_| server.connect_as("ana")).collect())
+        .collect();
+    let mut calm = server.connect_as("bob");
+    thread::scope(|scope| {
+        let (stop, busy) = (&stop, &busy);
+        let threads: Vec<_> = clients
+            .into_iter()
+            .enumerate()
+            .map(|(t, clients)| {
+                scope.spawn(move || {
+                    for (n, mut client) in clients.into_iter().enumerate() {
+                        let count = 20;
+                        for id in 1..=count {
+                            match (id + t as u64) % 3 {
+                                0 => client.send_puts(id..=id),
+                                1 => client.send_get(id, b"other", b"large"),
+                                _ => client.send_get(id, b"other", b"old"),
+                            }
+                        }
+                        match n % 4 {
+                            // Leaves at once.
+                            0 => {}
+                            // Receives everything.
+                            1 => {
+                                for _ in 0..count {
+                                    let frame = client.receive();
+                                    let (_, response) = Response::decode(&frame).unwrap();
+                                    busy.fetch_add(u64::from(response == BUSY), SeqCst);
+                                }
+                            }
+                            // Stays without receiving until the server gives up.
+                            2 => thread::sleep(Duration::from_millis(500)),
+                            // Half of a request.
+                            _ => {
+                                let _ = client.0.write_all(&[200, 0, 0]);
+                                let _ = client.0.shutdown(std::net::Shutdown::Write);
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let calm = scope.spawn(move || {
+            let mut rounds = 0;
+            while !stop.load(SeqCst) {
+                let first = 1 + rounds * SHARE;
+                for id in first..first + SHARE {
+                    calm.send_get(id, b"other", b"old");
+                }
+                calm.expect_all(first..=first + SHARE - 1, &Response::Value(b"1"));
+                rounds += 1;
+            }
+            rounds
+        });
+        let results: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+        stop.store(true, SeqCst);
+        assert!(calm.join().unwrap() > 0);
+        assert!(results.iter().all(Result::is_ok));
+    });
+    assert!(busy.load(SeqCst) > 0, "nobody went over their part");
+    for user in USERS {
+        server.wait_for_places(user, SHARE);
+    }
+    drop(setup);
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// The answers fill every buffer, so the server gives up on the client. The answers that
+/// were never sent give their places back.
+#[test]
+fn a_client_that_never_receives_does_not_keep_its_places() {
+    let mut settings = settings();
+    settings.answer_deadline = Duration::from_millis(500);
+    let mut server = start_shared(settings);
+    let mut client = server.connect_as("ana");
+    let (namespace, key, value) = (&b"other"[..], &b"large"[..], &vec![7; 60_000][..]);
+    client.send(
+        1,
+        Request::Put {
+            namespace,
+            key,
+            value,
+        },
+    );
+    client.expect_all(1..=1, &Response::Done);
+    client.0.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut get = Vec::new();
+    let mut closed = false;
+    let start = Instant::now();
+    for id in 2.. {
+        get.clear();
+        Request::Get { namespace, key }
+            .encode(id, &mut get)
+            .unwrap();
+        if client.0.write_all(&get).is_err() {
+            closed = true;
+            break;
+        }
+        // Slowly, or it would only be refused as busy.
+        thread::sleep(Duration::from_millis(1));
+        if start.elapsed() > PATIENCE {
+            break;
+        }
+    }
+    assert!(closed, "the server never gave up");
+    server.wait_for_places("ana", SHARE);
+    let mut client = server.connect_as("ana");
+    client.send_puts(1..=SHARE);
+    client.expect_all(1..=SHARE, &Response::Done);
+    drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// Refused because the queue is full, after taking a place.
+#[test]
+fn places_come_back_when_the_queue_is_full() {
+    let settings = Settings {
+        queue: 1,
+        ..Settings::default()
+    };
+    let each = settings.requests_per_connection as u64;
+    let mut server = start_shared(settings);
+    let mut client = server.connect_as("ana");
+    let (mut refused, start) = (0, Instant::now());
+    while refused == 0 {
+        assert!(start.elapsed() < PATIENCE, "the queue was never full");
+        // Far below the part of the user, so only the queue can refuse.
+        for id in 1..=each {
+            client.send_get(id, b"other", b"old");
+        }
+        for _ in 0..each {
+            let frame = client.receive();
+            refused += u64::from(Response::decode(&frame).unwrap().1 == BUSY);
+        }
+    }
+    assert_eq!(server.free_places("ana"), 256);
+    drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+}
