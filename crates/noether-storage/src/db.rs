@@ -1209,7 +1209,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::common::Disk;
+    use crate::common::{Disk, Rng};
     use crate::page::BITMAP_PAGES;
     use crate::page::{Reference, Value};
 
@@ -1724,6 +1724,106 @@ mod tests {
         }
         let (roots, _) = quotas_of(&db);
         assert!(roots.iter().any(|root| before.contains(root)));
+    }
+
+    /// Namespaces that this version and an older one create, fill and remove in turns,
+    /// with crashes. The older one ignores the quotas: it counts nothing, and leaves them
+    /// behind for whoever gets the root.
+    #[test]
+    fn old_quotas_never_reach_a_namespace_created_now() {
+        let options = Options {
+            cache_pages: 256,
+            ..Options::default()
+        };
+        let (mut inherited, mut cut) = (0, 0);
+        for seed in 0..60 {
+            let mut rng = Rng(seed);
+            let (mut data, mut log) = <(Disk, Disk)>::default();
+            // Limit of each one, all created by this version.
+            let mut model: BTreeMap<u8, Option<u64>> = BTreeMap::new();
+            for step in 0..60 {
+                let context = format!("seed {seed}, step {step}");
+                let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+                let catalog = db.core.tree(CATALOG);
+                let quota_of = |root| catalog.get(&quota_key(root)).unwrap().0;
+                if rng.below(3) == 0 {
+                    log.fail_write_after(rng.below(6));
+                }
+                let id = rng.below(4) as u8;
+                let mut next = model.clone();
+                let result = (|| {
+                    let Some(limit) = model.get(&id) else {
+                        next.insert(id, None);
+                        let new = db.create_namespace(&[id])?;
+                        assert_eq!(new.quota()?, None, "{context}");
+                        return new.put(b"k", &[1; 9000]);
+                    };
+                    let space = db.namespace(&[id])?.unwrap();
+                    match rng.below(5) {
+                        0 | 1 => {
+                            let limit = [None, Some(3), Some(50)][rng.below(3)];
+                            next.insert(id, limit);
+                            space.set_quota(limit)
+                        }
+                        2 => {
+                            next.remove(&id);
+                            db.remove_namespace(&[id]).map(drop)
+                        }
+                        // As the older version ends a removal.
+                        3 => {
+                            space.delete(b"k")?;
+                            space.delete(b"l")?;
+                            next.remove(&id);
+                            let root = space.live.root;
+                            let lsn = catalog.delete_and_free(&[id], Some(root))?;
+                            db.core.finish(Ok(((), lsn)))?;
+                            assert_eq!(quota_of(root).is_some(), limit.is_some());
+                            Ok(())
+                        }
+                        _ => match space.put(b"l", &[2; 9000]) {
+                            Err(Error::QuotaExceeded) => {
+                                assert_eq!(*limit, Some(3), "{context}");
+                                Ok(())
+                            }
+                            result => result,
+                        },
+                    }
+                })();
+                for disk in [&log, &data] {
+                    disk.fail_write_after(0);
+                    disk.fail_sync_after(0);
+                }
+                let crashed = (data.crash(&mut rng), log.crash(&mut rng));
+                drop(db);
+                (data, log) = crashed;
+                cut += u32::from(result.is_err());
+
+                let db = Db::open_in(data.snapshot(), log.snapshot(), options).unwrap();
+                let mut found = BTreeMap::new();
+                let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
+                let mut names = Vec::new();
+                let visit = |name: &[u8], entry| match entry {
+                    Entry::Name(root) => names.push((name[0], root)),
+                    Entry::Quota(root, _) => _ = quotas.insert(root),
+                    _ => {}
+                };
+                db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+                for (name, root) in names {
+                    let quota = db.namespace(&[name]).unwrap().unwrap().quota().unwrap();
+                    if let Some(quota) = quota {
+                        let pages = db.core.tree(root).count_pages(|| Ok(())).unwrap();
+                        assert_eq!(quota.used, pages, "{context}");
+                    }
+                    found.insert(name, quota.map(|quota| quota.limit));
+                    roots.insert(root);
+                }
+                let matches = found == next || (result.is_err() && found == model);
+                assert!(matches, "{context}: {found:?}, not {next:?}");
+                inherited += u32::from(quotas.difference(&roots).next().is_some());
+                model = found;
+            }
+        }
+        assert!(inherited > 100 && cut > 100, "{inherited} {cut}");
     }
 
     #[test]

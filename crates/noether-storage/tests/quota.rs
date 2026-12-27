@@ -19,6 +19,8 @@ const RESERVE: u64 = 64 * MIB;
 const LARGEST: u64 = 17;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+/// What the last write of each key can have left.
+type Told = BTreeMap<Vec<u8>, Vec<Option<Vec<u8>>>>;
 
 fn open(data: &Disk, log: &Disk) -> Db<Disk> {
     let mut options = Options::default();
@@ -409,5 +411,138 @@ fn quotas_work_with_little_space() {
     assert_eq!(quota(&a).limit, 20);
     leave(1 << 40);
     a.set_quota(None).unwrap();
+    db.verify().unwrap();
+}
+
+/// The power goes out while many threads write and the limit goes up and down. The count
+/// is still right, nothing that was told is lost, and the highest limit held.
+#[test]
+fn a_crash_while_many_write_never_goes_over_the_limit() {
+    const LIMITS: [u64; 3] = [40, 25, 40];
+    let (cut, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    for seed in 0..40u64 {
+        let mut rng = Rng(seed);
+        let (data, log) = <(Disk, Disk)>::default();
+        let db = open(&data, &log);
+        let a = db.create_namespace(b"a").unwrap();
+        a.set_quota(Some(LIMITS[0])).unwrap();
+        match rng.coin() {
+            true => log.fail_write_after(5 + rng.below(150)),
+            false => log.fail_sync_after(5 + rng.below(150)),
+        }
+        // Each thread tells what it knows.
+        let told: Vec<Told> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..4u8)
+                .map(|t| {
+                    let (a, cut, refused) = (&a, &cut, &refused);
+                    scope.spawn(move || {
+                        let mut rng = Rng(seed * 10 + u64::from(t));
+                        let mut mine = Told::new();
+                        for i in 0..80u8 {
+                            let mut key = vec![rng.below(8) as u8; 300];
+                            key.push(t);
+                            let old = mine.entry(key.clone()).or_insert_with(|| vec![None]);
+                            let new = match rng.below(3) {
+                                0 => None,
+                                _ => Some(vec![i; [100, 900, 9000, 20_000][rng.below(4)]]),
+                            };
+                            let result = match &new {
+                                Some(value) => a.put(&key, value),
+                                None => a.delete(&key),
+                            };
+                            match result {
+                                Ok(()) => *old = vec![new],
+                                Err(Error::QuotaExceeded) => {
+                                    assert!(new.is_some(), "a delete was refused");
+                                    refused.fetch_add(1, SeqCst);
+                                }
+                                Err(_) => {
+                                    cut.fetch_add(1, SeqCst);
+                                    old.push(new);
+                                    break;
+                                }
+                            }
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            for limit in LIMITS.iter().cycle() {
+                if a.set_quota(Some(*limit)).is_err() || threads.iter().all(|t| t.is_finished()) {
+                    break;
+                }
+                if let Ok(Some(found)) = a.quota() {
+                    assert!(found.used <= LIMITS[0], "seed {seed}: {found:?}");
+                }
+            }
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for disk in [&log, &data] {
+            disk.fail_write_after(0);
+            disk.fail_sync_after(0);
+        }
+        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        drop(db);
+        let db = open(&data, &log);
+        // Compares the count with the pages.
+        assert_eq!(db.verify().unwrap().leaked, 0, "seed {seed}");
+        let a = space(&db, b"a");
+        let found = quota(&a);
+        assert!(LIMITS.contains(&found.limit) && found.used <= LIMITS[0]);
+        for (key, may) in told.into_iter().flatten() {
+            let value = a.get(&key).unwrap();
+            assert!(may.contains(&value), "seed {seed}");
+        }
+        // It goes on from there.
+        a.set_quota(Some(0)).unwrap();
+        for key in contents(&a).keys() {
+            a.delete(key).unwrap();
+        }
+        assert_eq!(quota(&a).used, 1);
+        assert!(!fits(a.put(b"k", &[1; 2000])));
+        a.put(b"k", b"small").unwrap();
+        db.verify().unwrap();
+    }
+    let (cut, refused) = (cut.into_inner(), refused.into_inner());
+    assert!(cut > 20 && refused > 100, "{cut} {refused}");
+}
+
+/// Deletes, equal pages and new limits, exactly at the limit and past both ends of it.
+#[test]
+fn everything_but_growing_works_at_any_limit() {
+    let (data, log) = <(Disk, Disk)>::default();
+    let db = open(&data, &log);
+    let a = db.create_namespace(b"a").unwrap();
+    a.set_quota(Some(u64::MAX)).unwrap();
+    // Many leaves, and one more level.
+    let key = |i: u16| [&i.to_be_bytes()[..], &[7; 500]].concat();
+    for i in 0..120 {
+        a.put(&key(i), &[1; 5000]).unwrap();
+    }
+    let full = quota(&a).used;
+    for limit in [full, full - 1, 1, 0] {
+        a.set_quota(Some(limit)).unwrap();
+        assert_eq!(quota(&a).used, full);
+        // The same number of pages, less, and then the same again.
+        a.put(&key(5), &[2; 5000]).unwrap();
+        a.put(&key(5), &[3; 4500]).unwrap();
+        assert!(!fits(a.put(&key(5), &[4; 9000])));
+        assert_eq!(a.get(&key(5)).unwrap(), Some(vec![3; 4500]));
+        assert_eq!(quota(&a).used, full);
+    }
+    // One page of room is one page, and not two.
+    a.set_quota(Some(full + 1)).unwrap();
+    assert!(!fits(a.put(&key(5), &[5; 13_000])));
+    a.put(&key(5), &[5; 9000]).unwrap();
+    assert_eq!(quota(&a).used, full + 1);
+    a.set_quota(Some(0)).unwrap();
+    let mut before = full + 1;
+    for i in 0..120 {
+        a.delete(&key(i)).unwrap();
+        let now = quota(&a).used;
+        assert!(now < before);
+        before = now;
+    }
+    assert_eq!(before, 1);
     db.verify().unwrap();
 }
