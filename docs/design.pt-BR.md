@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). O servidor responde requisições (D10, D11), com login (parte de D13), mas só no próprio computador e sem permissões: veja [o que falta](#partes-do-servidor-que-ainda-faltam).
+Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). O servidor responde requisições (D10, D11), com login e permissões por namespace (parte de D13), mas só no próprio computador: veja [o que falta](#partes-do-servidor-que-ainda-faltam).
 
 O NoetherDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -147,10 +147,12 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 #### Partes do servidor que ainda faltam
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
-- Permissões (D13). **Qualquer usuário que faça login pode ler e gravar todos os namespaces.** Com `--no-login`, qualquer programa do computador pode.
-- Mais de um usuário, e trocar ou remover uma senha. Hoje só existe o comando que cria o primeiro usuário.
-- A parte máxima da fila por usuário (D10), porque só há um usuário.
-- Administração pela rede. Os namespaces são criados com `--namespace` quando o servidor inicia.
+- As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
+- A parte máxima da fila por usuário (D10). Um usuário pode encher a fila e atrasar os outros.
+- Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
+- Administradores de namespace, e mais de um administrador do servidor.
+- Remover um usuário.
+- Criar um namespace por comando. Hoje `--namespace` o cria quando o servidor inicia, então dar acesso a um novo exige iniciar e parar.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 ### D10. Tokio na rede, threads próprias no storage
@@ -243,7 +245,12 @@ Permissões:
 - O padrão é negar. Nenhum papel de administração inclui ler ou escrever dados.
 - Um administrador pode conceder acesso a si mesmo. Impedir isso seria ilusório, porque ele poderia usar outra conta. Por isso, toda mudança de permissão é explícita e registrada: quem fez, para quem, em qual namespace e quando.
 - A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
-- A checagem fica em um só ponto, antes de a requisição chegar ao storage.
+- A checagem fica em um só ponto, antes de a requisição chegar ao storage. Um namespace negado, interno ou que não existe recebe ali a mesma resposta.
+- Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
+- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada ou se faltar um número, porque ela poderia ser a que retirou um acesso.
+- **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 400 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
+- Criar um usuário e trocar uma senha não ficam registrados. Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
+- Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 
 ### D14. Dados sensíveis em memória e nos logs
