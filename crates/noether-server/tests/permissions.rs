@@ -8,7 +8,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::*;
 use noether_server::protocol::{ErrorCode, Request, Response};
@@ -424,6 +424,7 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         vec!["list-namespaces"],
         vec!["create-namespace", "--namespace", "app"],
         vec!["remove-user", "--user", USER],
+        vec!["remove-namespace", "--namespace", "app", "--confirm", "app"],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
@@ -584,6 +585,92 @@ fn a_user_can_be_removed_and_created_again_with_the_program() {
             .zip(expected)
             .all(|(line, what)| line.contains(what))
     );
+}
+
+#[test]
+fn a_namespace_can_be_removed_and_created_again_with_the_program() {
+    let (files, folder) = (Folder::new(), Folder::new());
+    let dir = &folder.0;
+    let file = password_file(&files, PASSWORD);
+    works(
+        &["create-user", "--user", USER, "--password-file", &file],
+        dir,
+    );
+    let create = ["create-namespace", "--namespace", "app"];
+    works(&create, dir);
+    works(&on("grant", USER, &["--read", "--write"]), dir);
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for n in 0..200_u8 {
+        app.put(&[n; 100], &[n; 20_000]).unwrap();
+    }
+    drop(app);
+    let used = db.verify().unwrap().pages;
+    db.close().unwrap();
+
+    // Without the right confirmation, nothing changes.
+    let remove = ["remove-namespace", "--namespace", "app"];
+    let before = contents(dir);
+    for confirm in [&[][..], &["--confirm", "App"], &["--confirm", ""]] {
+        let (success, shown) = run(&[&remove[..], confirm].concat(), dir);
+        assert!(!success && shown.contains("to confirm"), "{shown}");
+        assert!(contents(dir) == before);
+    }
+    let missing = ["remove-namespace", "--namespace", "two", "--confirm", "two"];
+    assert!(run(&missing, dir).1.contains("no namespace"));
+    let remove = [&remove[..], &["--confirm", "app"]].concat();
+    assert!(works(&remove, dir).contains("namespace removed"));
+    assert!(!run(&remove, dir).0);
+    assert!(works(&["list-users"], dir).contains("no access"));
+
+    // The pages go on being freed in the next openings.
+    let db = folder.open();
+    let start = Instant::now();
+    while db.verify().unwrap().pages > used / 10 {
+        assert!(start.elapsed() < PATIENCE, "the pages were not freed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(db.verify().unwrap().leaked, 0);
+    db.close().unwrap();
+
+    works(&create, dir);
+    let (mut child, address) = run_program(&["--port", "0"], dir).unwrap();
+    let mut client = connect_to(&address);
+    client.ask(login(USER, PASSWORD), Response::Done);
+    for request in requests(b"app") {
+        client.ask(request, denied());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let changes = works(&["list-changes"], dir);
+    assert!(
+        changes.contains("removed the namespace \"app\""),
+        "{changes}"
+    );
+    assert!(changes.contains("finished removing the namespace \"app\""));
+}
+
+/// Without login, nothing else reads the changes when the server starts.
+#[test]
+fn a_start_without_login_finishes_a_removal() {
+    let (folder, db) = database();
+    create_user(&db, USER, PASSWORD).unwrap();
+    // The third change: version, action, no rights, number, time, two empty names.
+    let removal = [
+        &[1, 7, 0][..],
+        &2_u64.to_le_bytes(),
+        &[0; 8],
+        &[0, 0],
+        b"app",
+    ]
+    .concat();
+    let changes = db.namespace(CHANGES).unwrap().unwrap();
+    changes.put(&2_u64.to_be_bytes(), &removal).unwrap();
+    drop(changes);
+    let server = serve(db, folder, Settings::default(), false);
+    let get = requests(b"app")[0];
+    server.connect().ask(get, denied());
+    check(&mut server.connect(), b"two", BOTH);
 }
 
 /// More than what the storage gives at once, with internal names at the start of it.
