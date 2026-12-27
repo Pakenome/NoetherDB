@@ -138,10 +138,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
 }
 
 fn parse_start(mut args: impl Iterator<Item = String>) -> Result<Arguments, Failure> {
+    let mut seen = Vec::new();
     let (mut dir, mut no_login) = (None, false);
     let mut namespaces = Vec::new();
     let mut port = DEFAULT_PORT;
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &["--namespace"])? {
         if name == "--no-login" {
             no_login = true;
             continue;
@@ -162,8 +163,9 @@ fn parse_start(mut args: impl Iterator<Item = String>) -> Result<Arguments, Fail
 }
 
 fn parse_credential(mut args: impl Iterator<Item = String>) -> Result<Credential, Failure> {
+    let mut seen = Vec::new();
     let (mut dir, mut user, mut password_file) = (None, None, None);
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
         let value = value(&name, &["--dir", "--user", "--password-file"], &mut args)?;
         match &name[..] {
             "--dir" => dir = Some(value.into()),
@@ -179,9 +181,10 @@ fn parse_credential(mut args: impl Iterator<Item = String>) -> Result<Credential
 }
 
 fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
+    let mut seen = Vec::new();
     let (mut dir, mut user, mut namespace) = (None, None, None);
     let mut rights = Rights::default();
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
         match &name[..] {
             "--read" => rights.read = true,
             "--write" => rights.write = true,
@@ -190,8 +193,6 @@ fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessC
                 match &name[..] {
                     "--dir" => dir = Some(value.into()),
                     "--user" => user = Some(value),
-                    // Only one, or the others would be left out without notice.
-                    _ if namespace.is_some() => return Err("only one --namespace at a time".into()),
                     _ => namespace = Some(value),
                 }
             }
@@ -209,11 +210,30 @@ fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessC
 }
 
 fn parse_dir(mut args: impl Iterator<Item = String>) -> Result<PathBuf, Failure> {
+    let mut seen = Vec::new();
     let mut dir = None;
-    while let Some(name) = args.next() {
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
         dir = Some(value(&name, &["--dir"], &mut args)?.into());
     }
     Ok(dir.ok_or("--dir is missing; see --help")?)
+}
+
+/// The next option. Only the ones in `repeatable` can come again: with any other, one of
+/// the values would be left out without notice.
+fn option(
+    args: &mut impl Iterator<Item = String>,
+    seen: &mut Vec<String>,
+    repeatable: &[&str],
+) -> Result<Option<String>, Failure> {
+    let Some(name) = args.next() else {
+        return Ok(None);
+    };
+    // One that was seen is known, so it is not a password.
+    if seen.contains(&name) && !repeatable.contains(&&name[..]) {
+        return Err(format!("{name} can only be given once").into());
+    }
+    seen.push(name.clone());
+    Ok(Some(name))
 }
 
 /// Value of an option that has to be one of `known`.
@@ -505,6 +525,57 @@ mod tests {
             "create-user --dir x --user ana --no-login",
         ] {
             assert!(parse_all(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn repeated_options_are_refused() {
+        for (args, options) in [
+            (
+                "--no-login --port 5 --dir x",
+                &["--no-login", "--port 5", "--dir x"][..],
+            ),
+            (
+                "create-user --user a --password-file f --dir x",
+                &["--user a", "--user b", "--password-file f", "--dir y"],
+            ),
+            (
+                "set-password --user a --password-file f --dir x",
+                &["--user a", "--user b", "--password-file f", "--dir y"],
+            ),
+            (
+                "grant --user a --namespace n --read --write --dir x",
+                &[
+                    "--user a",
+                    "--user b",
+                    "--namespace m",
+                    "--read",
+                    "--write",
+                    "--dir y",
+                ],
+            ),
+            (
+                "revoke --user a --namespace n --read --write --dir x",
+                &[
+                    "--user a",
+                    "--user b",
+                    "--namespace m",
+                    "--read",
+                    "--write",
+                    "--dir y",
+                ],
+            ),
+            ("list-users --dir x", &["--dir x", "--dir y"]),
+            ("list-changes --dir x", &["--dir x", "--dir y"]),
+        ] {
+            assert!(parse_all(args).is_ok(), "{args}");
+            for option in options {
+                let e = parse_all(&format!("{args} {option}")).unwrap_err();
+                assert!(
+                    e.ends_with("can only be given once"),
+                    "{args} {option}: {e}"
+                );
+            }
         }
     }
 
