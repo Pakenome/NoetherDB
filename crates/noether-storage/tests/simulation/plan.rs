@@ -1,0 +1,313 @@
+//! What happens in a round. All of it is known before it starts, so that steps can be
+//! taken out to find which ones matter.
+
+use std::fmt;
+use std::ops::Bound;
+
+use noether_storage::{MAX_KEY, MAX_VALUE};
+
+use crate::common::Rng;
+
+pub const MIB: u64 = 1 << 20;
+pub const RESERVE: u64 = 64 * MIB;
+
+/// A value, by its length and by what tells it apart from the others.
+#[derive(Clone, Copy, Debug)]
+pub struct Value {
+    pub tag: u32,
+    pub len: usize,
+}
+
+impl Value {
+    pub fn bytes(self) -> Vec<u8> {
+        let tag = self.tag.to_le_bytes();
+        let byte = |at: usize| tag[at % 4] ^ (at / 4) as u8;
+        (0..self.len).map(byte).collect()
+    }
+}
+
+/// Its bytes are all the same, but maybe the first.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key(pub Vec<u8>);
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (first, last) = (self.0.first(), self.0.last());
+        let (first, last) = (first.unwrap_or(&0), last.unwrap_or(&0));
+        write!(f, "Key({first} {last} x{})", self.0.len())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Write {
+    pub space: u8,
+    pub key: Key,
+    /// Without one, the key is deleted.
+    pub value: Option<Value>,
+}
+
+/// Bounds of a scan, by name and key.
+pub type Range = (Bound<Key>, Bound<Key>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Data,
+    Log,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Failure {
+    /// Each one happens after this many operations of that kind.
+    Read(Which, usize),
+    Write(Which, usize),
+    Sync(Which, usize),
+    CutAtWrite(usize),
+    CutAtSync(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Space {
+    Enough,
+    Fixed(u64),
+    /// Between the two, another one each time.
+    Changing(u64, u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
+    Data,
+    Control,
+    /// Counted from the last segment.
+    Log(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Damage {
+    pub target: Target,
+    /// Chooses the place.
+    pub seed: u64,
+    /// One changed bit, or this many bytes of something else.
+    pub len: Option<usize>,
+    /// The database was closed before, and not turned off.
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    Create(u8),
+    Remove(u8),
+    /// All of them start before any is waited for. The last ones may not be waited for.
+    Write(Vec<Write>, usize),
+    Get(u8, Key),
+    Scan(u8, Range, usize),
+    Checkpoint,
+    Close,
+    /// The power goes out between two operations.
+    Cut(u64),
+    /// Something of the disk will fail.
+    Fail(Failure),
+    /// The same, but during the next opening.
+    FailOpening(Failure),
+    Space(Space, u64),
+    Damage(Damage),
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub cache_pages: usize,
+    pub max_log_size: u64,
+    pub max_write_delay_ms: u64,
+    /// Every how many steps everything is read and compared.
+    pub judge_every: usize,
+    pub spaces: usize,
+    pub keys: usize,
+    /// How large the values are: from 0, almost all small, to 2.
+    pub sizes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub seed: u64,
+    pub params: Params,
+    pub steps: Vec<Step>,
+}
+
+impl Plan {
+    pub fn new(seed: u64) -> Plan {
+        // Seeds next to each other must not give the same numbers later on.
+        let mut rng = Rng(Rng(seed).next());
+        let params = Params {
+            cache_pages: 256 + rng.below(3) * 200,
+            max_log_size: MIB + rng.below(3) as u64 * MIB / 2,
+            max_write_delay_ms: [1, 100, 60_000][rng.below(3)],
+            // In some rounds less often, so that not everything is always in the cache
+            // and durable.
+            judge_every: [1, 1, 1, 7][rng.below(4)],
+            spaces: 1 + rng.below(3),
+            keys: [8, 30, 90][rng.below(3)],
+            sizes: rng.below(3),
+        };
+        // Of every hundred steps. Some rounds have no failures at all.
+        let failures = [0, 6, 12, 25][rng.below(4)];
+        let count = 20 + rng.below(80);
+        let mut maker = Maker {
+            rng,
+            params,
+            tag: 0,
+        };
+        let mut steps: Vec<_> = (0..maker.params.spaces as u8).map(Step::Create).collect();
+        if maker.rng.below(8) == 0 {
+            let failure = maker.failure(6);
+            steps.insert(0, Step::FailOpening(failure));
+        }
+        for _ in 0..count {
+            let step = if maker.rng.below(100) < failures {
+                maker.disaster()
+            } else {
+                maker.step()
+            };
+            steps.push(step);
+        }
+        Plan {
+            seed,
+            params: maker.params,
+            steps,
+        }
+    }
+}
+
+struct Maker {
+    rng: Rng,
+    params: Params,
+    tag: u32,
+}
+
+impl Maker {
+    fn space(&mut self) -> u8 {
+        self.rng.below(self.params.spaces) as u8
+    }
+
+    fn key(&mut self) -> Key {
+        let n = self.rng.below(self.params.keys);
+        // The length depends on the key, so that they repeat.
+        let len = match n % 10 {
+            0 => MAX_KEY,
+            1 => 400,
+            2 => 2,
+            _ => 2 + n % 60,
+        };
+        let mut key = vec![(n % 7) as u8, n as u8];
+        key.resize(len, n as u8);
+        match self.rng.below(60) {
+            0 => key = vec![1; MAX_KEY + 1],
+            1 => key.clear(),
+            _ => {}
+        }
+        Key(key)
+    }
+
+    fn value(&mut self) -> Value {
+        self.tag += 1;
+        let len = match (self.rng.below(12), self.params.sizes) {
+            (0, _) => MAX_VALUE,
+            (1, _) => [0, 1, MAX_VALUE + 1][self.rng.below(3)],
+            (2..=4, 1) | (2..=9, 2) => self.rng.below(MAX_VALUE),
+            (2..=6, _) => self.rng.below(4000),
+            _ => self.rng.below(300),
+        };
+        Value { tag: self.tag, len }
+    }
+
+    fn write(&mut self) -> Write {
+        Write {
+            space: self.space(),
+            key: self.key(),
+            value: (self.rng.below(4) > 0).then(|| self.value()),
+        }
+    }
+
+    fn bound(&mut self) -> Bound<Key> {
+        match self.rng.below(3) {
+            0 => Bound::Unbounded,
+            1 => Bound::Included(self.key()),
+            _ => Bound::Excluded(self.key()),
+        }
+    }
+
+    fn step(&mut self) -> Step {
+        match self.rng.below(40) {
+            0 => Step::Create(self.space()),
+            1 => Step::Remove(self.space()),
+            2 => Step::Checkpoint,
+            3 => Step::Close,
+            4..=7 => Step::Get(self.space(), self.key()),
+            8..=11 => {
+                let range = (self.bound(), self.bound());
+                Step::Scan(self.space(), range, 1 + self.rng.below(40))
+            }
+            12..=25 => Step::Write(vec![self.write()], 0),
+            _ => {
+                let count = 2 + self.rng.below(30);
+                let writes = (0..count).map(|_| self.write()).collect();
+                let left = [0, 0, 1, 5][self.rng.below(4)];
+                Step::Write(writes, left)
+            }
+        }
+    }
+
+    fn failure(&mut self, most: usize) -> Failure {
+        let after = self.rng.below(most);
+        let which = [Which::Data, Which::Log][self.rng.below(2)];
+        match self.rng.below(6) {
+            0 => Failure::Read(which, after),
+            1 => Failure::Write(which, after),
+            2 => Failure::Sync(which, after),
+            3 | 4 => Failure::CutAtWrite(after),
+            _ => Failure::CutAtSync(after),
+        }
+    }
+
+    fn free(&mut self) -> u64 {
+        let quarter = RESERVE / 4;
+        let limit = [0, quarter, 2 * quarter, 4 * quarter][self.rng.below(4)];
+        (limit + self.rng.below(6 * MIB as usize) as u64).saturating_sub(3 * MIB)
+    }
+
+    fn disaster(&mut self) -> Step {
+        match self.rng.below(12) {
+            0..=2 => Step::Cut(self.rng.next()),
+            3..=5 => {
+                let most = [3, 15, 80][self.rng.below(3)];
+                Step::Fail(self.failure(most))
+            }
+            6 => {
+                let most = [6, 30][self.rng.below(2)];
+                Step::FailOpening(self.failure(most))
+            }
+            7..=8 => {
+                let (one, other) = (self.free(), self.free());
+                let space = match self.rng.below(4) {
+                    0 => Space::Enough,
+                    1 => Space::Fixed(one),
+                    _ => Space::Changing(one.min(other), one.max(other)),
+                };
+                Step::Space(space, self.rng.next())
+            }
+            _ => {
+                let target = match self.rng.below(5) {
+                    0 => Target::Control,
+                    1 | 2 => Target::Data,
+                    // Mostly near the end, where the rules are the hardest.
+                    _ => Target::Log([0, 0, 0, 1, 5][self.rng.below(5)]),
+                };
+                let len = (self.rng.below(2) == 0).then(|| 1 + self.rng.below(512));
+                Step::Damage(Damage {
+                    target,
+                    seed: self.rng.next(),
+                    len,
+                    closed: self.rng.coin(),
+                })
+            }
+        }
+    }
+}

@@ -1,9 +1,6 @@
 //! The database without threads, with time and random bytes from a seed.
 
-#[path = "../../noether-wal/tests/common/mod.rs"]
-mod common;
-
-use common::Disk;
+use crate::common::Disk;
 use noether_storage::{Db, Options};
 
 #[test]
