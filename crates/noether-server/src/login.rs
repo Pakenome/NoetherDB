@@ -12,6 +12,7 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::Settings;
+use crate::access::Access;
 use crate::protocol::{ErrorCode, Request};
 use crate::users::Users;
 use crate::work::lock;
@@ -61,12 +62,12 @@ impl Logins {
         }
     }
 
-    /// Checks a frame with a login, already decoded once.
+    /// Checks a frame with a login, already decoded once. Returns what the user can do.
     pub(crate) async fn attempt(
         self: &Arc<Self>,
         frame: Zeroizing<Vec<u8>>,
         ip: IpAddr,
-    ) -> Result<(), Denied> {
+    ) -> Result<Access, Denied> {
         let Ok((_, Request::Login { user, .. })) = Request::decode(&frame) else {
             unreachable!("only logins come here");
         };
@@ -92,14 +93,14 @@ impl Logins {
             let _permits = permits;
             let accepted = match Request::decode(&frame) {
                 Ok((_, Request::Login { user, password })) => logins.users.verify(user, password),
-                _ => false,
+                _ => None,
             };
-            lock(&logins.failures).finish(key, Instant::now(), accepted);
+            lock(&logins.failures).finish(key, Instant::now(), accepted.is_some());
             accepted
         });
         let code = match checking.await {
-            Ok(true) => return Ok(()),
-            Ok(false) => ErrorCode::LoginFailed,
+            Ok(Some(access)) => return Ok(access),
+            Ok(None) => ErrorCode::LoginFailed,
             Err(_) => ErrorCode::Internal,
         };
         Err(Denied {

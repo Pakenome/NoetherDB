@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo, dos limites de conexão e do login estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Sem permissões, quem fizer login pode ler e gravar todos os dados, e com `--no-login`, qualquer programa do computador também pode. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo, dos limites de conexão, do login e das permissões de leitura e escrita estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Com `--no-login`, não há permissões: qualquer programa do computador pode ler e gravar todos os dados. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
 
 ## O que protegemos
 
@@ -39,7 +39,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Credencial padrão | Não existe; a criação é obrigatória (D12) | Senha fraca escolhida pelo operador |
 | Força bruta de senha | Argon2id e espera crescente por usuário e IP (D13); teto de conexões por IP (D11) | Ataque distribuído por muitos IPs |
 | Descoberta de nomes de usuário | Mesmo erro e mesmo trabalho para usuário inexistente (D13) | Diferenças pequenas de tempo |
-| Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano |
+| Acesso a outro namespace | Negar por padrão, checagem única e árvores separadas (D2, D13) | Permissão concedida por engano; uma versão anterior do servidor, ou a volta do banco inteiro a um estado anterior (D13) |
 | Frame malicioso | Limites antes de alocar, parser sem `unsafe`, fuzzing (D11, D15) | Falhas ainda não encontradas |
 | Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
 | Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local pode atrasar logins. Errando de propósito com o nome de outra pessoa, pode barrar o login dela enquanto o ataque durar. A repensar antes de aceitar conexões de fora |
@@ -47,7 +47,7 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
 | Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto |
 | Outro usuário lê a pasta de dados | Acesso só do dono, verificado ao iniciar (D12) | No Windows não há verificação na fase 1 |
-| Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina |
+| Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina. Hoje só comandos locais fazem mudanças, então ele não diz qual pessoa fez |
 | Descoberta de chaves ou namespaces por quem não pode ler | `delete` não informa se a chave existia; mesmo erro para namespace inexistente ou negado (D11) | Diferenças de tempo |
 | Conexões lentas ou ociosas | Prazos de login, leitura, escrita e ociosidade (D11) | IPs compartilhados podem atingir o limite juntos |
 | Scan abusivo | `limit` obrigatório, com teto (D11) | Muitos scans válidos ainda consomem I/O |
