@@ -70,6 +70,7 @@ The catalog, which is one more tree, maps each name to its root.
 2. A thread frees the pages, one leaf at a time. After each step, what is left is a valid tree, so a crash loses no page. The last step frees the root and removes the entry, in a single WAL record. After reopening, it goes on from where it stopped. If the catalog is damaged, the database opens but frees nothing.
 
 - **Who was using it:** the removal waits for the operations in progress on the namespace. Later ones, through an old reference, get `NamespaceRemoved`, but only when the removal is durable (D5). A write from before the removal still gets its own result.
+- **List of namespaces:** in byte order, with a limit and a way to continue, like `range_scan`, and with the same consistency (D5). It leaves out the removed ones. The storage gives all the names, so hiding the internal ones is up to the server.
 - **Same name:** it can be created again at once, with another tree, and starts empty. Old references do not reach it.
 - **Reason:** the removal does not depend on the size of the namespace, and no operation ever sees a page that already belongs to another one. The formats of the pages, the WAL and the control file did not change.
 - **Cost:** the space comes back gradually, and only inside the data file, which does not shrink.

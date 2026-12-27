@@ -70,6 +70,7 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 2. Uma thread libera as páginas, uma folha por vez. Depois de cada passo, o que resta é uma árvore válida, então uma queda não perde páginas. O último passo libera a raiz e remove a entrada, em um único registro do WAL. Ao reabrir, ela continua de onde parou. Se o catálogo estiver danificado, o banco abre, mas não libera nada.
 
 - **Quem estava usando:** a remoção espera as operações em andamento no namespace. As seguintes, por uma referência antiga, recebem `NamespaceRemoved`, mas só quando a remoção está durável (D5). Uma escrita anterior à remoção ainda recebe o próprio resultado.
+- **Lista de namespaces:** em ordem de bytes, com limite e continuação, como o `range_scan`, e com a mesma consistência (D5). Ela não traz os removidos. O storage devolve todos os nomes, então esconder os internos é papel do servidor.
 - **Mesmo nome:** ele pode ser criado de novo na hora, com outra árvore, e começa vazio. Referências antigas não chegam a ele.
 - **Motivo:** a remoção não depende do tamanho do namespace, e nenhuma operação vê uma página que já é de outro. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
 - **Custo:** o espaço volta aos poucos, e só dentro do arquivo de dados, que não encolhe.
