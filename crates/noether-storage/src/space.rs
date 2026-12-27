@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use noether_wal::{Dir, Wal};
 
+use crate::env::Env;
 use crate::error::Result;
 use crate::pager::lock;
 
@@ -21,6 +22,7 @@ const IDLE: Duration = Duration::from_secs(10);
 
 pub(crate) struct Space<D> {
     data: D,
+    env: Env,
     /// Held while asking, so that writes can share one answer. Taken before `state`.
     asking: Mutex<()>,
     state: Mutex<State>,
@@ -44,9 +46,10 @@ pub(crate) struct Expected<'a> {
 }
 
 impl<D: Dir> Space<D> {
-    pub fn new(data: D) -> Self {
+    pub fn new(data: D, env: Env) -> Self {
         Space {
             data,
+            env,
             asking: Mutex::default(),
             state: Mutex::default(),
         }
@@ -55,9 +58,10 @@ impl<D: Dir> Space<D> {
     /// Counts a write before it is made. Drop the result only once it is in the log,
     /// which counts it from there on, or in the file.
     pub fn expect(&self, bytes: u64) -> Expected<'_> {
+        let now = self.env.now();
         let mut state = lock(&self.state);
         state.expected += bytes;
-        state.last_write = Some(Instant::now());
+        state.last_write = Some(now);
         if let Some((left, _)) = &mut state.last {
             *left = left.saturating_sub(bytes);
         }
@@ -78,11 +82,11 @@ impl<D: Dir> Space<D> {
         let last = lock(&self.state).last;
         if let Some((left, asked)) = last
             && left >= floor
-            && asked.elapsed() < MAX_AGE
+            && self.env.now().saturating_duration_since(asked) < MAX_AGE
         {
             return Ok(left);
         }
-        let now = Instant::now();
+        let now = self.env.now();
         let _asking = lock(&self.asking);
         let last = lock(&self.state).last;
         match last {
@@ -96,7 +100,7 @@ impl<D: Dir> Space<D> {
     /// Asks the system, unless there were no writes lately.
     pub fn refresh(&self, wal: &Wal<D>) {
         let last_write = lock(&self.state).last_write;
-        if last_write.is_some_and(|time| time.elapsed() < IDLE) {
+        if last_write.is_some_and(|time| self.env.now().saturating_duration_since(time) < IDLE) {
             let _asking = lock(&self.asking);
             // After an error, the answer gets old, and the next write asks and
             // reports it.
@@ -108,7 +112,7 @@ impl<D: Dir> Space<D> {
     fn ask(&self, wal: &Wal<D>) -> Result<u64> {
         let grown = lock(&self.state).grown;
         let written = wal.written();
-        let now = Instant::now();
+        let now = self.env.now();
         let free = self.data.free_space()?.min(wal.free_space()?);
         let mut state = lock(&self.state);
         // What was written meanwhile may be missing from the answer. A write leaves
