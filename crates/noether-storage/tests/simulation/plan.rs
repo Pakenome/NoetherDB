@@ -81,6 +81,16 @@ pub enum Target {
     Log(usize),
 }
 
+/// How the database stopped before the damage.
+#[derive(Clone, Copy, Debug)]
+pub enum Before {
+    Closed,
+    Cut,
+    /// The power went out in a checkpoint, so that some pages are newer than the redo
+    /// point.
+    CutInCheckpoint(Failure),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Damage {
     pub target: Target,
@@ -88,8 +98,7 @@ pub struct Damage {
     pub seed: u64,
     /// One changed bit, or this many bytes of something else.
     pub len: Option<usize>,
-    /// The database was closed before, and not turned off.
-    pub closed: bool,
+    pub before: Before,
 }
 
 #[derive(Clone, Debug)]
@@ -294,9 +303,9 @@ impl Maker {
                 Step::Space(space, self.rng.next())
             }
             _ => {
-                let target = match self.rng.below(5) {
-                    0 => Target::Control,
-                    1 | 2 => Target::Data,
+                let target = match self.rng.below(8) {
+                    0 | 1 => Target::Control,
+                    2 | 3 => Target::Data,
                     // Mostly near the end, where the rules are the hardest.
                     _ => Target::Log([0, 0, 0, 1, 5][self.rng.below(5)]),
                 };
@@ -305,7 +314,15 @@ impl Maker {
                     target,
                     seed: self.rng.next(),
                     len,
-                    closed: self.rng.coin(),
+                    before: match self.rng.below(4) {
+                        0 | 1 => Before::Closed,
+                        2 => Before::Cut,
+                        // Mostly when the pages are durable and the redo point is not.
+                        _ => Before::CutInCheckpoint(match self.rng.below(3) {
+                            0 => Failure::CutAtWrite(self.rng.below(12)),
+                            _ => Failure::CutAtSync(1),
+                        }),
+                    },
                 })
             }
         }

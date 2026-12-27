@@ -20,7 +20,7 @@ use noether_storage::{Db, Error, MAX_KEY, MAX_VALUE, Namespace, Options};
 
 use crate::common::{Disk, Rng};
 use crate::plan::{
-    Damage, Failure, Key, Plan, RESERVE, Range, Space, Step, Target, Value, Which, Write,
+    Before, Damage, Failure, Key, Plan, RESERVE, Range, Space, Step, Target, Value, Which, Write,
 };
 
 /// Cases that a full run has to go through.
@@ -807,7 +807,7 @@ impl World<'_> {
         self.for_opening = None;
         self.judge()?;
         let db = self.db.take().expect("it is open");
-        if damage.closed {
+        if let Before::Closed = damage.before {
             if let Err(e) = db.close() {
                 self.excuse(e)?;
                 return self.restart(false);
@@ -815,6 +815,12 @@ impl World<'_> {
             self.batches = self.batch();
             self.syncs_at_opening = self.disks.1.syncs();
         } else {
+            if let Before::CutInCheckpoint(cut) = damage.before {
+                self.arm(cut);
+                if let Err(e) = db.checkpoint() {
+                    self.excuse(e)?;
+                }
+            }
             self.db = Some(db);
             self.lose_power();
         }
