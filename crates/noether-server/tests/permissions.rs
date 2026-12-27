@@ -13,7 +13,8 @@ use std::time::Instant;
 use common::*;
 use noether_server::protocol::{ErrorCode, Request, Response};
 use noether_server::{
-    Rights, Server, Settings, UserError, create_namespace, create_user, grant, revoke, set_password,
+    Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_namespaces,
+    revoke, set_password,
 };
 use noether_storage::Db;
 
@@ -420,6 +421,7 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
     let commands = [
         vec!["list-users"],
         vec!["list-changes"],
+        vec!["list-namespaces"],
         vec!["create-namespace", "--namespace", "app"],
         vec!["remove-user", "--user", USER],
         on("grant", USER, &["--read"]),
@@ -582,6 +584,53 @@ fn a_user_can_be_removed_and_created_again_with_the_program() {
             .zip(expected)
             .all(|(line, what)| line.contains(what))
     );
+}
+
+/// More than what the storage gives at once, with internal names at the start of it.
+#[test]
+fn every_namespace_is_listed_except_the_internal_ones() {
+    let folder = Folder::new();
+    let dir = &folder.0;
+    let db = folder.open();
+    assert!(list_namespaces(&db).unwrap().is_empty());
+    create_user(&db, USER, PASSWORD).unwrap();
+    // The server keeps things in these, and has more than one.
+    assert!(db.namespace(INTERNAL).unwrap().is_some());
+    db.create_namespace(b"\0app").unwrap();
+    assert!(list_namespaces(&db).unwrap().is_empty());
+    db.close().unwrap();
+    assert!(works(&["list-namespaces"], dir).starts_with("no namespace yet\n"));
+
+    let db = folder.open();
+    let long = [0xff; 255];
+    let strange = [&b"\x01"[..], b"a\nb\" \x1b[2J", b"\xff\n", &long];
+    let mut expected: Vec<Vec<u8>> = strange.map(Vec::from).into();
+    expected.extend((0..2100).map(|n| format!("n{n:04}").into_bytes()));
+    for name in &expected {
+        db.create_namespace(name).unwrap();
+    }
+    expected.sort();
+    assert!(list_namespaces(&db).unwrap() == expected);
+    // Also the ones where a part ends, which is not the same with internal names.
+    for name in ["n0000", "n0994", "n0995", "n0996", "n1000", "n2099"] {
+        db.remove_namespace(name.as_bytes()).unwrap();
+        expected.retain(|other| other != name.as_bytes());
+        assert!(list_namespaces(&db).unwrap() == expected, "{name}");
+    }
+    db.close().unwrap();
+
+    let output = program(&["list-namespaces"], dir).output().unwrap();
+    assert!(output.status.success());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    // One line each, whatever is in the name.
+    assert_eq!(shown.lines().count(), expected.len());
+    assert!(shown.starts_with("\"\\u{1}\"\n\"a\\nb\\\" \\u{1b}[2J\"\n\"n0001\"\n"));
+    assert!(shown.contains("\n\"\\xff\\n\"\n") && !shown.contains("access"));
+    let (mut child, _) = run_program(&["--port", "0"], dir).unwrap();
+    let busy = run(&["list-namespaces"], dir);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!busy.0 && busy.1.contains("another program"), "{}", busy.1);
 }
 
 /// Databases from before permissions have a user and no record of any change.

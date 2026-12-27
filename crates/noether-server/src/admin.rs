@@ -1,4 +1,4 @@
-//! Text of the commands that list users and changes.
+//! Text of the commands that list users, namespaces and changes.
 
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +27,17 @@ pub(crate) fn users(users: &[UserInfo]) -> String {
         if user.access.is_empty() {
             line(&mut text, format_args!("  no access to any namespace"));
         }
+    }
+    text
+}
+
+pub(crate) fn namespaces(names: &[Vec<u8>]) -> String {
+    let mut text = String::new();
+    for namespace in names {
+        line(&mut text, format_args!("{}", name(namespace)));
+    }
+    if names.is_empty() {
+        line(&mut text, format_args!("no namespace yet"));
     }
     text
 }

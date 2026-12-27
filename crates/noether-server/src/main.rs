@@ -19,7 +19,7 @@ use std::{env, io};
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
     Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_changes,
-    list_users, remove_user, revoke, set_password,
+    list_namespaces, list_users, remove_user, revoke, set_password,
 };
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
@@ -59,6 +59,7 @@ revoke                  takes that away
   --write               inserting, replacing and removing values
 
 list-users              shows every user and what each one can do
+list-namespaces         shows the name of every namespace
 list-changes            shows every change of users and access, from the oldest";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -73,6 +74,7 @@ enum Command {
     Grant(AccessChange),
     Revoke(AccessChange),
     ListUsers(PathBuf),
+    ListNamespaces(PathBuf),
     ListChanges(PathBuf),
 }
 
@@ -143,6 +145,9 @@ fn main() -> ExitCode {
         Command::Grant(change) => change_access(change, grant),
         Command::Revoke(change) => change_access(change, revoke),
         Command::ListUsers(dir) => list(&dir, |db| Ok(admin::users(&list_users(db)?))),
+        Command::ListNamespaces(dir) => {
+            list(&dir, |db| Ok(admin::namespaces(&list_namespaces(db)?)))
+        }
         Command::ListChanges(dir) => list(&dir, |db| Ok(admin::changes(&list_changes(db)?))),
     });
     match result {
@@ -172,6 +177,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
         Some("grant") => parse_access_change(args).map(Command::Grant),
         Some("revoke") => parse_access_change(args).map(Command::Revoke),
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
+        Some("list-namespaces") => parse_dir(args).map(Command::ListNamespaces),
         Some("list-changes") => parse_dir(args).map(Command::ListChanges),
         // Not repeated, as in `value`.
         Some(_) => Err("unknown command; see --help".into()),
@@ -575,6 +581,8 @@ mod tests {
             "list-users",
             "list-users --dir x --user ana",
             "list-changes --dir x extra",
+            "list-namespaces",
+            "list-namespaces --dir x --namespace app",
             "set-password --dir x",
             "create-namespace --dir x",
             "remove-user --dir x",
@@ -642,6 +650,7 @@ mod tests {
                 &["--namespace n", "--namespace m", "--dir y"],
             ),
             ("list-users --dir x", &["--dir x", "--dir y"]),
+            ("list-namespaces --dir x", &["--dir x", "--dir y"]),
             ("list-changes --dir x", &["--dir x", "--dir y"]),
         ] {
             assert!(parse_all(args).is_ok(), "{args}");

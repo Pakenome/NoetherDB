@@ -225,6 +225,22 @@ pub fn create_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError
     Ok(())
 }
 
+/// The name of every namespace for data, in byte order. The internal ones are left out.
+pub fn list_namespaces<D: Dir>(db: &Db<D>) -> Result<Vec<Vec<u8>>, UserError> {
+    let mut all = Vec::new();
+    let mut from = Bound::Unbounded;
+    loop {
+        let start = from.as_ref().map(|name: &Vec<u8>| &name[..]);
+        let part = db.list_namespaces(start, MAX_SCAN)?;
+        let last = part.names.last().cloned();
+        all.extend(part.names.into_iter().filter(|name| !is_internal(name)));
+        match last {
+            Some(last) if part.more => from = Bound::Excluded(last),
+            _ => return Ok(all),
+        }
+    }
+}
+
 /// Finds an internal namespace, or creates it.
 pub(crate) fn create_internal<'a, D: Dir>(
     db: &'a Db<D>,
