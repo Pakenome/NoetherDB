@@ -154,16 +154,15 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Removing a user.
 - Listing the namespaces. `list-users` only shows the ones that someone can reach.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
 
-- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- From the list above: TLS and the maximum share of the queue per user.
 - Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
-- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
-- Recording who created each user and who changed each password.
+- Removing a namespace also removes the accesses to it, so that a new one with the same name does not inherit them.
+- Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
 ### D10. Tokio for the network, dedicated threads for storage
@@ -268,7 +267,10 @@ Permissions:
   - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
-- Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- Creating a user, replacing a password, and removing a user are recorded in the same place, without the password or its hash, and before they are done. So a crash never leaves one of them without a record. **Limit:** if a command fails or is interrupted, its record of a creation or of a new password can be there without the change having been made. Repeating the command makes it, and leaves another record.
+- Removing a user takes effect with its record: from then on, the user can do nothing and has no access. If a crash comes before the user is deleted, the next opening finishes it. A new user with the same name starts without access, and the old password does not come back with the name. The changes of the removed user stay in the record.
+- A server from before these records refuses to start with a database that has them.
+- A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 
