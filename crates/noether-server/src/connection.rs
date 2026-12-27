@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::Settings;
 use crate::access::{Access, Rights};
 use crate::input::Input;
-use crate::login::Logins;
+use crate::login::{LoggedIn, Logins};
 use crate::protocol::{
     ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
     Response, frame_len,
@@ -43,6 +43,7 @@ pub(crate) struct Shared {
 struct Answer {
     id: u64,
     frame: Vec<u8>,
+    share: Option<OwnedSemaphorePermit>,
     _memory: Option<OwnedSemaphorePermit>,
     _slot: OwnedSemaphorePermit,
 }
@@ -52,6 +53,8 @@ struct Answer {
 pub(crate) struct Reply {
     id: u64,
     answers: UnboundedSender<Answer>,
+    /// Place in the part of the queue that the user has.
+    share: Option<OwnedSemaphorePermit>,
     memory: Option<OwnedSemaphorePermit>,
     slot: OwnedSemaphorePermit,
 }
@@ -77,6 +80,7 @@ impl Reply {
         let _ = self.answers.send(Answer {
             id: self.id,
             frame,
+            share: self.share,
             _memory: self.memory,
             _slot: self.slot,
         });
@@ -120,12 +124,15 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
         tokio::pin!(send);
         let receive = async {
             let access = match &shared.logins {
-                Some(logins) => log_in(&mut input, ip, logins, &answers, &pending, shared).await,
-                None => Some(Access::Everything),
+                Some(logins) => log_in(&mut input, ip, logins, &answers, &pending, shared)
+                    .await
+                    .map(|LoggedIn { access, share }| (access, Some(share))),
+                None => Some((Access::Everything, None)),
             };
-            if let Some(access) = access {
+            if let Some((access, share)) = access {
                 let mut input = Input::new(&mut input, BUFFER);
-                receive(&mut input, &access, &answers, &pending, shared).await;
+                let share = share.as_ref();
+                receive(&mut input, &access, share, &answers, &pending, shared).await;
             }
             // Without it, `send` would wait for more answers.
             drop(answers);
@@ -160,13 +167,15 @@ async fn send(
     while let Some(answer) = answers.recv().await {
         // From here on, the client can see the answer and use the identifier again.
         pending.remove(answer.id);
+        // So its place has to be free already, or another request could find it taken.
+        drop(answer.share);
         timeout(deadline, output.write_all(&answer.frame)).await??;
     }
     Ok(())
 }
 
-/// Answers nothing but logins, until one is accepted. Returns what the user can do, or
-/// nothing if the connection has to end.
+/// Answers nothing but logins, until one is accepted. Returns nothing if the
+/// connection has to end.
 async fn log_in(
     input: &mut OwnedReadHalf,
     ip: IpAddr,
@@ -174,7 +183,7 @@ async fn log_in(
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
-) -> Option<Access> {
+) -> Option<LoggedIn> {
     let slots = Arc::new(Semaphore::new(shared.settings.requests_per_connection));
     let mut deadline = Instant::now() + shared.settings.login_deadline;
     loop {
@@ -193,6 +202,7 @@ async fn log_in(
         let reply = |id| Reply {
             id,
             answers: answers.clone(),
+            share: None,
             memory: None,
             slot,
         };
@@ -226,9 +236,9 @@ async fn log_in(
             () = client_left(input) => return None,
         };
         match attempt {
-            Ok(access) => {
+            Ok(logged_in) => {
                 reply(id).send(&Response::Done);
-                return Some(access);
+                return Some(logged_in);
             }
             Err(denied) => {
                 reply(id).send(&Response::Error(denied.code));
@@ -255,6 +265,7 @@ async fn client_left(input: &mut OwnedReadHalf) {
 async fn receive(
     input: &mut Input<&mut OwnedReadHalf>,
     access: &Access,
+    share: Option<&Arc<Semaphore>>,
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
@@ -266,6 +277,7 @@ async fn receive(
         let reply = |id| Reply {
             id,
             answers: answers.clone(),
+            share: None,
             memory: None,
             slot,
         };
@@ -297,6 +309,14 @@ async fn receive(
                 }
             }
         };
+        // Before the memory, so that a user over their part takes nothing from others.
+        match share.map(|share| Arc::clone(share).try_acquire_owned()) {
+            Some(Err(_)) => {
+                reply.send(&Response::Error(ErrorCode::Busy));
+                continue;
+            }
+            place => reply.share = place.and_then(Result::ok),
+        }
         let memory = Arc::clone(&shared.memory).try_acquire_many_owned(needed as u32);
         let Ok(memory) = memory else {
             reply.send(&Response::Error(ErrorCode::Busy));

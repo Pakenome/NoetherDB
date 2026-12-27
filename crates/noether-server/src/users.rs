@@ -13,7 +13,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use noether_storage::{Db, Dir, MAX_SCAN, Namespace};
 use zeroize::Zeroizing;
 
-use crate::access::{Access, Permissions};
+use crate::access::{Access, Action, Permissions};
 use crate::protocol::{MAX_PASSWORD, Request};
 
 /// First byte of the names of internal namespaces.
@@ -46,8 +46,15 @@ pub enum UserError {
     AlreadyExists,
     /// There is no user with this name.
     NoSuchUser,
+    /// The server administrator cannot be removed.
+    IsAdministrator,
+    /// The creation of the server administrator was recorded and never finished, and
+    /// there are other users. Only creating the administrator is possible.
+    AdministratorMissing,
     /// There is no namespace with this name.
     NoSuchNamespace,
+    /// The name of the namespace starts with a zero byte, like the internal ones.
+    InternalNamespace,
     /// A stored user is damaged, or was written by another version.
     Unreadable,
     /// A stored change of access is damaged, missing, or was written by another version.
@@ -69,7 +76,15 @@ impl fmt::Display for UserError {
             }
             UserError::AlreadyExists => f.write_str("there is already a user with this name"),
             UserError::NoSuchUser => f.write_str("there is no user with this name"),
+            UserError::IsAdministrator => f.write_str("the server administrator cannot be removed"),
+            UserError::AdministratorMissing => f.write_str(
+                "the creation of the server administrator was interrupted; finish it first, \
+                 using create-user with the last administrator that list-changes shows",
+            ),
             UserError::NoSuchNamespace => f.write_str("there is no namespace with this name"),
+            UserError::InternalNamespace => {
+                f.write_str("names that start with a zero byte are only for internal namespaces")
+            }
             UserError::Unreadable => {
                 f.write_str("a stored user is damaged or was written by another version")
             }
@@ -112,8 +127,17 @@ pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(),
         return Err(UserError::InvalidName);
     }
     let record = new_record(password)?;
-    let mut permissions = Permissions::load(db)?;
-    let names = user_names(db)?;
+    store_new_user(db, Permissions::load(db)?, user, &record)
+}
+
+/// The rest of [`create_user`], with the changes already read.
+pub(crate) fn store_new_user<D: Dir>(
+    db: &Db<D>,
+    mut permissions: Permissions,
+    user: &str,
+    record: &[u8],
+) -> Result<(), UserError> {
+    let names = user_names(db, &permissions)?;
     if names.iter().any(|name| name == user) {
         return Err(UserError::AlreadyExists);
     }
@@ -123,22 +147,68 @@ pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(),
         [] => permissions.set_administrator(db, user)?,
         // From before permissions, when there was only one user.
         [only] if !permissions.has_administrator() => permissions.set_administrator(db, only)?,
+        // Its creation was interrupted, and then a version from before permissions, which
+        // saw no user, created another one. This tells that not every user has a record.
+        _ if permissions.administrator(&names) == Some(user) => {
+            permissions.record(db, user, Action::MakeAdministrator)?;
+        }
         _ => {}
     }
-    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
+    // The old password of a removed user must not come back with the name. Reading the
+    // changes already deleted it, unless the disk was full.
+    if permissions.is_removed(user) {
+        delete_user(db, user)?;
+    }
+    permissions.record(db, user, Action::CreateUser)?;
+    Ok(create_internal(db, USERS)?.put(user.as_bytes(), record)?)
 }
 
 /// Replaces the password of a user. The access stays the same. The rest is as in
 /// [`create_user`].
 pub fn set_password<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(), UserError> {
     let record = new_record(password)?;
-    if !user_exists(db, user)? {
+    let mut permissions = Permissions::load(db)?;
+    if !user_exists(db, user, &permissions)? {
         return Err(UserError::NoSuchUser);
     }
+    permissions.record(db, user, Action::SetPassword)?;
     Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
 }
 
-fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
+/// Removes a user and every access that the user had. Another user with the same name
+/// starts without any. The server administrator cannot be removed. The rest is as in
+/// [`create_user`].
+pub fn remove_user<D: Dir>(db: &Db<D>, user: &str) -> Result<(), UserError> {
+    let mut permissions = Permissions::load(db)?;
+    if !user_exists(db, user, &permissions)? {
+        return Err(UserError::NoSuchUser);
+    }
+    if permissions.administrator(&user_names(db, &permissions)?) == Some(user) {
+        return Err(UserError::IsAdministrator);
+    }
+    // From here on, the user can do nothing. After a crash, the next opening deletes it.
+    permissions.record(db, user, Action::RemoveUser)?;
+    delete_user(db, user)
+}
+
+pub(crate) fn delete_user<D: Dir>(db: &Db<D>, user: &str) -> Result<(), UserError> {
+    if is_stored(db, user)?
+        && let Some(users) = db.namespace(USERS)?
+    {
+        users.delete(user.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Also if the user was removed and a crash left it here.
+pub(crate) fn is_stored<D: Dir>(db: &Db<D>, user: &str) -> Result<bool, UserError> {
+    match db.namespace(USERS)? {
+        Some(users) if is_valid_name(user) => Ok(users.get(user.as_bytes())?.is_some()),
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
     // The same rules as in a login, or the user could never log in.
     let user = "x";
     if (Request::Login { user, password }).check().is_err() {
@@ -148,21 +218,52 @@ fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
     Ok([&[RECORD], hash.as_bytes()].concat())
 }
 
-pub(crate) fn user_exists<D: Dir>(db: &Db<D>, user: &str) -> Result<bool, UserError> {
-    match db.namespace(USERS)? {
-        Some(users) if is_valid_name(user) => Ok(users.get(user.as_bytes())?.is_some()),
-        _ => Ok(false),
-    }
+pub(crate) fn user_exists<D: Dir>(
+    db: &Db<D>,
+    user: &str,
+    permissions: &Permissions,
+) -> Result<bool, UserError> {
+    Ok(!permissions.is_removed(user) && is_stored(db, user)?)
 }
 
 /// In order.
-pub(crate) fn user_names<D: Dir>(db: &Db<D>) -> Result<Vec<String>, UserError> {
+pub(crate) fn user_names<D: Dir>(
+    db: &Db<D>,
+    permissions: &Permissions,
+) -> Result<Vec<String>, UserError> {
     let mut names = Vec::new();
     for_each(db, USERS, |name, _| {
         names.push(String::from_utf8(name.to_vec()).map_err(|_| UserError::Unreadable)?);
         Ok(())
     })?;
+    names.retain(|name| !permissions.is_removed(name));
     Ok(names)
+}
+
+/// Creates an empty namespace for data, which no user can reach until [`crate::grant`].
+/// One that already exists is an error of the storage, and stays as it is.
+pub fn create_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError> {
+    if is_internal(name) {
+        return Err(UserError::InternalNamespace);
+    }
+    db.create_namespace(name)?;
+    Ok(())
+}
+
+/// The name of every namespace for data, in byte order. The internal ones are left out.
+pub fn list_namespaces<D: Dir>(db: &Db<D>) -> Result<Vec<Vec<u8>>, UserError> {
+    let mut all = Vec::new();
+    let mut from = Bound::Unbounded;
+    loop {
+        let start = from.as_ref().map(|name: &Vec<u8>| &name[..]);
+        let part = db.list_namespaces(start, MAX_SCAN)?;
+        let last = part.names.last().cloned();
+        all.extend(part.names.into_iter().filter(|name| !is_internal(name)));
+        match last {
+            Some(last) if part.more => from = Bound::Excluded(last),
+            _ => return Ok(all),
+        }
+    }
 }
 
 /// Finds an internal namespace, or creates it.
@@ -226,6 +327,9 @@ impl Users {
         let mut users = HashMap::new();
         for_each(db, USERS, |name, record| {
             let (name, hash) = read(name, record, &nobody).ok_or(UserError::Unreadable)?;
+            if permissions.is_removed(&name) {
+                return Ok(());
+            }
             let access = permissions.take(&name);
             users.insert(name, User { hash, access });
             Ok(())

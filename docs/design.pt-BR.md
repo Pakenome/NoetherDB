@@ -185,20 +185,17 @@ Nenhuma da fase 1.
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
-- A parte máxima da fila por usuário (D10). Um usuário pode encher a fila e atrasar os outros.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Remover um usuário.
-- Criar um namespace por comando. Hoje `--namespace` o cria quando o servidor inicia, então dar acesso a um novo exige iniciar e parar.
 - Remover um namespace por comando. Só a biblioteca pode, e ela não conhece os acessos: um namespace novo com o mesmo nome fica com os acessos dados ao antigo.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:
 
-- Da lista acima: TLS, a parte máxima da fila por usuário e remover um usuário.
+- Da lista acima: TLS.
 - Retirar um acesso, trocar uma senha e remover um usuário com o servidor ligado, valendo para as conexões já abertas.
-- Remover um usuário ou um namespace também remove os acessos dele, para que um novo com o mesmo nome não os herde.
-- Registrar quem criou cada usuário e quem trocou cada senha.
+- Remover um namespace também remove os acessos a ele, para que um novo com o mesmo nome não os herde.
+- Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
 
 ### D10. Tokio na rede, threads próprias no storage
@@ -210,6 +207,12 @@ Obrigatório antes de aceitar conexões de fora:
   - **Se o `fsync` falha,** todas recebem erro. Na parada, o servidor espera o log antes de fechar o banco.
   - **O que ainda prende uma thread:** uma escrita espera por espaço quando o próximo lote está cheio (D8), quando o log chega ao tamanho máximo ou quando há pouco espaço livre (D9). Ler uma página do disco também prende, assim como limpar o cache quando ele tem páginas alteradas demais. Se isso ocupar todas as threads, as leituras também esperam.
 - **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
+  - **O que conta:** toda requisição do usuário em andamento, em todas as conexões dele: na fila, em uma thread, esperando o disco ou com a resposta ainda por enviar. Contar só a fila deixaria um usuário ocupar todas as threads e a memória.
+  - **No limite,** a requisição recebe `BUSY`, como na fila cheia, e a conexão continua. Os outros não são afetados.
+  - **Quando a vaga volta:** logo antes de a resposta ser enviada, então um cliente que espera cada resposta nunca encontra a própria vaga ainda ocupada. Se o cliente sai, a vaga volta quando a requisição termina, então reconectar não dá mais vagas.
+  - **Memória:** o servidor só guarda a contagem de usuários com alguma conexão ou requisição em andamento. Só uma senha certa cria uma, então nomes inventados não criam.
+  - **Com `--no-login`,** ninguém sabe de quem é cada requisição, então esse limite não vale. Os outros valem, mas um programa pode encher a fila e atrasar os demais.
+  - **Limite:** isso não dá a cada usuário a mesma vez. As requisições ainda são atendidas por ordem de chegada, então os outros podem esperar atrás da parte de um usuário ocupado. Vários usuários juntos ainda podem encher a fila, ou as threads do storage se o disco estiver lento.
 - **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
 
 ### D11. Protocolo binário com limites explícitos
@@ -239,7 +242,8 @@ Obrigatório antes de aceitar conexões de fora:
 | Conexões no total / por IP | 1.024 / 64 |
 | Requisições em andamento por conexão | 32 |
 | Threads do storage | 64 |
-| Fila do storage / parte máxima por usuário | 1.024 / 256 |
+| Fila do storage | 1.024 |
+| Requisições em andamento por usuário, em todas as conexões | 256 |
 | Memória para requisições e respostas | 256 MiB |
 | Prazo para TLS e login | 5 s |
 | Prazo para receber um frame iniciado | 10 s |
@@ -296,14 +300,20 @@ Permissões:
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
 - Cada mudança traz o próprio número, e a contagem das mudanças fica em outro namespace interno: zero antes da primeira, e atualizada depois de cada uma.
 - As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
+- Ele também recusa mudanças que nenhum comando faz depois das anteriores, como remover o administrador, criar um usuário que já tem mudanças ou mudar um que foi removido. Nada é apagado antes de todas as mudanças serem aceitas. **Limite:** a criação dos usuários mais antigos não foi registrada, então, nos bancos deles, uma mudança para um nome que nunca existiu só é percebida se precisar de um usuário guardado.
 - Uma mudança a mais que a contagem é o que sobra de uma queda entre as duas gravações, também depois da primeira. Ela é aceita, e a contagem é corrigida antes de qualquer outra mudança. Até lá, a perda só dessa mudança não seria percebida.
 - **Limites:** o servidor não percebe
   - quem altera os arquivos de propósito, porque também pode alterar a contagem;
-  - um registro com outros direitos, se o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
+  - um registro com outros direitos, outro usuário ou outra ação, se ele ainda fizer sentido depois dos anteriores e o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
   - a volta do banco inteiro a um estado anterior, porque a contagem volta junto. Isso acontece com uma cópia antiga, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`. Se arquivos inteiros do log sumirem, pode não haver aviso.
 - **Versões de antes das permissões as ignoram.** Elas abrem o mesmo banco, e qualquer usuário que faça login pode ler e gravar tudo. Não use uma delas em um banco que depende das permissões.
 - **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
-- Criar um usuário e trocar uma senha não ficam registrados. Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
+- Criar um usuário, trocar uma senha e remover um usuário ficam registrados no mesmo lugar, sem a senha nem o hash, e antes de serem feitos. Assim, uma queda nunca deixa um deles sem registro. **Limite:** se um comando falhar ou for interrompido, o registro de uma criação ou de uma senha nova pode existir sem que a mudança tenha sido feita. Repetir o comando faz a mudança e deixa outro registro.
+- Remover um usuário vale a partir do registro: daí em diante, ele não pode fazer nada e não tem acesso. Se uma queda vier antes de o usuário ser apagado, a próxima abertura termina. Um novo usuário com o mesmo nome começa sem acesso, e criá-lo de novo não traz a senha antiga de volta. As mudanças do usuário removido continuam no registro.
+- Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
+- **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
+- Um servidor com permissões, mas de antes desses registros, se recusa a iniciar com um banco que os tenha. Os de antes das permissões o abrem e ignoram tudo, como dito acima.
+- Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 

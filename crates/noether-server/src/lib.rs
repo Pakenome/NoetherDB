@@ -10,10 +10,13 @@ mod access;
 mod connection;
 mod input;
 mod login;
+mod pools;
 mod server;
 mod users;
 mod work;
 
 pub use access::{Action, Change, Rights, UserInfo, grant, list_changes, list_users, revoke};
 pub use server::{InvalidSetting, Server, Settings};
-pub use users::{UserError, create_user, set_password};
+pub use users::{
+    UserError, create_namespace, create_user, list_namespaces, remove_user, set_password,
+};

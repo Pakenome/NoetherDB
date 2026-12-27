@@ -185,20 +185,17 @@ None from phase 1.
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
-- The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Removing a user.
-- Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
 - Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
 
-- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- From the list above: TLS.
 - Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
-- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
-- Recording who created each user and who changed each password.
+- Removing a namespace also removes the accesses to it, so that a new one with the same name does not inherit them.
+- Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
 ### D10. Tokio for the network, dedicated threads for storage
@@ -210,6 +207,12 @@ Required before accepting connections from outside:
   - **If the `fsync` fails,** all of them get an error. When the server stops, it waits for the log before it closes the database.
   - **What still holds a thread:** a write waits for room when the next batch is full (D8), when the log reaches its maximum size, or when there is little free space (D9). Reading a page from disk also does, and so does cleaning the cache when it has too many changed pages. If this takes all the threads, reads wait too.
 - **Fair sharing:** each user can occupy at most part of the queue, and each connection has a cap on requests in flight.
+  - **What counts:** every request of the user in progress, in all their connections: in the queue, in a thread, waiting for the disk, or with the answer still to be sent. Counting only the queue would let one user take all the threads and the memory.
+  - **At the limit,** the request gets `BUSY`, as with a full queue, and the connection goes on. The others are not affected.
+  - **When a place comes back:** right before its answer is sent, so a client that waits for each answer never finds its own place still taken. If the client leaves, the place comes back when the request ends, so reconnecting does not give more.
+  - **Memory:** the server only keeps a count for users with a connection or a request in progress. Only a right password creates one, so invented names do not.
+  - **With `--no-login`,** nobody knows whose a request is, so this limit does not apply. The other ones do, but one program can fill the queue and delay the others.
+  - **Limit:** it does not give each user an equal turn. Requests are still answered in order of arrival, so the others can wait behind the part of a busy user. Several users together can still fill the queue, or the storage threads if the disk is slow.
 - **Reason:** blocking disk I/O inside Tokio would delay unrelated connections. An unbounded queue would trade a visible error for growing latency.
 
 ### D11. Binary protocol with explicit limits
@@ -239,7 +242,8 @@ Required before accepting connections from outside:
 | Connections in total / per IP | 1,024 / 64 |
 | Requests in flight per connection | 32 |
 | Storage threads | 64 |
-| Storage queue / maximum share per user | 1,024 / 256 |
+| Storage queue | 1,024 |
+| Requests in progress per user, in all connections | 256 |
 | Memory for requests and answers | 256 MiB |
 | Deadline for TLS and login | 5 s |
 | Deadline to receive a started frame | 10 s |
@@ -296,14 +300,20 @@ Permissions:
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
 - Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
 - The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- It also refuses changes that no command makes after the ones before them, such as removing the administrator, creating a user who already has changes, or changing one who was removed. Nothing is deleted before every change is accepted. **Limit:** the creation of older users was not recorded, so in their databases a change to a name that never existed is only noticed if it needs a stored user.
 - One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
 - **Limits:** the server does not notice
   - someone who changes the files on purpose, who can also change the count;
-  - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
+  - a record with other rights, another user, or another action, if it still makes sense after the ones before it and the storage accepts its page: each page has a CRC32, but the record has no check of its own;
   - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
-- Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- Creating a user, replacing a password, and removing a user are recorded in the same place, without the password or its hash, and before they are done. So a crash never leaves one of them without a record. **Limit:** if a command fails or is interrupted, its record of a creation or of a new password can be there without the change having been made. Repeating the command makes it, and leaves another record.
+- Removing a user takes effect with its record: from then on, the user can do nothing and has no access. If a crash comes before the user is deleted, the next opening finishes it. A new user with the same name starts without access, and creating it again does not bring the old password back. The changes of the removed user stay in the record.
+- If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
+- **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
+- A server that has permissions, but is from before these records, refuses to start with a database that has them. The ones from before permissions open it and ignore everything, as said above.
+- A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 

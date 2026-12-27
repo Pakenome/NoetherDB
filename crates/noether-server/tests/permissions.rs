@@ -12,7 +12,10 @@ use std::time::Instant;
 
 use common::*;
 use noether_server::protocol::{ErrorCode, Request, Response};
-use noether_server::{Rights, Server, Settings, create_user, grant, revoke, set_password};
+use noether_server::{
+    Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_namespaces,
+    revoke, set_password,
+};
 use noether_storage::Db;
 
 const READ: Rights = Rights {
@@ -273,7 +276,7 @@ fn losing_the_last_revoke_stops_the_start() {
     grant(&db, USER, b"app", BOTH).unwrap();
     revoke(&db, USER, b"app", BOTH).unwrap();
     let changes = db.namespace(CHANGES).unwrap().unwrap();
-    changes.delete(&2_u64.to_be_bytes()).unwrap();
+    changes.delete(&3_u64.to_be_bytes()).unwrap();
     db.close().unwrap();
     for _ in 0..2 {
         let shown = run_program(&["--port", "0"], &folder.0).err();
@@ -354,11 +357,16 @@ fn the_commands_manage_users_and_access() {
     let changes = works(&["list-changes"], dir);
     let expected = [
         "local operator: made \"ana\" the server administrator",
+        "local operator: created the user \"ana\"",
+        "local operator: created the user \"bia\"",
         "local operator: granted read and write on \"app\" to \"ana\"",
         "local operator: granted read on \"app\" to \"bia\"",
         "local operator: revoked write on \"app\" from \"ana\"",
     ];
-    let lines = changes.lines().take(4).map(|line| line.split_once(' '));
+    let lines = changes
+        .lines()
+        .take(expected.len())
+        .map(|line| line.split_once(' '));
     for (line, expected) in lines.zip(expected) {
         let (when, what) = line.unwrap();
         assert!(when.starts_with("20") && when.ends_with('Z'), "{when}");
@@ -413,6 +421,9 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
     let commands = [
         vec!["list-users"],
         vec!["list-changes"],
+        vec!["list-namespaces"],
+        vec!["create-namespace", "--namespace", "app"],
+        vec!["remove-user", "--user", USER],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
@@ -458,6 +469,168 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         fs::rename(&to, &from).unwrap();
     }
     works(&["list-users"], dir);
+}
+
+/// Everything is set up with the server stopped, and it works in the first start.
+#[test]
+fn a_new_database_is_ready_in_the_first_start() {
+    let (files, folder) = (Folder::new(), Folder::new());
+    let dir = &folder.0;
+    let file = password_file(&files, PASSWORD);
+    let create = ["create-namespace", "--namespace", "app"];
+    // Only a user creates the database.
+    assert!(run(&create, dir).1.contains("no database"));
+    assert!(!dir.exists());
+    works(
+        &["create-user", "--user", USER, "--password-file", &file],
+        dir,
+    );
+    assert!(
+        run(&on("grant", USER, &["--read"]), dir)
+            .1
+            .contains("no namespace")
+    );
+    assert!(works(&create, dir).contains("namespace created"));
+    // It gives no access by itself.
+    assert!(works(&["list-users"], dir).contains("no access"));
+    works(&on("grant", USER, &["--read", "--write"]), dir);
+
+    let (mut child, address) = run_program(&["--port", "0"], dir).unwrap();
+    let busy = run(&["create-namespace", "--namespace", "late"], dir);
+    let mut client = connect_to(&address);
+    client.ask(login(USER, PASSWORD), Response::Done);
+    let [get, put, ..] = requests(b"app");
+    client.ask(put, Response::Done);
+    client.ask(get, Response::Value(b"x"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!busy.0 && busy.1.contains("another program"), "{}", busy.1);
+
+    // The one that exists keeps its data and its access.
+    let access = works(&["list-users"], dir);
+    let (success, shown) = run(&create, dir);
+    assert!(!success && shown.contains("already exists"), "{shown}");
+    assert_eq!(works(&["list-users"], dir), access);
+    for name in ["", &"x".repeat(256)] {
+        let (success, shown) = run(&["create-namespace", "--namespace", name], dir);
+        assert!(!success && shown.contains("empty or too large"), "{shown}");
+    }
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    assert_eq!(app.get(b"ana").unwrap().as_deref(), Some(&b"x"[..]));
+    assert!(db.namespace(b"late").unwrap().is_none());
+    db.close().unwrap();
+}
+
+/// No program can receive such a name as an argument, but the library can.
+#[test]
+fn internal_namespaces_cannot_be_created_by_hand() {
+    let (_folder, db) = database();
+    create_user(&db, USER, PASSWORD).unwrap();
+    for name in [&b"\0"[..], b"\0new", INTERNAL, CHANGES] {
+        let refused = create_namespace(&db, name);
+        assert!(matches!(refused, Err(UserError::InternalNamespace)));
+    }
+    assert!(db.namespace(b"\0new").unwrap().is_none());
+}
+
+#[test]
+fn a_user_can_be_removed_and_created_again_with_the_program() {
+    let (files, folder) = (Folder::new(), Folder::new());
+    let dir = &folder.0;
+    let file = password_file(&files, PASSWORD);
+    let create = |user| ["create-user", "--user", user, "--password-file", &file];
+    let remove = |user| ["remove-user", "--user", user];
+    works(&create(USER), dir);
+    works(&create("bia"), dir);
+    works(&["create-namespace", "--namespace", "app"], dir);
+    works(&on("grant", "bia", &["--read", "--write"]), dir);
+    let (success, shown) = run(&remove(USER), dir);
+    assert!(!success && shown.contains("administrator"), "{shown}");
+    assert!(run(&remove("eva"), dir).1.contains("no user"));
+    assert!(works(&remove("bia"), dir).contains("user removed"));
+    assert!(!run(&remove("bia"), dir).0);
+
+    let answer = |request: Request<'_>| {
+        let (mut child, address) = run_program(&["--port", "0"], dir).unwrap();
+        let mut client = connect_to(&address);
+        client.send(1, login("bia", PASSWORD));
+        let first = client.frame();
+        client.send(1, request);
+        let second = client.frame();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        (first, second)
+    };
+    let get = requests(b"app")[0];
+    let (login, _) = answer(get);
+    let failed = error(ErrorCode::LoginFailed);
+    assert_eq!(Response::decode(&login), Ok((1, failed)));
+    works(&create("bia"), dir);
+    let (login, get) = answer(get);
+    assert_eq!(Response::decode(&login), Ok((1, Response::Done)));
+    assert_eq!(Response::decode(&get), Ok((1, denied())));
+
+    let changes = works(&["list-changes"], dir);
+    let about: Vec<_> = changes
+        .lines()
+        .filter(|line| line.contains("bia"))
+        .collect();
+    let expected = ["created", "granted", "removed", "created"];
+    assert_eq!(about.len(), expected.len(), "{changes}");
+    assert!(
+        about
+            .iter()
+            .zip(expected)
+            .all(|(line, what)| line.contains(what))
+    );
+}
+
+/// More than what the storage gives at once, with internal names at the start of it.
+#[test]
+fn every_namespace_is_listed_except_the_internal_ones() {
+    let folder = Folder::new();
+    let dir = &folder.0;
+    let db = folder.open();
+    assert!(list_namespaces(&db).unwrap().is_empty());
+    create_user(&db, USER, PASSWORD).unwrap();
+    // The server keeps things in these, and has more than one.
+    assert!(db.namespace(INTERNAL).unwrap().is_some());
+    db.create_namespace(b"\0app").unwrap();
+    assert!(list_namespaces(&db).unwrap().is_empty());
+    db.close().unwrap();
+    assert!(works(&["list-namespaces"], dir).starts_with("no namespace yet\n"));
+
+    let db = folder.open();
+    let long = [0xff; 255];
+    let strange = [&b"\x01"[..], b"a\nb\" \x1b[2J", b"\xff\n", &long];
+    let mut expected: Vec<Vec<u8>> = strange.map(Vec::from).into();
+    expected.extend((0..2100).map(|n| format!("n{n:04}").into_bytes()));
+    for name in &expected {
+        db.create_namespace(name).unwrap();
+    }
+    expected.sort();
+    assert!(list_namespaces(&db).unwrap() == expected);
+    // Also the ones where a part ends, which is not the same with internal names.
+    for name in ["n0000", "n0994", "n0995", "n0996", "n1000", "n2099"] {
+        db.remove_namespace(name.as_bytes()).unwrap();
+        expected.retain(|other| other != name.as_bytes());
+        assert!(list_namespaces(&db).unwrap() == expected, "{name}");
+    }
+    db.close().unwrap();
+
+    let output = program(&["list-namespaces"], dir).output().unwrap();
+    assert!(output.status.success());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    // One line each, whatever is in the name.
+    assert_eq!(shown.lines().count(), expected.len());
+    assert!(shown.starts_with("\"\\u{1}\"\n\"a\\nb\\\" \\u{1b}[2J\"\n\"n0001\"\n"));
+    assert!(shown.contains("\n\"\\xff\\n\"\n") && !shown.contains("access"));
+    let (mut child, _) = run_program(&["--port", "0"], dir).unwrap();
+    let busy = run(&["list-namespaces"], dir);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!busy.0 && busy.1.contains("another program"), "{}", busy.1);
 }
 
 /// Databases from before permissions have a user and no record of any change.
