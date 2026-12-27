@@ -90,6 +90,9 @@ pub struct Report {
 /// Can be shared between threads. Operations block until their result is durable,
 /// except the ones that return a [`Pending`].
 /// Dropping it is safe, but [`Db::close`] makes the next opening faster.
+///
+/// The type parameter is only for the tests of this project, and can change in any
+/// version. Write just `Db`, and the same for [`Namespace`] and [`Pending`].
 pub struct Db<D: Dir = StdDir> {
     core: Arc<Core<D>>,
     threads: Vec<JoinHandle<()>>,
@@ -248,7 +251,8 @@ impl<D: Dir> Db<D> {
     /// Opens the database, or creates it, with the data and the log in the given
     /// directories, which must be different.
     ///
-    /// Refuses to open if acknowledged data is known to be lost.
+    /// Only for the tests: **this is not a stable interface**. See [`Db::open`].
+    #[doc(hidden)]
     pub fn open_in(data: D, log: D, options: Options) -> Result<Self> {
         if options.cache_pages < MIN_CACHE_PAGES {
             return Err(Error::InvalidOption("cache_pages is too small"));
