@@ -172,14 +172,12 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Remover um namespace por comando. Só a biblioteca pode, e ela não conhece os acessos: um namespace novo com o mesmo nome fica com os acessos dados ao antigo.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:
 
 - Da lista acima: TLS.
-- Retirar um acesso, trocar uma senha e remover um usuário com o servidor ligado, valendo para as conexões já abertas.
-- Remover um namespace também remove os acessos a ele, para que um novo com o mesmo nome não os herde.
+- Retirar um acesso, trocar uma senha e remover um usuário ou um namespace com o servidor ligado, valendo para as conexões já abertas.
 - Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
 
@@ -295,6 +293,12 @@ Permissões:
 - **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
 - Criar um usuário, trocar uma senha e remover um usuário ficam registrados no mesmo lugar, sem a senha nem o hash, e antes de serem feitos. Assim, uma queda nunca deixa um deles sem registro. **Limite:** se um comando falhar ou for interrompido, o registro de uma criação ou de uma senha nova pode existir sem que a mudança tenha sido feita. Repetir o comando faz a mudança e deixa outro registro.
 - Remover um usuário vale a partir do registro: daí em diante, ele não pode fazer nada e não tem acesso. Se uma queda vier antes de o usuário ser apagado, a próxima abertura termina. Um novo usuário com o mesmo nome começa sem acesso, e criá-lo de novo não traz a senha antiga de volta. As mudanças do usuário removido continuam no registro.
+- Remover um namespace é registrado duas vezes: antes de tudo, com o fim de todos os acessos a ele, e quando termina. A partir do primeiro registro, ninguém pode usá-lo, e a próxima abertura termina o que uma queda interrompeu, também sem login. Depois do segundo, um namespace com o mesmo nome é outro: começa vazio e sem acessos. Assim, uma queda nunca deixa o nome livre com acessos antigos, e nenhuma abertura remove o novo por engano.
+  - O comando apaga todos os dados, sem volta, então o nome precisa ser repetido em `--confirm`. O espaço é liberado depois, com o banco aberto (D2). Os bytes antigos podem ficar nos arquivos até algo ser gravado por cima, e as cópias do banco também os guardam.
+  - **Limite:** um registro adulterado que vire uma remoção faz a próxima abertura do servidor ou o próximo comando, até `list-users`, apagar os dados do namespace, sem volta.
+  - **Limite:** o comando precisa gravar o registro antes, então com menos de 128 MiB livres ele é recusado, embora o storage ainda pudesse remover o namespace (D9). Abaixo de 256 MiB, também pode ser recusado se o registro precisar de uma página nova. Para liberar espaço nesse caso, o `delete` funciona até 64 MiB.
+  - **Limite:** se a remoção for interrompida depois do primeiro registro, e uma versão de antes das permissões gravar depois nesse namespace, a versão nova ainda termina a remoção, e apaga também o que foi gravado depois.
+  - Se um programa remover um namespace direto pelo storage, não há registro. Criá-lo de novo pelo servidor registra antes o fim dos acessos antigos. **Limite:** se o programa também o recriar direto, os acessos antigos continuam, e o servidor não tem como perceber.
 - Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
 - **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
 - Um servidor com permissões, mas de antes desses registros, se recusa a iniciar com um banco que os tenha. Os de antes das permissões o abrem e ignoram tudo, como dito acima.

@@ -10,6 +10,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
+use crate::access::finish_removals;
 use crate::connection::{self, Shared};
 use crate::login::Logins;
 use crate::protocol::MAX_FRAME;
@@ -166,6 +167,10 @@ impl Server {
     /// The same, but without login, even if there are users: **any program on this
     /// computer can read and write all the data**.
     pub async fn bind_without_login(db: Db, port: u16, settings: Settings) -> io::Result<Self> {
+        check(&settings)?;
+        let finishing = spawn_blocking(move || finish_removals(&db).map(|()| db));
+        let finished = finishing.await.map_err(io::Error::other)?;
+        let db = finished.map_err(io::Error::other)?;
         Server::start(db, port, settings, None).await
     }
 

@@ -67,6 +67,12 @@ pub(crate) fn changes(changes: &[Change]) -> String {
             Action::CreateUser => format!("created the user {user}"),
             Action::SetPassword => format!("replaced the password of {user}"),
             Action::RemoveUser => format!("removed the user {user} and every access"),
+            Action::RemoveNamespace(namespace) => {
+                format!("removed the namespace {} and every access", name(namespace))
+            }
+            Action::NamespaceRemoved(namespace) => {
+                format!("finished removing the namespace {}", name(namespace))
+            }
             _ => format!("another change to {user}"),
         };
         line(&mut text, format_args!("{} {by}: {what}", utc(change.when)));

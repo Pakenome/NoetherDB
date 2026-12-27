@@ -7,7 +7,7 @@
 //! Each change has its own number, and how many there are is stored apart, after each
 //! one. So a change that was lost, copied or moved is noticed, even the last one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,8 @@ const MAKE_ADMINISTRATOR: u8 = 3;
 const CREATE_USER: u8 = 4;
 const SET_PASSWORD: u8 = 5;
 const REMOVE_USER: u8 = 6;
+const REMOVE_NAMESPACE: u8 = 7;
+const NAMESPACE_REMOVED: u8 = 8;
 
 const READ: u8 = 1;
 const WRITE: u8 = 2;
@@ -137,6 +139,11 @@ pub enum Action {
     SetPassword,
     /// The user was removed, with every access. If this is recorded, it happened.
     RemoveUser,
+    /// This namespace is being removed, and every access to it was taken away. If this
+    /// is recorded, the next opening finishes it.
+    RemoveNamespace(Vec<u8>),
+    /// The removal of this namespace ended. From here on, one with this name is new.
+    NamespaceRemoved(Vec<u8>),
 }
 
 /// The record of one change.
@@ -147,7 +154,7 @@ pub struct Change {
     pub when: SystemTime,
     /// User who made it, or `None` for whoever ran a command on this computer.
     pub by: Option<String>,
-    /// User whose access changed.
+    /// User who changed, or whose access did. Empty when a whole namespace is removed.
     pub user: String,
     /// What changed.
     pub action: Action,
@@ -179,6 +186,8 @@ impl Change {
             Action::CreateUser => (CREATE_USER, none, &[][..]),
             Action::SetPassword => (SET_PASSWORD, none, &[][..]),
             Action::RemoveUser => (REMOVE_USER, none, &[][..]),
+            Action::RemoveNamespace(namespace) => (REMOVE_NAMESPACE, none, &namespace[..]),
+            Action::NamespaceRemoved(namespace) => (NAMESPACE_REMOVED, none, &namespace[..]),
         };
         let since = self.when.duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut record = vec![RECORD, action, rights.bits()];
@@ -201,12 +210,14 @@ impl Change {
         let (by, rest) = split_name(rest)?;
         let (user, namespace) = split_name(rest)?;
         let rights = Rights::from_bits(*rights)?;
-        let has_target = !rights.is_empty()
-            && (1..=MAX_NAME).contains(&namespace.len())
-            && !is_internal(namespace);
+        let is_name = (1..=MAX_NAME).contains(&namespace.len()) && !is_internal(namespace);
+        let has_target = !rights.is_empty() && is_name;
+        let only_name = rights.is_empty() && is_name && user.is_empty();
         let action = match *action {
             GRANT if has_target => Action::Grant(namespace.into(), rights),
             REVOKE if has_target => Action::Revoke(namespace.into(), rights),
+            REMOVE_NAMESPACE if only_name => Action::RemoveNamespace(namespace.into()),
+            NAMESPACE_REMOVED if only_name => Action::NamespaceRemoved(namespace.into()),
             // The others have neither.
             _ if !rights.is_empty() || !namespace.is_empty() => return None,
             MAKE_ADMINISTRATOR => Action::MakeAdministrator,
@@ -215,7 +226,10 @@ impl Change {
             REMOVE_USER => Action::RemoveUser,
             _ => return None,
         };
-        if *version != RECORD || u64::from_le_bytes(*own_number) != number || !is_valid_name(user) {
+        if *version != RECORD || u64::from_le_bytes(*own_number) != number {
+            return None;
+        }
+        if !only_name && !is_valid_name(user) {
             return None;
         }
         let seconds = Duration::from_secs(u64::from_le_bytes(*seconds));
@@ -259,6 +273,8 @@ pub(crate) struct Permissions {
     users: HashMap<String, Stored>,
     /// Whether the creation of every user was recorded.
     knows_all: bool,
+    /// Namespaces whose removal was recorded and did not end. One can still be stored.
+    removing: BTreeSet<Vec<u8>>,
     /// Whether the administrator was recorded again, because there were already other
     /// users, without a record.
     has_others: bool,
@@ -299,12 +315,18 @@ impl Permissions {
         Ok(())
     }
 
-    /// Deletes the users that a crash left after their removal was recorded.
-    fn finish_removals<D: Dir>(&self, db: &Db<D>) -> Result<(), UserError> {
+    /// Deletes the users and namespaces that a crash left after their removal was
+    /// recorded.
+    fn finish_removals<D: Dir>(&mut self, db: &Db<D>) -> Result<(), UserError> {
         for (user, stored) in &self.users {
             if *stored == Stored::No {
                 delete_user(db, user)?;
             }
+        }
+        while let Some(namespace) = self.removing.first().cloned() {
+            db.remove_namespace(&namespace)?;
+            // Without this, the next opening would remove a new one with this name.
+            self.record(db, "", Action::NamespaceRemoved(namespace))?;
         }
         Ok(())
     }
@@ -323,8 +345,13 @@ impl Permissions {
             Some(stored) => stored != Stored::No,
             None => !self.knows_all,
         };
-        match change.action {
-            Action::Grant(..) | Action::Revoke(..) | Action::SetPassword => can_exist,
+        match &change.action {
+            Action::RemoveNamespace(namespace) => !self.removing.contains(namespace),
+            Action::NamespaceRemoved(namespace) => self.removing.contains(namespace),
+            Action::Grant(namespace, _) | Action::Revoke(namespace, _) => {
+                can_exist && !self.removing.contains(namespace)
+            }
+            Action::SetPassword => can_exist,
             Action::RemoveUser => can_exist && self.administrator.is_some() && !is_administrator,
             // When there is no user yet. Or when there is only this one, from before
             // there was a record of who it is. Or again, if it was never found and there
@@ -362,8 +389,8 @@ impl Permissions {
         let stored = match change.action {
             Action::CreateUser => Some(Stored::Maybe),
             Action::RemoveUser => Some(Stored::No),
-            Action::MakeAdministrator => None,
-            _ => Some(Stored::Yes),
+            Action::Grant(..) | Action::Revoke(..) | Action::SetPassword => Some(Stored::Yes),
+            _ => None,
         };
         if let Some(stored) = stored {
             self.users.insert(change.user.clone(), stored);
@@ -389,6 +416,17 @@ impl Permissions {
                 return Ok(());
             }
             Action::SetPassword => return Ok(()),
+            Action::RemoveNamespace(namespace) => {
+                for grants in self.grants.values_mut() {
+                    grants.remove(&namespace);
+                }
+                self.removing.insert(namespace);
+                return Ok(());
+            }
+            Action::NamespaceRemoved(namespace) => {
+                self.removing.remove(&namespace);
+                return Ok(());
+            }
         };
         let grants = self.grants.entry(change.user).or_default();
         match after.is_empty() {
@@ -407,6 +445,11 @@ impl Permissions {
     /// Takes the access of a user out. One without any grant can reach nothing.
     pub(crate) fn take(&mut self, user: &str) -> Access {
         Access::Only(Arc::new(self.grants.remove(user).unwrap_or_default()))
+    }
+
+    /// One that is being removed is as if it was not there.
+    fn has_namespace<D: Dir>(&self, db: &Db<D>, name: &[u8]) -> Result<bool, UserError> {
+        Ok(!self.removing.contains(name) && db.namespace(name)?.is_some())
     }
 
     pub(crate) fn is_removed(&self, user: &str) -> bool {
@@ -566,10 +609,66 @@ fn check_change<D: Dir>(
     }
     // The storage refuses names with a wrong size.
     let is_valid = (1..=MAX_NAME).contains(&namespace.len()) && !is_internal(namespace);
-    if !is_valid || db.namespace(namespace)?.is_none() {
+    if !is_valid || !permissions.has_namespace(db, namespace)? {
         return Err(UserError::NoSuchNamespace);
     }
     Ok(permissions)
+}
+
+/// Creates an empty namespace for data, which no user can reach until [`grant`]. One
+/// that already exists is an error of the storage, and stays as it is.
+pub fn create_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError> {
+    if is_internal(name) {
+        return Err(UserError::InternalNamespace);
+    }
+    match Permissions::load(db) {
+        // The storage removes a namespace without knowing who had access to it.
+        Ok(mut permissions) => {
+            let is_granted = permissions.grants.values().any(|g| g.contains_key(name));
+            if is_granted && !permissions.has_namespace(db, name)? {
+                permissions.record(db, "", Action::RemoveNamespace(name.into()))?;
+            }
+            // Reading the changes did this, unless the disk was full. The next opening
+            // would remove the new namespace otherwise.
+            permissions.finish_removals(db)?;
+        }
+        // Nobody can log in, and without login there is no access to look at.
+        Err(UserError::UnreadableAccess) => {}
+        Err(e) => return Err(e),
+    }
+    db.create_namespace(name)?;
+    Ok(())
+}
+
+/// Removes a namespace with **all the data** in it, and every access to it. Another one
+/// with the same name starts empty, and nobody can reach it until [`grant`].
+///
+/// It returns only after the removal is durable. The space is freed later, while the
+/// database is open. After an error of the storage, the removal may have been recorded,
+/// and then the next command or start of the server finishes it.
+pub fn remove_namespace<D: Dir>(db: &Db<D>, name: &[u8]) -> Result<(), UserError> {
+    if is_internal(name) {
+        return Err(UserError::InternalNamespace);
+    }
+    let mut permissions = Permissions::load(db)?;
+    let is_valid = (1..=MAX_NAME).contains(&name.len());
+    if !is_valid || !permissions.has_namespace(db, name)? {
+        return Err(UserError::NoSuchNamespace);
+    }
+    permissions.record(db, "", Action::RemoveNamespace(name.into()))?;
+    permissions.finish_removals(db)
+}
+
+/// Finishes what a crash interrupted, for whoever does not look at the permissions.
+/// Otherwise, they could write to a namespace that the next opening removes.
+pub(crate) fn finish_removals<D: Dir>(db: &Db<D>) -> Result<(), UserError> {
+    match Permissions::load(db) {
+        Ok(permissions) if permissions.removing.is_empty() => Ok(()),
+        Ok(_) => Err(UserError::Storage(Error::DiskFull)),
+        // As above, without login this does not matter.
+        Err(UserError::UnreadableAccess) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// A user, without the hash of the password.

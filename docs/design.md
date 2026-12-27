@@ -172,14 +172,12 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
 
 - From the list above: TLS.
-- Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
-- Removing a namespace also removes the accesses to it, so that a new one with the same name does not inherit them.
+- Revoking an access, changing a password, and removing a user or a namespace while the server runs, with effect on connections that are already open.
 - Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
@@ -295,6 +293,12 @@ Permissions:
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
 - Creating a user, replacing a password, and removing a user are recorded in the same place, without the password or its hash, and before they are done. So a crash never leaves one of them without a record. **Limit:** if a command fails or is interrupted, its record of a creation or of a new password can be there without the change having been made. Repeating the command makes it, and leaves another record.
 - Removing a user takes effect with its record: from then on, the user can do nothing and has no access. If a crash comes before the user is deleted, the next opening finishes it. A new user with the same name starts without access, and creating it again does not bring the old password back. The changes of the removed user stay in the record.
+- Removing a namespace is recorded twice: before anything else, with the end of every access to it, and when it is over. From the first record on, nobody can use it, and the next opening finishes what a crash interrupted, also without login. After the second one, a namespace with the same name is a new one: it starts empty and without access. So a crash never leaves the name free with old accesses, and no opening removes the new one by mistake.
+  - The command deletes all the data, with no way back, so the name has to be repeated in `--confirm`. The space is freed later, while the database is open (D2). The old bytes can stay in the files until something else is written over them, and copies of the database have them too.
+  - **Limit:** a tampered record that becomes a removal makes the next opening of the server or the next command, even `list-users`, delete the data of the namespace, with no way back.
+  - **Limit:** the command needs to write its record first, so with less than 128 MiB free it is refused, although the storage could still remove the namespace (D9). Below 256 MiB, it can also be refused if the record needs a new page. To free space then, `delete` works down to 64 MiB.
+  - **Limit:** if the removal is interrupted after the first record, and a version from before permissions then writes to the namespace, the new version still finishes the removal, and deletes what was written later too.
+  - If a program removes a namespace directly through the storage, there is no record. Creating it again through the server first records the end of the old accesses. **Limit:** if the program also creates it again directly, the old accesses stay, and the server has no way to notice.
 - If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
 - **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
 - A server that has permissions, but is from before these records, refuses to start with a database that has them. The ones from before permissions open it and ignore everything, as said above.
