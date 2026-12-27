@@ -43,7 +43,7 @@ Dependencies point in one direction only. The storage knows nothing about the ne
 
 ### D1. B+ tree on 4 KiB pages
 
-- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages.
+- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages. The page size is fixed: it is part of the format of the files and the unit of the quotas, so it is not an option.
 - **Reason:** reads have a predictable cost and scans are ordered. An LSM tree would write faster, but background compaction competes for the disk and tends to show up in tail latency.
 - **Cost:** more random writes and higher write amplification than an LSM tree.
 
@@ -338,6 +338,7 @@ Permissions:
 
 - **Decision:** disk access in the WAL and the storage goes through a dedicated interface. So does the clock used for deadlines. The protocol parser and configuration validation are functions without I/O.
 - **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
+- **Not for applications:** the disk interface (`Dir`, `LogFile`, `StdDir` and `Db::open_in`) is only visible because the tests of several packages need it. It is left out of the documentation and can change in any version. The errors of the WAL are not visible either: they become the errors of the storage.
 
 ## Testing and measurement
 

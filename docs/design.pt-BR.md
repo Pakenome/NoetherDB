@@ -43,7 +43,7 @@ As dependências seguem um só sentido. O storage não conhece rede nem usuário
 
 ### D1. B+ tree em páginas de 4 KiB
 
-- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow.
+- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow. O tamanho da página é fixo: faz parte do formato dos arquivos e é a unidade das cotas, então não é uma opção.
 - **Motivo:** leituras têm custo previsível e scans são ordenados. Uma LSM-tree escreveria mais rápido, mas a compactação em segundo plano disputa disco e costuma aparecer na cauda da latência.
 - **Custo:** escrita aleatória e amplificação de escrita maiores que as de uma LSM.
 
@@ -338,6 +338,7 @@ Permissões:
 
 - **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O relógio usado em prazos também. O parser do protocolo e a validação da configuração são funções sem I/O.
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
+- **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
 
 ## Testes e medição
 
