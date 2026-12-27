@@ -188,6 +188,7 @@ Nenhuma da fase 1.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Remover um namespace por comando. Só a biblioteca pode, e ela não conhece os acessos: um namespace novo com o mesmo nome fica com os acessos dados ao antigo.
+- Cotas de namespaces (D2). Só a biblioteca pode definir uma, e o servidor responde a uma escrita acima dela com um erro interno.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:

@@ -188,6 +188,7 @@ None from phase 1.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
 - Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
+- Quotas of namespaces (D2). Only the library can set one, and the server answers a write above it with an internal error.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
