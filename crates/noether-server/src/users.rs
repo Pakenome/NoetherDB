@@ -444,6 +444,15 @@ impl Users {
         lock(&self.users)[user].sessions.replace(access);
     }
 
+    /// Ends the connections already open, as a new password does. This one stays the same.
+    #[cfg(test)]
+    pub(crate) fn end_sessions(&self, user: &str) {
+        let mut users = lock(&self.users);
+        let user = users.get_mut(user).unwrap();
+        let access = user.sessions.session().with_access(Access::clone);
+        user.sessions = SessionOwner::new(access.unwrap());
+    }
+
     #[cfg(test)]
     pub(crate) fn forget(&self, user: &str) {
         lock(&self.users).remove(user);

@@ -1,7 +1,8 @@
 //! The part of the queue that each user can have (D10).
 
 use super::*;
-use crate::users::create_user;
+use crate::live::Live;
+use crate::users::{create_user, remove_user, set_password};
 
 const SHARE: u64 = 6;
 
@@ -508,5 +509,79 @@ fn places_come_back_when_the_queue_is_full() {
     }
     assert_eq!(server.free_places("ana"), 256);
     drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// A new password or a removal closes the connections, but what they had started still
+/// holds its places until it ends. So nobody gets more by coming back.
+#[test]
+fn closed_connections_keep_their_places_until_their_requests_end() {
+    for is_removed in [false, true] {
+        let mut server = start_shared(settings());
+        let mut many: Vec<_> = (0..3).map(|_| server.connect_as("ana")).collect();
+        let mut other = server.connect_as("bob");
+        server.hold();
+        for (first, client) in (1..).step_by(2).zip(&mut many) {
+            client.send_puts(first..=first + 1);
+            server.wait_until_applied(first..=first + 1);
+        }
+        match is_removed {
+            true => server.logins.users.forget("ana"),
+            false => server.logins.users.end_sessions("ana"),
+        }
+        for client in &mut many {
+            client.expect_end();
+        }
+        assert_eq!(server.free_places("ana"), 0);
+        // They all count together with the ones of a new connection.
+        let mut back = (!is_removed).then(|| server.connect_as("ana"));
+        if let Some(back) = &mut back {
+            back.send_get(1, b"other", b"old");
+            back.expect_all(1..=1, &BUSY);
+        }
+        other.send_get(1, b"other", b"old");
+        other.expect_all(1..=1, &Response::Value(b"1"));
+
+        server.release(false);
+        server.wait_for_places("ana", SHARE);
+        if let Some(back) = &mut back {
+            server.hold();
+            back.send_puts(11..=10 + SHARE);
+            server.wait_until_applied(11..=10 + SHARE);
+            back.send_puts(100..=100);
+            back.expect_all(100..=100, &BUSY);
+            server.release(false);
+            back.expect_all(11..=10 + SHARE, &Response::Done);
+        }
+        drop((many, other, back));
+        server.stop(true).join().unwrap().close().unwrap();
+    }
+}
+
+/// Real changes, at any moment of the requests. Every place comes back,
+/// wherever its request was: in the queue, in a thread, or with an answer never sent.
+#[test]
+fn every_place_comes_back_after_each_change() {
+    let mut server = start_shared(settings());
+    let db = Arc::clone(server.db.as_ref().unwrap());
+    let live = Live::new(db, Arc::clone(&server.logins));
+    for round in 0..24_u64 {
+        let mut many: Vec<_> = (0..3).map(|_| server.connect_as("ana")).collect();
+        for (client, first) in many.iter_mut().zip([1, 11, 21]) {
+            client.send_puts(first..=first + 3);
+        }
+        thread::sleep(Duration::from_micros(round * 200));
+        live.change("ana", |db, user| set_password(db, user, PASSWORD))
+            .unwrap();
+        // The clients are still there, so only the change gives the places back.
+        server.wait_for_places("ana", SHARE);
+    }
+    let mut many: Vec<_> = (0..3).map(|_| server.connect_as("bob")).collect();
+    for (client, first) in many.iter_mut().zip([1, 11, 21]) {
+        client.send_puts(first..=first + 3);
+    }
+    live.change("bob", remove_user).unwrap();
+    server.wait_for_places("bob", SHARE);
+    drop((many, live));
     server.stop(true).join().unwrap().close().unwrap();
 }
