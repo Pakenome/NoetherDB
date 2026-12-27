@@ -327,13 +327,17 @@ impl Permissions {
             Action::Grant(..) | Action::Revoke(..) | Action::SetPassword => can_exist,
             Action::RemoveUser => can_exist && self.administrator.is_some() && !is_administrator,
             // When there is no user yet. Or when there is only this one, from before
-            // there was a record of who it is.
+            // there was a record of who it is. Or again, if it was never found and there
+            // are others.
             Action::MakeAdministrator => match self.administrator {
+                _ if is_administrator => stored != Some(Stored::Yes),
                 None => found.all(|(name, _)| name == user),
                 Some(_) => found.next().is_none(),
             },
-            // The administrator is always the first one.
-            Action::CreateUser if is_administrator => found.next().is_none(),
+            // The administrator is always the first one, unless it was recorded again.
+            Action::CreateUser if is_administrator => {
+                stored != Some(Stored::Yes) && (self.has_others || found.next().is_none())
+            }
             Action::CreateUser => self.administrator.is_some() && stored != Some(Stored::Yes),
         }
     }
