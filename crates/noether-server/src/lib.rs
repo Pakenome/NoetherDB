@@ -6,6 +6,7 @@
 pub mod protocol;
 
 mod connection;
+mod input;
 mod login;
 mod server;
 mod users;

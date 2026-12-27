@@ -243,7 +243,8 @@ Permissions:
 
 ### D14. Sensitive data in memory and logs
 
-- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap. Until the login, the server reads directly from the connection, without a buffer that would keep the password.
+- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap. The server wipes its own copies: the frames and buffers that a login goes through, and the password that `create-user` reads.
+  - **Not wiped:** the working memory of the `argon2` crate, 19 MiB derived from the password, and the memory that `rpassword` uses while the password is typed. Both go back to the system or to other uses of the program as they are.
 - Sensitive types do not implement a `Debug` that shows their contents. Logs record operation, size, duration, and result, never keys, values, or credentials.
 
 ### D15. Restricted `unsafe`

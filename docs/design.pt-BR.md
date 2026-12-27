@@ -243,7 +243,8 @@ Permissões:
 
 ### D14. Dados sensíveis em memória e nos logs
 
-- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap. Até o login, o servidor lê direto da conexão, sem um buffer que guardaria a senha.
+- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap. O servidor zera as próprias cópias: os frames e buffers por onde passa um login, e a senha que o `create-user` lê.
+  - **Não são zeradas:** a memória de trabalho da crate `argon2`, 19 MiB derivados da senha, e a memória que a `rpassword` usa enquanto a senha é digitada. As duas voltam para o sistema ou para outros usos do programa como estão.
 - Os tipos sensíveis não implementam `Debug` com conteúdo. Logs registram operação, tamanho, duração e resultado, nunca chaves, valores ou credenciais.
 
 ### D15. `unsafe` restrito

@@ -1,18 +1,19 @@
-use std::io;
 use std::net::IpAddr;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::{io, mem};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout, timeout_at};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::Settings;
+use crate::input::Input;
 use crate::login::Logins;
 use crate::protocol::{
     ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
@@ -123,7 +124,7 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
                 None => true,
             };
             if may_go_on {
-                let mut input = BufReader::with_capacity(BUFFER, &mut input);
+                let mut input = Input::new(&mut input, BUFFER);
                 receive(&mut input, &answers, &pending, shared).await;
             }
             // Without it, `send` would wait for more answers.
@@ -144,8 +145,9 @@ pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
 }
 
 async fn discard(input: &mut OwnedReadHalf) -> io::Result<()> {
-    let mut buffer = [0; 1024];
-    while input.read(&mut buffer).await? > 0 {}
+    // What nobody read can have a password.
+    let mut buffer = Zeroizing::new([0; 1024]);
+    while input.read(&mut buffer[..]).await? > 0 {}
     Ok(())
 }
 
@@ -250,7 +252,7 @@ async fn client_left(input: &mut OwnedReadHalf) {
 }
 
 async fn receive(
-    input: &mut BufReader<&mut OwnedReadHalf>,
+    input: &mut Input<&mut OwnedReadHalf>,
     answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
@@ -283,10 +285,9 @@ async fn receive(
         let needed = match needed {
             Ok(needed) => needed + frame.len(),
             Err(code) => {
-                // It can be a login that came too late.
-                if code == ErrorCode::LoginFailed {
-                    frame.zeroize();
-                }
+                // It can be a login that came too late, even if it is malformed. The
+                // frame is wiped when it is dropped.
+                input.wipe();
                 reply.send(&Response::Error(code));
                 match code.closes_connection() {
                     true => return,
@@ -300,6 +301,8 @@ async fn receive(
             continue;
         };
         reply.memory = Some(memory);
+        // No longer wiped: requests for data have no password.
+        let frame = mem::take(&mut *frame);
         match shared.jobs.try_send(Job { frame, reply }) {
             Ok(()) => {}
             Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
@@ -332,11 +335,11 @@ fn needed(request: &Request<'_>) -> Result<usize, ErrorCode> {
 /// Reads a frame, without its length field. The outer error means that the
 /// connection is of no more use.
 async fn read_frame(
-    input: &mut BufReader<&mut OwnedReadHalf>,
+    input: &mut Input<&mut OwnedReadHalf>,
     settings: &Settings,
-) -> io::Result<Result<Vec<u8>, ErrorCode>> {
+) -> io::Result<Result<Zeroizing<Vec<u8>>, ErrorCode>> {
     let first = timeout(settings.idle, input.read_u8()).await??;
-    let mut frame = Vec::new();
+    let mut frame = Zeroizing::new(Vec::new());
     let rest = read_rest(input, first, MAX_FRAME, &mut frame);
     let read = timeout(settings.frame_deadline, rest).await??;
     Ok(read.map(|()| frame))
