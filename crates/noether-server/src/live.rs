@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::access::{Rights, grant, revoke};
 use crate::login::Logins;
-use crate::users::{UserError, remove_user, set_password};
+use crate::users::{UserError, Users, remove_user, set_password};
 use crate::work::lock;
 
 /// Changes users and their access while a [`crate::Server`] with login runs. It comes
@@ -113,11 +113,27 @@ impl<D: Dir> Live<D> {
         user: &str,
         change: impl FnOnce(&Db<D>, &str) -> Result<T, UserError>,
     ) -> Result<T, UserError> {
+        self.change_and(user, change, |users, db| users.reload(db, user))
+    }
+
+    /// With another way to read the user again, for the tests.
+    pub(crate) fn change_and<T>(
+        &self,
+        user: &str,
+        change: impl FnOnce(&Db<D>, &str) -> Result<T, UserError>,
+        reload: impl FnOnce(&Users, &Db<D>) -> Result<(), UserError>,
+    ) -> Result<T, UserError> {
         let db = lock(&self.db);
         let db = db.as_deref().ok_or(UserError::Stopped)?;
+        let users = &self.logins.users;
         let result = catch_unwind(AssertUnwindSafe(|| change(db, user)));
         // Also after an error, because part of the change can be stored.
-        let reloaded = self.logins.users.reload(db, user);
+        let reloaded = catch_unwind(AssertUnwindSafe(|| reload(users, db)));
+        // The same as when it fails, or the access from before would stay.
+        let reloaded = reloaded.unwrap_or_else(|_| {
+            users.forget(user);
+            Err(UserError::Unreadable)
+        });
         let value = result.unwrap_or_else(|panic| resume_unwind(panic))?;
         reloaded.map(|()| value)
     }

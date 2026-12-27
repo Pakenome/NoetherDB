@@ -453,7 +453,7 @@ impl Users {
         user.sessions = SessionOwner::new(access.unwrap());
     }
 
-    #[cfg(test)]
+    /// Closes the connections of a user, who cannot log in until read again.
     pub(crate) fn forget(&self, user: &str) {
         lock(&self.users).remove(user);
     }

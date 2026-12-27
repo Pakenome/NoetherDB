@@ -2426,3 +2426,30 @@ fn damaged_changes_do_not_stop_a_creation() {
     assert!(matches!(result, Err(UserError::UnreadableAccess)));
     assert!(db.namespace(b"new").unwrap().is_some());
 }
+
+/// Whatever stops the server from reading a user again, the user is out, and only this
+/// one. The next change that works brings the user back.
+#[test]
+fn a_panic_while_reading_a_user_again_leaves_no_access() {
+    let db = Arc::new(with_bia().open());
+    let logins = Logins::new(Users::load(&db).unwrap(), &Settings::default());
+    let logins = Arc::new(logins);
+    let live = Live::new(db, Arc::clone(&logins));
+    let session = logins.users.log_in("bia", "old").unwrap();
+    let other = logins.users.log_in("ana", "x").unwrap();
+    let result = live.change_and(
+        "bia",
+        |db, user| revoke(db, user, b"app", BOTH),
+        |_, _| panic!("on purpose"),
+    );
+    assert!(matches!(result, Err(UserError::Unreadable)));
+    assert!(session.with_access(|_| ()).is_none());
+    assert!(logins.users.log_in("bia", "old").is_none());
+    assert!(other.with_access(|_| ()).is_some());
+
+    // The change itself was made, so this one has nothing to do.
+    let again = live.change("bia", |db, user| revoke(db, user, b"app", BOTH));
+    assert!(!again.unwrap());
+    let access = logins.users.verify("bia", "old").unwrap();
+    assert!(!access.allows(b"app", READ_ONLY) && access.allows(b"other", READ_ONLY));
+}
