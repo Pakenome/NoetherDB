@@ -88,6 +88,35 @@ impl State {
             capacity.saturating_sub(self.files.values().map(used).sum())
         })
     }
+
+    fn crash(&self, rng: &mut Rng) -> Disk {
+        let mut files = self.durable_files.clone();
+        for (name, file) in &self.files {
+            if !files.contains_key(name) && rng.coin() {
+                files.insert(name.clone(), Arc::clone(file));
+            }
+        }
+        files.retain(|name, _| self.files.contains_key(name) || rng.coin());
+        let after = Disk::default();
+        for (name, file) in files {
+            let file = file.lock().unwrap();
+            let mut bytes = file.durable.clone();
+            if file.current.len() < bytes.len() && rng.coin() {
+                bytes.truncate(file.current.len());
+            }
+            for &sector in &file.dirty {
+                if rng.coin() {
+                    copy_sector(&file.current, &mut bytes, sector);
+                }
+            }
+            if bytes.len() < file.current.len() && rng.coin() {
+                let len = bytes.len() + rng.below(file.current.len() - bytes.len() + 1);
+                bytes.resize(len, 0);
+            }
+            after.set_contents(&name, bytes);
+        }
+        after
+    }
 }
 
 #[allow(dead_code)]
@@ -197,33 +226,15 @@ impl Disk {
 
     /// Disk after a power cut: each unsynced change may have survived or not.
     pub fn crash(&self, rng: &mut Rng) -> Disk {
-        let state = self.state();
-        let mut files = state.durable_files.clone();
-        for (name, file) in &state.files {
-            if !files.contains_key(name) && rng.coin() {
-                files.insert(name.clone(), Arc::clone(file));
-            }
-        }
-        files.retain(|name, _| state.files.contains_key(name) || rng.coin());
-        let after = Disk::default();
-        for (name, file) in files {
-            let file = file.lock().unwrap();
-            let mut bytes = file.durable.clone();
-            if file.current.len() < bytes.len() && rng.coin() {
-                bytes.truncate(file.current.len());
-            }
-            for &sector in &file.dirty {
-                if rng.coin() {
-                    copy_sector(&file.current, &mut bytes, sector);
-                }
-            }
-            if bytes.len() < file.current.len() && rng.coin() {
-                let len = bytes.len() + rng.below(file.current.len() - bytes.len() + 1);
-                bytes.resize(len, 0);
-            }
-            after.set_contents(&name, bytes);
-        }
-        after
+        self.state().crash(rng)
+    }
+
+    /// The same power cut for two disks. One after the other would not be the same: what
+    /// a thread does in between would reach only the second one.
+    pub fn crash_both(&self, other: &Disk, rng: &mut Rng) -> (Disk, Disk) {
+        // While both are held, nothing becomes durable and no file is removed.
+        let (state, others) = (self.state(), other.state());
+        (state.crash(rng), others.crash(rng))
     }
 }
 
