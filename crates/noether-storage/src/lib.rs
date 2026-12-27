@@ -14,6 +14,7 @@ mod readme {}
 
 mod alloc;
 mod brake;
+mod catalog;
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../noether-wal/tests/common/mod.rs"]
@@ -27,10 +28,12 @@ mod record;
 mod space;
 mod tree;
 
+pub use catalog::Quota;
 pub use db::{Db, Names, Namespace, Options, Pending, Report};
 pub use error::{Error, Result};
 /// Where the files of a [`Db`] are. Tests replace it to simulate failures.
 pub use noether_wal::{Dir, LogFile, StdDir};
+pub use page::PAGE_SIZE;
 pub use tree::Scan;
 
 /// Largest key, in bytes. Keys cannot be empty.

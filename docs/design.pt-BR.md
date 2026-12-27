@@ -70,10 +70,23 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 2. Uma thread libera as páginas, uma folha por vez. Depois de cada passo, o que resta é uma árvore válida, então uma queda não perde páginas. O último passo libera a raiz e remove a entrada, em um único registro do WAL. Ao reabrir, ela continua de onde parou. Se o catálogo estiver danificado, o banco abre, mas não libera nada.
 
 - **Quem estava usando:** a remoção espera as operações em andamento no namespace. As seguintes, por uma referência antiga, recebem `NamespaceRemoved`, mas só quando a remoção está durável (D5). Uma escrita anterior à remoção ainda recebe o próprio resultado.
+- **Entradas desconhecidas:** só a chave exata de uma árvore removida é liberada. Qualquer outra chave maior que um nome vem de uma versão mais nova, então ela é mantida, e o `verify` a acusa como erro.
 - **Lista de namespaces:** em ordem de bytes, com limite e continuação, como o `range_scan`, e com a mesma consistência (D5). Ela não traz os removidos. O storage devolve todos os nomes, então esconder os internos é papel do servidor.
 - **Mesmo nome:** ele pode ser criado de novo na hora, com outra árvore, e começa vazio. Referências antigas não chegam a ele.
 - **Motivo:** a remoção não depende do tamanho do namespace, e nenhuma operação vê uma página que já é de outro. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
 - **Custo:** o espaço volta aos poucos, e só dentro do arquivo de dados, que não encolhe.
+
+**Cota de um namespace:** um limite para as páginas de 4 KiB dele, com a raiz, as páginas internas e as dos valores grandes. É o espaço que ele ocupa no disco, e o `verify` compara a contagem com as páginas reais.
+
+- **Onde fica:** em uma entrada do catálogo com o limite e as páginas em uso, ligada à raiz da árvore. Assim, um namespace criado de novo com o mesmo nome não herda a cota. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
+- **Sempre certa:** a contagem muda no mesmo registro do WAL que as páginas, então uma queda mantém as duas ou nenhuma. A página com a contagem fica com o latch até o registro entrar no log, então escritas simultâneas não passam juntas do limite.
+- **No limite:** um `put` que precisa de mais páginas do que libera falha com `QuotaExceeded` e não muda nada. O que cabe nas páginas em uso funciona, e o `delete` também. A recusa só é informada quando o que esgotou a cota está durável (D5).
+- **Baixar o limite** para menos que o uso não remove nada: o namespace só não pode crescer.
+- **Custo:** sem cota, uma escrita só confere que não há uma. Com cota, as operações que pegam ou liberam páginas também mudam uma página do catálogo. Elas já passam uma por vez pelo alocador, mas agora ficam nele um pouco mais.
+- **Limites:**
+  - O `delete` pode não baixar o uso na hora, porque uma folha só é liberada quando fica vazia. Até lá, o espaço só serve a chaves que vão para a mesma folha.
+  - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada.
+  - Versões de antes das cotas as ignoram e não contam, e o `verify` delas acusa a entrada como dano. De volta a esta versão, o `verify` avisa que a contagem está errada. Tirar a cota e definir de novo conta desde o início.
 
 ### D3. Latches por página, sempre de cima para baixo
 
@@ -81,7 +94,7 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 - **Motivo:** quase todas as escritas afetam só a folha, então a raiz não vira gargalo. A ordem única de aquisição evita deadlock.
 - **Regra:** nenhum latch de página é mantido durante leitura de disco, `fsync` ou `.await`. Se a página não está no cache, a operação solta os latches, carrega a página e recomeça a descida.
 
-Não há lock global da árvore. Restam três pontos compartilhados: a tabela do cache, dividida em partições; a reserva de posição no WAL, que é uma seção crítica curta; e um lock por namespace, que as operações compartilham e só a remoção dele pega com exclusividade. Eles serão medidos.
+Não há lock global da árvore. Restam três pontos compartilhados: a tabela do cache, dividida em partições; a reserva de posição no WAL, que é uma seção crítica curta; e dois locks por namespace, que as operações compartilham: um é pego com exclusividade só pela remoção dele, e o outro, só das escritas, pela mudança da cota. Eles serão medidos.
 
 ### D4. Scan sem ponteiros entre folhas
 
@@ -158,13 +171,13 @@ Limites de espaço:
 - **O arquivo cresce antes de as páginas novas serem usadas**, com zeros de verdade. Assim, um checkpoint nunca precisa de mais espaço, e a falta dele durante o crescimento só recusa aquela escrita. A exceção é uma queda que perde o crescimento: o banco só abre quando houver espaço para repeti-lo.
   - **Custo:** cada página nova é gravada duas vezes, e uma escrita a cada 64 páginas novas espera por 256 KiB.
 - **Limite:** se outros programas usarem toda a reserva entre duas checagens (a cada 100 ms, ou 500 ms no pior caso), uma escrita no WAL pode falhar. Isso para o banco, inclusive leituras, até ele ser reaberto. Dados confirmados não se perdem. Sistemas de arquivos que copiam ao escrever, como Btrfs e ZFS, ou que comprimem, também podem precisar de espaço para regravar uma página.
-- Cada namespace pode ter uma cota de bytes.
+- Cada namespace pode ter uma cota de páginas (D2). Mudar uma funciona enquanto o `delete` funciona, a não ser que o catálogo precise de mais uma página.
 
 Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas, mas pode desperdiçar espaço após muitos `delete`.
 
 #### Partes do storage que ainda faltam
 
-- Cotas de namespaces.
+Nenhuma da fase 1.
 
 #### Partes do servidor que ainda faltam
 

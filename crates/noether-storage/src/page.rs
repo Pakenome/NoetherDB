@@ -23,7 +23,8 @@ use crate::MAX_KEY;
 
 pub(crate) type PageId = u64;
 
-pub(crate) const PAGE_SIZE: usize = 4096;
+/// Size of a page, in bytes. Quotas count pages.
+pub const PAGE_SIZE: usize = 4096;
 pub(crate) const HEADER: usize = 40;
 /// Largest leaf cell. Four fit in a page, so a split always makes enough room.
 pub(crate) const MAX_CELL: usize = 1000;
@@ -318,6 +319,13 @@ impl Page {
         self.put(6, (self.count() as u16 + 1).to_le_bytes());
         self.put(24, (at as u16).to_le_bytes());
         true
+    }
+
+    /// Replaces a value inside a leaf by another of the same size, in place.
+    pub fn set_inline(&mut self, i: usize, value: &[u8]) {
+        let at = self.slot(i);
+        let end = at + self.cell_len(at);
+        self.0[end - value.len()..end].copy_from_slice(value);
     }
 
     pub fn remove_cell(&mut self, i: usize) {
