@@ -151,7 +151,6 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
-- A parte máxima da fila por usuário (D10). Um usuário pode encher a fila e atrasar os outros.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Remover um usuário.
@@ -160,7 +159,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 Obrigatório antes de aceitar conexões de fora:
 
-- Da lista acima: TLS, a parte máxima da fila por usuário e remover um usuário.
+- Da lista acima: TLS e remover um usuário.
 - Retirar um acesso, trocar uma senha e remover um usuário com o servidor ligado, valendo para as conexões já abertas.
 - Remover um usuário ou um namespace também remove os acessos dele, para que um novo com o mesmo nome não os herde.
 - Registrar quem criou cada usuário e quem trocou cada senha.
@@ -175,6 +174,12 @@ Obrigatório antes de aceitar conexões de fora:
   - **Se o `fsync` falha,** todas recebem erro. Na parada, o servidor espera o log antes de fechar o banco.
   - **O que ainda prende uma thread:** uma escrita espera por espaço quando o próximo lote está cheio (D8), quando o log chega ao tamanho máximo ou quando há pouco espaço livre (D9). Ler uma página do disco também prende, assim como limpar o cache quando ele tem páginas alteradas demais. Se isso ocupar todas as threads, as leituras também esperam.
 - **Divisão justa:** cada usuário ocupa no máximo uma parte da fila, e cada conexão tem um teto de requisições em andamento.
+  - **O que conta:** toda requisição do usuário em andamento, em todas as conexões dele: na fila, em uma thread, esperando o disco ou com a resposta ainda por enviar. Contar só a fila deixaria um usuário ocupar todas as threads e a memória.
+  - **No limite,** a requisição recebe `BUSY`, como na fila cheia, e a conexão continua. Os outros não são afetados.
+  - **Quando a vaga volta:** logo antes de a resposta ser enviada, então um cliente que espera cada resposta nunca encontra a própria vaga ainda ocupada. Se o cliente sai, a vaga volta quando a requisição termina, então reconectar não dá mais vagas.
+  - **Memória:** o servidor só guarda a contagem de usuários com alguma conexão ou requisição em andamento. Só uma senha certa cria uma, então nomes inventados não criam.
+  - **Com `--no-login`,** ninguém sabe de quem é cada requisição, então esse limite não vale. Os outros valem, mas um programa pode encher a fila e atrasar os demais.
+  - **Limite:** isso não dá a cada usuário a mesma vez. As requisições ainda são atendidas por ordem de chegada, então os outros podem esperar atrás da parte de um usuário ocupado. Vários usuários juntos ainda podem encher a fila, ou as threads do storage se o disco estiver lento.
 - **Motivo:** I/O de disco bloqueante dentro do Tokio atrasaria conexões sem relação com ele. Uma fila sem limite trocaria erro visível por latência crescente.
 
 ### D11. Protocolo binário com limites explícitos
@@ -204,7 +209,8 @@ Obrigatório antes de aceitar conexões de fora:
 | Conexões no total / por IP | 1.024 / 64 |
 | Requisições em andamento por conexão | 32 |
 | Threads do storage | 64 |
-| Fila do storage / parte máxima por usuário | 1.024 / 256 |
+| Fila do storage | 1.024 |
+| Requisições em andamento por usuário, em todas as conexões | 256 |
 | Memória para requisições e respostas | 256 MiB |
 | Prazo para TLS e login | 5 s |
 | Prazo para receber um frame iniciado | 10 s |
