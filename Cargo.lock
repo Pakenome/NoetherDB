@@ -126,6 +126,10 @@ dependencies = [
 [[package]]
 name = "noether-server"
 version = "0.0.0"
+dependencies = [
+ "noether-storage",
+ "proptest",
+]
 
 [[package]]
 name = "noether-storage"

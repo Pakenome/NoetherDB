@@ -43,12 +43,30 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo audit
+      - run: cargo audit --file fuzz/Cargo.lock
       - run: cargo deny check
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Fuzzing needs nightly. The date is fixed so that it does not break by itself.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
+      - run: mkdir -p fuzz/corpus/protocol
+      # As long as the largest frame, without its length field.
+      - run: cargo fuzz run protocol fuzz/corpus/protocol fuzz/seeds/protocol -- -max_total_time=60 -max_len=131068
 
   # The only check required by the main branch protection.
   ci:
     if: always()
-    needs: [test, supply-chain]
+    needs: [test, supply-chain, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

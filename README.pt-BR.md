@@ -81,7 +81,7 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 | --- | --- | --- |
 | `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
-| `noether-server` | Protocolo TCP binário e TLS via rustls | Planejado |
+| `noether-server` | Protocolo TCP binário e TLS via rustls | Só as mensagens do protocolo; o servidor está planejado |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
 
 ## Licença

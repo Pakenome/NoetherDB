@@ -81,7 +81,7 @@ A key has up to 512 bytes and a value up to 64 KiB. By default, the database kee
 | --- | --- | --- |
 | `noether-storage` | File-backed paged B+ tree with a page cache | Implemented, with [parts missing](docs/design.md#storage-parts-still-missing) |
 | `noether-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
-| `noether-server` | Binary TCP protocol and TLS via rustls | Planned |
+| `noether-server` | Binary TCP protocol and TLS via rustls | Only the protocol messages; the server is planned |
 | `noether-bench` | Constant-rate load generator | Measures the storage; over the network is planned |
 
 ## License
