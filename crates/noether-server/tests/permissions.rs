@@ -428,6 +428,8 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
     let folder = Folder::new();
     let dir = &folder.0;
     fs::create_dir(dir).unwrap();
+    #[cfg(unix)]
+    set_mode(dir, 0o700);
     refused(dir);
     fs::write(dir.join("notes"), b"mine").unwrap();
     refused(dir);
