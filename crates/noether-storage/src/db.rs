@@ -39,7 +39,7 @@ const PURGE_BURST: usize = 32;
 const PURGE_PAUSE: Duration = Duration::from_millis(100);
 
 /// Settings of the database.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
     /// Pages of 4 KiB kept in memory.
@@ -1280,7 +1280,7 @@ mod tests {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         db.create_namespace(b"kept").unwrap();
         let kept = db.verify_shared().unwrap();
@@ -1354,7 +1354,7 @@ mod tests {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         let (data, log) = (data.snapshot(), log.snapshot());
         let leaked = db.verify_shared().unwrap().leaked;
@@ -1749,7 +1749,7 @@ mod tests {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         for root in quotas.iter().cloned().flatten() {
             let used = db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap();
@@ -1841,7 +1841,7 @@ mod tests {
             let mut model: BTreeMap<u8, Option<u64>> = BTreeMap::new();
             for step in 0..60 {
                 let context = format!("seed {seed}, step {step}");
-                let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+                let db = Db::open_in(data.clone(), log.clone(), options.clone()).unwrap();
                 let catalog = db.core.tree(CATALOG);
                 let quota_of = |root| catalog.get(&quota_key(root)).unwrap().0;
                 if rng.below(3) == 0 {
@@ -1896,7 +1896,7 @@ mod tests {
                 (data, log) = crashed;
                 cut += u32::from(result.is_err());
 
-                let db = Db::open_in(data.snapshot(), log.snapshot(), options).unwrap();
+                let db = Db::open_in(data.snapshot(), log.snapshot(), options.clone()).unwrap();
                 let mut found = BTreeMap::new();
                 let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
                 let mut names = Vec::new();
