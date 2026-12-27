@@ -78,7 +78,7 @@ fn power_cut(data: &Disk, log: &Disk, rng: &mut Rng) -> (Disk, Disk) {
         disk.fail_write_after(0);
         disk.fail_sync_after(0);
     }
-    (data.crash(rng), log.crash(rng))
+    data.crash_both(log, rng)
 }
 
 fn is_removed<T>(result: Result<T>) -> bool {

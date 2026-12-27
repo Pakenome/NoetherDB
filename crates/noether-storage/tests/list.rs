@@ -86,7 +86,7 @@ fn lists_every_name_in_order_and_in_parts() {
     check(&db);
     // And after the power goes out.
     let mut rng = Rng(1);
-    let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+    let (data, log) = data.crash_both(&log, &mut rng);
     drop(db);
     check(&open(&data, &log));
 }
@@ -240,7 +240,7 @@ fn what_was_listed_survives_a_crash() {
             disk.fail_write_after(0);
             disk.fail_sync_after(0);
         }
-        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let (data, log) = data.crash_both(&log, &mut rng);
         drop(db);
         let db = open(&data, &log);
         let found: Names = list(&db, 1000).unwrap().into_iter().collect();

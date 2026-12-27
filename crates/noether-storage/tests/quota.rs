@@ -213,7 +213,7 @@ fn behaves_like_maps_with_limits() {
                     db = open(&data, &log);
                 }
                 _ => {
-                    (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+                    (data, log) = data.crash_both(&log, &mut rng);
                     drop(db);
                     db = open(&data, &log);
                 }
@@ -481,7 +481,7 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
             disk.fail_write_after(0);
             disk.fail_sync_after(0);
         }
-        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let (data, log) = data.crash_both(&log, &mut rng);
         drop(db);
         let db = open(&data, &log);
         // Compares the count with the pages.
