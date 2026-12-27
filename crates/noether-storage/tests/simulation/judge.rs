@@ -369,8 +369,7 @@ impl World<'_> {
     /// Continues with what is left after the power goes out now.
     fn lose_power(&mut self) {
         self.note_failures();
-        let rng = &mut self.rng;
-        let after = (self.disks.0.crash(rng), self.disks.1.crash(rng));
+        let after = self.disks.0.crash_both(&self.disks.1, &mut self.rng);
         after.0.continue_from(&self.disks.0);
         after.1.join(&after.0);
         self.replace_disks(after);

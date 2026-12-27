@@ -61,7 +61,7 @@ fn the_power_goes_out_for_both_disks_at_one_write() {
         assert!(files.0.sync().is_err() && read(&files.0, 1).is_err());
         assert!(one.list().is_err() && one.free_space().is_err());
         let mut rng = Rng(seed);
-        let after = (one.crash(&mut rng), other.crash(&mut rng));
+        let after = one.crash_both(&other, &mut rng);
         assert!(!after.0.is_off() && !after.1.is_off());
         let bytes = after.1.contents("a");
         // Each sector arrived whole or not at all.
