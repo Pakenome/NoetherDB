@@ -19,13 +19,14 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockError,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard, TryLockError,
 };
 use std::time::Duration;
 
 use noether_wal::{Dir, LogFile, Lsn, Wal};
 
+use crate::brake::Brake;
 use crate::error::{Error, Result, corrupt};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
 use crate::record;
@@ -126,12 +127,17 @@ pub(crate) struct Pager<D: Dir> {
 pub(crate) struct Health {
     failed: Mutex<Option<io::ErrorKind>>,
     has_failed: AtomicBool,
+    /// Lets go of the writes held back. Not there yet while the database opens.
+    pub brake: OnceLock<Arc<Brake>>,
 }
 
 impl Health {
     fn fail(&self, kind: io::ErrorKind) -> Error {
         let first = *lock(&self.failed).get_or_insert(kind);
         self.has_failed.store(true, Ordering::Release);
+        if let Some(brake) = self.brake.get() {
+            brake.close();
+        }
         Error::Failed(first)
     }
 

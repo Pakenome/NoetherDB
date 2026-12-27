@@ -71,14 +71,21 @@ impl Brake {
     }
 
     /// For a write that was just added to a log of this size.
-    pub fn hold(&self, size: u64) -> Option<Hold> {
-        let delay = delay(size, self.max_log_size, self.longest);
+    pub fn hold(&self, size: impl Fn() -> u64) -> Option<Hold> {
+        let delay = || delay(size(), self.max_log_size, self.longest);
+        // Far from the limit, writes do not need the lock.
+        if delay().is_zero() {
+            return None;
+        }
+        // Before the size, or a release between the two would be missed.
+        let releases = lock(&self.state).releases;
+        let delay = delay();
         if delay.is_zero() {
             return None;
         }
         Some(Hold {
             until: Instant::now() + delay,
-            releases: lock(&self.state).releases,
+            releases,
         })
     }
 
@@ -128,7 +135,8 @@ impl Brake {
         }
     }
 
-    /// Lets go of every write, now and from here on.
+    /// Lets go of every write, now and from here on. Also after a failure, when holding
+    /// them would not help anymore.
     pub fn close(&self) {
         lock(&self.state).closed = true;
         self.changed.notify_all();
@@ -195,5 +203,170 @@ mod tests {
         // The log can pass its limit by a few batches.
         assert_eq!(delay(MAX), longest);
         assert_eq!(delay(u64::MAX), longest);
+    }
+
+    #[test]
+    fn the_delay_is_right_at_every_limit() {
+        for max in [1 << 20, (1 << 20) + 3, 1 << 40, u64::MAX] {
+            for longest in [1, 100_000_000, 3_600_000_000_000].map(Duration::from_nanos) {
+                let first = start(max);
+                assert_eq!(delay(0, max, longest), Duration::ZERO);
+                assert_eq!(delay(first, max, longest), Duration::ZERO);
+                let mut last = Duration::ZERO;
+                for step in 0..=1000 {
+                    let now = delay(first + (max - first) / 1000 * step, max, longest);
+                    assert!(last <= now && now <= longest, "{max} {longest:?} {step}");
+                    last = now;
+                }
+                assert_eq!(delay(max, max, longest), longest);
+                assert_eq!(delay(u64::MAX, max, longest), longest);
+            }
+        }
+        // A quarter of the longest in the middle.
+        let middle = delay(7 << 27, 1 << 30, Duration::from_millis(100));
+        assert_eq!(middle, Duration::from_millis(25));
+    }
+
+    /// Everything given is called once, whatever releases it, and whenever.
+    #[test]
+    fn each_write_is_let_go_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const THREADS: usize = 4;
+        const EACH: usize = 2000;
+        for longest in [Duration::from_micros(200), Duration::from_secs(3600)] {
+            let brake = Brake::new(1 << 20, longest);
+            let calls: std::sync::Arc<Vec<_>> =
+                std::sync::Arc::new((0..THREADS * EACH).map(|_| AtomicUsize::new(0)).collect());
+            std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..THREADS)
+                    .map(|t| {
+                        let (brake, calls) = (&brake, &calls);
+                        scope.spawn(move || {
+                            for i in t * EACH..(t + 1) * EACH {
+                                let hold = brake.hold(|| (1 << 20) - i as u64).unwrap();
+                                let calls = std::sync::Arc::clone(calls);
+                                let done = move || {
+                                    calls[i].fetch_add(1, SeqCst);
+                                    // A quiet one, without a message.
+                                    if i.is_multiple_of(50) {
+                                        std::panic::resume_unwind(Box::new(()));
+                                    }
+                                };
+                                let _ = catch_unwind(AssertUnwindSafe(|| brake.then(hold, done)));
+                            }
+                        })
+                    })
+                    .collect();
+                scope.spawn(|| brake.run());
+                for _ in 0..200 {
+                    brake.release();
+                    std::thread::yield_now();
+                }
+                for writer in writers {
+                    writer.join().unwrap();
+                }
+                brake.close();
+            });
+            assert!(calls.iter().all(|n| n.load(SeqCst) == 1));
+            // Nothing is left behind, and nothing is held anymore.
+            assert!(lock(&brake.state).held.is_empty());
+            let hold = brake.hold(|| u64::MAX).unwrap();
+            assert!(brake.is_over(hold));
+            brake.wait(hold);
+        }
+    }
+
+    /// A checkpoint can end just after the size of the log is read.
+    #[test]
+    fn a_release_while_a_write_starts_to_be_held_is_not_missed() {
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let hold = brake.hold(|| {
+            brake.release();
+            1 << 20
+        });
+        assert!(brake.is_over(hold.unwrap()));
+        let hold = brake.hold(|| 1 << 20);
+        assert!(!brake.is_over(hold.unwrap()));
+    }
+
+    /// The thread is already waiting for a write when one that ends earlier comes.
+    #[test]
+    fn a_write_that_ends_first_does_not_wait_for_an_earlier_one() {
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let (tell, told) = std::sync::mpsc::channel();
+        let give = |name, after| {
+            let hold = Hold {
+                until: Instant::now() + after,
+                releases: 0,
+            };
+            let tell = tell.clone();
+            brake.then(hold, move || tell.send(name).unwrap());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| brake.run());
+            give("last", Duration::from_secs(3600));
+            std::thread::sleep(Duration::from_millis(50));
+            give("first", Duration::from_millis(50));
+            let patience = Duration::from_secs(30);
+            let first = told.recv_timeout(patience);
+            let early = told.try_recv();
+            brake.close();
+            assert_eq!(first, Ok("first"));
+            assert!(early.is_err());
+            assert_eq!(told.recv_timeout(patience), Ok("last"));
+        });
+    }
+
+    /// All of them are already over when the thread starts, so no time is involved.
+    #[test]
+    fn writes_are_let_go_in_the_order_of_their_ends() {
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let (tell, told) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        for (n, end) in [3, 1, 2].into_iter().enumerate() {
+            let tell = tell.clone();
+            let done = Box::new(move || tell.send(end).unwrap());
+            let key = (now + Duration::from_nanos(end), n as u64);
+            lock(&brake.state).held.insert(key, done);
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| brake.run());
+            let order = [(); 3].map(|()| told.recv_timeout(Duration::from_secs(30)));
+            brake.close();
+            assert_eq!(order, [Ok(1), Ok(2), Ok(3)]);
+        });
+    }
+
+    /// A release is only for what came before it, and only when the log is small again.
+    #[test]
+    fn writes_are_held_again_after_a_release() {
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let (tell, told) = std::sync::mpsc::channel();
+        let until = Instant::now() + Duration::from_secs(3600);
+        std::thread::scope(|scope| {
+            scope.spawn(|| brake.run());
+            let mut results = Vec::new();
+            for round in 0..3 {
+                let releases = lock(&brake.state).releases;
+                // Two that end at the same time are still two.
+                for n in 0..2 {
+                    let tell = tell.clone();
+                    let done = move || tell.send((round, n)).unwrap();
+                    brake.then(Hold { until, releases }, done);
+                }
+                brake.check(start(1 << 20) + 1);
+                std::thread::sleep(Duration::from_millis(50));
+                let early = told.try_recv().is_ok();
+                brake.check(start(1 << 20));
+                let patience = Duration::from_secs(10);
+                let answers = [0, 1].map(|_| told.recv_timeout(patience));
+                results.push((early, answers));
+            }
+            brake.close();
+            for (round, (early, answers)) in results.into_iter().enumerate() {
+                assert!(!early, "round {round}");
+                assert_eq!(answers, [Ok((round, 0)), Ok((round, 1))]);
+            }
+        });
     }
 }

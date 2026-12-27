@@ -143,11 +143,8 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
     /// Blocks until the result is durable and not held back.
     pub fn wait(self) -> Result<T> {
         let Core { pager, brake, .. } = self.core;
-        if let Err(e) = pager.wal.wait_durable(Lsn(self.lsn)) {
-            let e = pager.health.note(e.into());
-            brake.release();
-            return Err(e);
-        }
+        let durable = pager.wal.wait_durable(Lsn(self.lsn));
+        durable.map_err(|e| pager.health.note(e.into()))?;
         if let Some(hold) = self.hold {
             brake.wait(hold);
         }
@@ -171,12 +168,8 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
         wal.on_durable(Lsn(self.lsn), move |durable| match (durable, hold) {
             (Ok(()), Some(hold)) => brake.then(hold, move || done(Ok(value))),
             (Ok(()), None) => done(Ok(value)),
-            (Err(e), _) => {
-                // Before anyone hears of the failure, the database is already stopped.
-                let e = health.note(e.into());
-                brake.release();
-                done(Err(e));
-            }
+            // Before anyone hears of the failure, the database is already stopped.
+            (Err(e), _) => done(Err(health.note(e.into()))),
         });
     }
 
@@ -253,6 +246,9 @@ impl<D: Dir> Db<D> {
         }
         pager.set_reserve(options.reserve);
 
+        let brake = Arc::new(Brake::new(options.max_log_size, options.max_write_delay));
+        // The first time, so it is always set.
+        let _ = pager.health.brake.set(Arc::clone(&brake));
         let core = Arc::new(Core {
             pager,
             allocator: Allocator::default(),
@@ -264,7 +260,7 @@ impl<D: Dir> Db<D> {
             creation: Mutex::new(()),
             signal: Mutex::new(Signal::default()),
             changed: Condvar::new(),
-            brake: Arc::new(Brake::new(options.max_log_size, options.max_write_delay)),
+            brake,
             max_log_size: options.max_log_size,
             reserve: options.reserve,
         });
@@ -506,7 +502,7 @@ impl<D: Dir> Core<D> {
             core: self,
             value: (),
             lsn,
-            hold: self.brake.hold(self.pager.wal.disk_size()),
+            hold: self.brake.hold(|| self.pager.wal.disk_size()),
         }
     }
 

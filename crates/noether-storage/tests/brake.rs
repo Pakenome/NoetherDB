@@ -7,7 +7,7 @@
 mod common;
 
 use std::ops::Bound;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -69,8 +69,14 @@ struct Braked {
 }
 
 fn braked() -> Braked {
+    braked_with(4096)
+}
+
+fn braked_with(cache_pages: usize) -> Braked {
     let (data, log) = <(Disk, Disk)>::default();
-    let db = open(&data, &log, HOUR);
+    let mut options = options(HOUR);
+    options.cache_pages = cache_pages;
+    let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
     db.create_namespace(b"a").unwrap();
     data.hold_syncs();
     let mut held = Vec::new();
@@ -243,4 +249,111 @@ fn the_delay_cannot_be_turned_off_or_endless() {
         let result = Db::open_in(Disk::default(), Disk::default(), options(delay));
         assert!(matches!(result, Err(Error::InvalidOption(_))));
     }
+}
+
+/// The page that has to leave the cache cannot be written, so the database stops,
+/// while the checkpoint is still waiting for the disk.
+#[test]
+fn a_failure_outside_the_checkpoint_releases_the_writes() {
+    let Braked { data, db, held, .. } = braked_with(256);
+    data.fail_write_after(0);
+    let mut failed = false;
+    for key in 0..10u16 {
+        let space = db.namespace(b"a").map(|space| space.unwrap());
+        let put = space.and_then(|space| space.start_put(&key.to_be_bytes(), &[1; VALUE]));
+        match put {
+            Ok(put) => put.then(drop),
+            Err(Error::Failed(_)) => failed = true,
+            Err(e) => panic!("{e}"),
+        }
+        if failed {
+            break;
+        }
+    }
+    // Before any assertion, as the database only ends once the disk works again.
+    let released = held
+        .iter()
+        .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
+    data.release_syncs();
+    assert!(failed, "the disk did not fail");
+    assert!(released, "a write was still held back");
+}
+
+/// Threads write while the disk stops working at any moment. Each write is answered
+/// once, and what was confirmed is there after a power cut.
+#[test]
+fn every_write_has_one_true_answer_whenever_the_disk_fails() {
+    const THREADS: u16 = 6;
+    let mut failures = 0;
+    for round in 0..40u64 {
+        let (data, log) = <(Disk, Disk)>::default();
+        let mut options = options(Duration::from_millis(1 + round % 4 * 10));
+        options.max_log_size = 1 << 20;
+        options.cache_pages = 512;
+        let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+        db.create_namespace(b"a").unwrap();
+        let which = if round % 2 == 0 { &data } else { &log };
+        let mut rng = Rng(round);
+        match round % 3 {
+            0 => which.fail_sync_after(rng.below(12)),
+            1 => which.fail_write_after(rng.below(300)),
+            _ => {}
+        }
+        let answers: Vec<Vec<(u16, u32, Result<()>)>> = thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let db = &db;
+                    scope.spawn(move || {
+                        let (tell, told) = channel();
+                        let mut started = 0;
+                        for n in 1..=80u32 {
+                            // Several on the same key are on their way together.
+                            let key = t * 4 + (n % 3) as u16;
+                            let value = n.to_le_bytes().repeat(2000);
+                            let space = match db.namespace(b"a") {
+                                Ok(space) => space.unwrap(),
+                                Err(_) => break,
+                            };
+                            let put = space.start_put(&key.to_be_bytes(), &value);
+                            let Ok(put) = put else { break };
+                            started += 1;
+                            let tell = tell.clone();
+                            if n % 5 == 0 {
+                                tell.send((key, n, put.wait())).unwrap();
+                            } else {
+                                put.then(move |r| tell.send((key, n, r)).unwrap());
+                            }
+                        }
+                        drop(tell);
+                        let answers: Vec<_> =
+                            std::iter::from_fn(|| match told.recv_timeout(PATIENCE) {
+                                Ok(answer) => Some(answer),
+                                Err(RecvTimeoutError::Disconnected) => None,
+                                Err(RecvTimeoutError::Timeout) => panic!("never told"),
+                            })
+                            .collect();
+                        assert_eq!(answers.len(), started, "round {round}");
+                        answers
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        failures += usize::from(answers.iter().flatten().any(|(_, _, r)| r.is_err()));
+        drop(db);
+        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let db = open(&data, &log, HOUR);
+        for (key, n, _) in answers.iter().flatten().filter(|(_, _, r)| r.is_ok()) {
+            let value = space(&db).get(&key.to_be_bytes()).unwrap();
+            let value = value.unwrap_or_else(|| panic!("round {round}: lost {key}"));
+            let (parts, _) = value.as_chunks::<4>();
+            assert!(parts.iter().all(|part| *part == parts[0]));
+            // Later ones replace it, and never the other way around.
+            assert!(
+                u32::from_le_bytes(parts[0]) >= *n,
+                "round {round}: key {key}"
+            );
+        }
+    }
+    assert!(failures > 3, "{failures}");
 }

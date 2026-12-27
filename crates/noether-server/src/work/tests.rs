@@ -629,3 +629,57 @@ fn clients_that_leave_take_nothing_with_them() {
     server.stop(true).join().unwrap().close().unwrap();
     check_writes(&server);
 }
+
+/// Writes held back are only answers that are late: a client that leaves gives its
+/// places back once they end, and a stop that cannot wait does not lose the writes.
+#[test]
+fn leaving_or_stopping_with_writes_held_back() {
+    let (data, log) = <(Memory, Memory)>::default();
+    let mut options = Options::default();
+    options.cache_pages = 4096;
+    options.max_log_size = 4 << 20;
+    options.max_write_delay = Duration::from_secs(60 * 60);
+    let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+    let settings = Settings {
+        memory: 3 * MAX_VALUE_ANSWER + 4000,
+        ..Settings::default()
+    };
+    let mut server = start_with(settings, data, log, db);
+    server.data.0.gate.set(true, false);
+    {
+        let db = Arc::clone(server.db.as_ref().unwrap());
+        let app = db.namespace(b"app").unwrap().unwrap();
+        // Until a durable write is held back.
+        loop {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+            let probe = app.start_delete(b"nothing").unwrap();
+            if probe.is_durable() && !probe.is_ready() {
+                break;
+            }
+        }
+    }
+    for client in 0..5 {
+        let first = client * 4 + 1;
+        let mut writer = server.connect();
+        writer.send_puts(first..=first + 3);
+        server.wait_until_applied(first..=first + 3);
+    }
+    // They were not answered, but all others still work.
+    let mut reader = server.connect();
+    reader.send_get(1, b"app", &1u64.to_be_bytes());
+    reader.expect_all(1..=1, &Response::Value(b"new"));
+    let mut writer = server.connect();
+    writer.send_puts(21..=24);
+    server.wait_until_applied(21..=24);
+    writer.expect_silence();
+    let stopping = server.stop(false);
+    writer.expect_end();
+    server.data.0.gate.set(false, false);
+    stopping.join().unwrap().close().unwrap();
+    let db = open(&server.data, &server.log);
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for id in 1..=24u64 {
+        assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
+    }
+}

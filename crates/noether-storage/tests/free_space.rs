@@ -201,7 +201,8 @@ fn is_full(result: Result<(), Error>) -> bool {
 /// it.
 #[test]
 fn writes_that_end_during_a_question_are_counted() {
-    within(60, || {
+    // Takes most of a minute even alone.
+    within(300, || {
         for delay in [0, 5, 20] {
             let dir = Slow::default();
             let db = open(&dir).unwrap();
