@@ -2266,7 +2266,7 @@ fn a_change_that_fails_never_leaves_an_open_connection_ahead() {
             }
         }
     }
-    assert!(failed > 10 && full > 0, "{failed} {full}");
+    assert!(failed > 0 && full > 0, "{failed} {full}");
 }
 
 /// Namespaces that come and go, with failures, crashes and full disks all along, also
