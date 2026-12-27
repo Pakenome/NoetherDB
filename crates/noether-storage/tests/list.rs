@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -188,17 +188,26 @@ fn what_was_listed_survives_a_crash() {
         for i in 0..20 {
             db.create_namespace(&name(i)).unwrap();
         }
+        // Before any failure: with none at all, every name would seem to be removed.
+        let first = list(&db, 7).unwrap();
         let after = rng.below(40);
         match rng.coin() {
             true => log.fail_write_after(after),
             false => log.fail_sync_after(after),
         }
         // Each thread has its own names, so nobody else can change them again.
+        // In half of the rounds, each change waits for a list that started after the one
+        // before it. Otherwise a slow computer could list nothing between the changes.
+        let (lists, stopped) = (AtomicUsize::new(0), AtomicBool::new(seed % 2 == 1));
         let last = thread::scope(|scope| {
             let changes = [0u16, 10].map(|first| {
-                let db = &db;
+                let (db, lists, stopped) = (&db, &lists, &stopped);
                 scope.spawn(move || {
                     for i in (first..first + 10).chain([first]) {
+                        let before = lists.load(SeqCst);
+                        while lists.load(SeqCst) < before + 2 && !stopped.load(SeqCst) {
+                            thread::yield_now();
+                        }
                         if db.remove_namespace(&name(i)).is_err()
                             || db.create_namespace(&name(100 + i)).is_err()
                         {
@@ -207,13 +216,15 @@ fn what_was_listed_survives_a_crash() {
                     }
                 })
             });
-            let mut last = Vec::new();
+            let mut last = first;
             while let Ok(names) = list(&db, 7) {
                 last = names;
+                lists.fetch_add(1, SeqCst);
                 if changes.iter().all(|thread| thread.is_finished()) {
                     break;
                 }
             }
+            stopped.store(true, SeqCst);
             last
         });
         for disk in [&log, &data] {
