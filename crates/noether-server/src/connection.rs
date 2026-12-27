@@ -216,7 +216,13 @@ async fn log_in(
             continue;
         }
         let begin = Instant::now();
-        match logins.attempt(frame, ip).await {
+        let attempt = tokio::select! {
+            attempt = logins.attempt(frame, ip) => attempt,
+            // A password already being checked still counts. One that waits was not
+            // checked, so whoever comes back finds the same wait.
+            () = client_left(input) => return false,
+        };
+        match attempt {
             Ok(()) => {
                 reply(id).send(&Response::Done);
                 return true;
@@ -231,6 +237,15 @@ async fn log_in(
                 };
             }
         }
+    }
+}
+
+/// Ends when the client closes the connection, or only its side of it. If the client
+/// sent more after the login, that can no longer be seen, and this never ends.
+async fn client_left(input: &mut OwnedReadHalf) {
+    // Takes nothing from what is still to be read.
+    if let Ok(1..) = input.peek(&mut [0]).await {
+        std::future::pending().await
     }
 }
 

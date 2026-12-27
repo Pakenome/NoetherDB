@@ -882,3 +882,52 @@ fn a_busy_answer_after_a_wait_leaves_time_to_try_again() {
     }
     assert!(busy > 0);
 }
+
+/// Leaving gives back the place of the connection at once, but not another attempt.
+#[test]
+fn leaving_during_the_wait_frees_the_place_but_keeps_the_wait() {
+    let mut settings = Settings::default();
+    settings.connections_per_ip = 4;
+    let server = start(settings);
+    let mut client = server.connect();
+    let mut last = Instant::now();
+    for _ in 0..8 {
+        last = Instant::now();
+        client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
+    }
+    let wait = Duration::from_secs(8);
+    // Together with the first one, they take every place.
+    let mut leaving: Vec<_> = (0..3).map(|_| server.connect()).collect();
+    for other in &mut leaving {
+        other.ask(get(), error(ErrorCode::LoginRequired));
+        other.send(1, login(USER, WRONG));
+    }
+    server.connect().expect_end();
+    client.send(1, login(USER, WRONG));
+    drop(leaving);
+
+    let mut request = Vec::new();
+    get().encode(1, &mut request).unwrap();
+    let mut back = loop {
+        let mut back = server.connect();
+        // It fails if there was no place yet.
+        if back.0.write_all(&request).is_ok() && back.0.read_exact(&mut [0; LEN]).is_ok() {
+            break back;
+        }
+        assert!(last.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(20));
+    };
+    // Long before the end of the wait, which would free the places anyway.
+    assert!(last.elapsed() < wait, "{:?}", last.elapsed());
+
+    // What is left of the answer read above.
+    back.0.read_exact(&mut [0; 11]).unwrap();
+    back.send(1, login(USER, WRONG));
+    let results = [outcome(&mut back), outcome(&mut client)];
+    assert!(last.elapsed() >= wait);
+    // Only one of them was checked.
+    let failed = results
+        .iter()
+        .filter(|r| **r == Err(ErrorCode::LoginFailed));
+    assert_eq!(failed.count(), 1, "{results:?}");
+}
