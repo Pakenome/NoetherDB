@@ -175,3 +175,66 @@ fn does_not_tell_what_is_not_durable() {
         });
     }
 }
+
+/// What is listed survives a crash right after, with names created and removed by
+/// others, at any moment.
+#[test]
+fn what_was_listed_survives_a_crash() {
+    let mut seen = 0;
+    for seed in 0..40 {
+        let mut rng = Rng(seed);
+        let (data, log) = <(Disk, Disk)>::default();
+        let db = open(&data, &log);
+        for i in 0..20 {
+            db.create_namespace(&name(i)).unwrap();
+        }
+        let after = rng.below(40);
+        match rng.coin() {
+            true => log.fail_write_after(after),
+            false => log.fail_sync_after(after),
+        }
+        // Each thread has its own names, so nobody else can change them again.
+        let last = thread::scope(|scope| {
+            let changes = [0u16, 10].map(|first| {
+                let db = &db;
+                scope.spawn(move || {
+                    for i in (first..first + 10).chain([first]) {
+                        if db.remove_namespace(&name(i)).is_err()
+                            || db.create_namespace(&name(100 + i)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                })
+            });
+            let mut last = Vec::new();
+            while let Ok(names) = list(&db, 7) {
+                last = names;
+                if changes.iter().all(|thread| thread.is_finished()) {
+                    break;
+                }
+            }
+            last
+        });
+        for disk in [&log, &data] {
+            disk.fail_write_after(0);
+            disk.fail_sync_after(0);
+        }
+        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        drop(db);
+        let db = open(&data, &log);
+        let found: Names = list(&db, 1000).unwrap().into_iter().collect();
+        for i in 0..20 {
+            let (old, new) = (name(i), name(100 + i));
+            // Removed, and then created. Neither goes back.
+            if !last.contains(&old) {
+                assert!(!found.contains(&old), "seed {seed}: {i} came back");
+                seen += 1;
+            }
+            if last.contains(&new) {
+                assert!(found.contains(&new), "seed {seed}: {i} was lost");
+            }
+        }
+    }
+    assert!(seen > 20, "{seen}");
+}
