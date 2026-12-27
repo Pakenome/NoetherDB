@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -264,6 +265,24 @@ fn damaged_changes_stop_the_start_and_are_not_shown() {
     }
 }
 
+/// Every start is refused, and not only the one right after the loss.
+#[test]
+fn losing_the_last_revoke_stops_the_start() {
+    let (folder, db) = database();
+    create_user(&db, USER, PASSWORD).unwrap();
+    grant(&db, USER, b"app", BOTH).unwrap();
+    revoke(&db, USER, b"app", BOTH).unwrap();
+    let changes = db.namespace(CHANGES).unwrap().unwrap();
+    changes.delete(&2_u64.to_be_bytes()).unwrap();
+    db.close().unwrap();
+    for _ in 0..2 {
+        let shown = run_program(&["--port", "0"], &folder.0).err();
+        assert!(shown.expect("it started").contains("change of access"));
+        let (success, shown) = run(&["list-users"], &folder.0);
+        assert!(!success && shown.contains("change of access"), "{shown}");
+    }
+}
+
 /// Runs a command, and returns what it wrote and whether it worked.
 fn run(args: &[&str], dir: &Path) -> (bool, String) {
     let output = program(args, dir).output().unwrap();
@@ -440,10 +459,14 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
 /// Databases from before permissions have a user and no record of any change.
 #[test]
 fn a_user_from_before_permissions_logs_in_and_can_be_given_access() {
+    let (_newer, with_permissions) = database();
+    create_user(&with_permissions, USER, PASSWORD).unwrap();
+    let users = with_permissions.namespace(INTERNAL).unwrap().unwrap();
+    let record = users.get(USER.as_bytes()).unwrap().unwrap();
+    drop(with_permissions);
     let (folder, db) = database();
-    create_user(&db, USER, PASSWORD).unwrap();
-    let changes = db.namespace(CHANGES).unwrap().unwrap();
-    changes.delete(&0_u64.to_be_bytes()).unwrap();
+    let users = db.create_namespace(INTERNAL).unwrap();
+    users.put(USER.as_bytes(), &record).unwrap();
     db.close().unwrap();
     let dir = &folder.0;
     let listed = works(&["list-users"], dir);
@@ -484,4 +507,148 @@ fn a_command_that_is_interrupted_leaves_access_and_record_together() {
         assert_eq!(listed.contains("read and write"), has_write, "{changes}");
         assert!(listed.contains("\"app\": read"), "{listed}");
     }
+}
+
+/// Every key and value of the namespaces for data.
+fn dump(db: &Db) -> BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for name in [&b"app"[..], b"two"] {
+        let namespace = db.namespace(name).unwrap().unwrap();
+        let scan = namespace.range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX);
+        for (key, value) in scan.unwrap().items {
+            all.insert((name.to_vec(), key), value);
+        }
+    }
+    all
+}
+
+/// Random access that changes between starts, with several connections for each user
+/// at the same time. Each answer and the final contents are the ones of a simple model.
+#[test]
+fn many_users_and_connections_match_a_simple_model() {
+    const USERS: [&str; 3] = ["ana", "bia", "eva"];
+    const SPACES: [&[u8]; 4] = [b"app", b"two", b"missing", CHANGES];
+    let (mut folder, mut db) = database();
+    for user in USERS {
+        create_user(&db, user, PASSWORD).unwrap();
+    }
+    let mut random = 1_u64;
+    let mut below = move |n: u64| {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (random >> 33) % n
+    };
+    let mut rights = [[Rights::default(); 2]; 3];
+    let mut expected = dump(&db);
+    let (mut refused, mut accepted) = (0, 0);
+    for round in 0..5_u8 {
+        for _ in 0..6 {
+            let (user, space) = (below(3) as usize, below(2) as usize);
+            let (read, write) = (below(2) == 0, below(2) == 0);
+            let had = &mut rights[user][space];
+            if below(3) > 0 {
+                grant(&db, USERS[user], SPACES[space], Rights { read, write }).unwrap();
+                (had.read, had.write) = (had.read || read, had.write || write);
+            } else {
+                revoke(&db, USERS[user], SPACES[space], Rights { read, write }).unwrap();
+                (had.read, had.write) = (had.read && !read, had.write && !write);
+            }
+        }
+        let server = serve(db, folder, Settings::default(), true);
+        thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for connection in 0..6_u8 {
+                let user = usize::from(connection % 3);
+                let plan: Vec<_> = (0..200)
+                    .map(|_| (below(4) as usize, below(4) as u8, below(20) as u8))
+                    .collect();
+                let (server, rights) = (&server, &rights);
+                threads.push(scope.spawn(move || {
+                    let mut client = connect(server, USERS[user]);
+                    let mut mine = BTreeMap::new();
+                    let mut counts = (0, 0);
+                    for (batch, plan) in plan.chunks(20).enumerate() {
+                        let mut waiting = BTreeMap::new();
+                        for (n, &(space, kind, key)) in plan.iter().enumerate() {
+                            // Different keys in a batch, as it is answered in any order.
+                            let key = [round, connection, key, n as u8];
+                            let value = [batch as u8, n as u8];
+                            let namespace = SPACES[space];
+                            let had = rights[user].get(space).copied().unwrap_or_default();
+                            let place = (space, key);
+                            let request = match kind {
+                                0 => Request::Get {
+                                    namespace,
+                                    key: &key,
+                                },
+                                1 => Request::Scan {
+                                    namespace,
+                                    start: Bound::Included(&key),
+                                    end: Bound::Included(&key),
+                                    limit: 5,
+                                },
+                                2 => Request::Delete {
+                                    namespace,
+                                    key: &key,
+                                },
+                                _ => Request::Put {
+                                    namespace,
+                                    key: &key,
+                                    value: &value,
+                                },
+                            };
+                            let id = (batch * 100 + n + 1) as u64;
+                            client.send(id, request);
+                            let allowed = if kind < 2 { had.read } else { had.write };
+                            waiting.insert(id, (allowed, kind, place, mine.get(&place).copied()));
+                            if allowed && kind == 2 {
+                                mine.remove(&place);
+                            } else if allowed && kind == 3 {
+                                mine.insert(place, value);
+                            }
+                        }
+                        while !waiting.is_empty() {
+                            let frame = client.frame();
+                            let (id, response) = Response::decode(&frame).unwrap();
+                            let (allowed, kind, (_, key), old) =
+                                waiting.remove(&id).expect("answered twice");
+                            let expected = match (allowed, kind, &old) {
+                                (false, ..) => denied(),
+                                (_, 0, None) => Response::NotFound,
+                                (_, 0, Some(old)) => Response::Value(old),
+                                (_, 1, old) => Response::Items {
+                                    items: old.iter().map(|old| (&key[..], &old[..])).collect(),
+                                    more: false,
+                                },
+                                _ => Response::Done,
+                            };
+                            assert_eq!(response, expected);
+                            match allowed {
+                                true => counts.1 += 1,
+                                false => counts.0 += 1,
+                            }
+                        }
+                    }
+                    (mine, counts)
+                }));
+            }
+            for thread in threads {
+                let (mine, counts) = thread.join().unwrap();
+                refused += counts.0;
+                accepted += counts.1;
+                for ((space, key), value) in mine {
+                    let place = (SPACES[space].to_vec(), key.to_vec());
+                    expected.insert(place, value.to_vec());
+                }
+            }
+        });
+        folder = server.stop();
+        db = folder.open();
+        // Nothing that was refused is here, and nothing that was accepted is missing.
+        assert_eq!(dump(&db), expected, "round {round}");
+        assert!(db.namespace(b"missing").unwrap().is_none());
+    }
+    db.close().unwrap();
+    assert!(refused > 500 && accepted > 500, "{refused} {accepted}");
 }

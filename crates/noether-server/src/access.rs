@@ -3,13 +3,16 @@
 //! Only the changes are stored, and never the result of them: what each user can do
 //! comes from reading every change in order. So a change and its record are the same
 //! write, and a crash cannot leave one without the other.
+//!
+//! Each change has its own number, and how many there are is stored apart, after each
+//! one. So a change that was lost, copied or moved is noticed, even the last one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use noether_storage::{Db, Dir, MAX_NAME};
+use noether_storage::{Db, Dir, Error, MAX_NAME};
 
 use crate::users::{
     UserError, create_internal, for_each, is_internal, is_valid_name, user_exists, user_names,
@@ -18,6 +21,10 @@ use crate::users::{
 /// Key: number of the change, from zero, in big-endian order. Value: see
 /// [`Change::encode`].
 pub(crate) const CHANGES: &[u8] = b"\0access";
+/// Has only [`COUNT_KEY`], with how many changes there are (8 bytes, little-endian). It
+/// starts at zero, before the first change, and is updated after each one.
+pub(crate) const COUNT: &[u8] = b"\0access-count";
+pub(crate) const COUNT_KEY: &[u8] = b"changes";
 /// Version of the format of each change.
 const RECORD: u8 = 1;
 
@@ -148,10 +155,11 @@ impl Change {
         }
     }
 
-    /// Version, action, rights, seconds since 1970 (8 bytes, little-endian), who made
-    /// it and whose access changed (each after its length in one byte), and the
-    /// namespace. Whoever ran a command on this computer is an empty name.
-    fn encode(&self) -> Vec<u8> {
+    /// Version, action, rights, number of the change and seconds since 1970 (8 bytes
+    /// each, little-endian), who made it and whose access changed (each after its length
+    /// in one byte), and the namespace. Whoever ran a command on this computer is an
+    /// empty name.
+    fn encode(&self, number: u64) -> Vec<u8> {
         let none = Rights::default();
         let (action, rights, namespace) = match &self.action {
             Action::Grant(namespace, rights) => (GRANT, *rights, &namespace[..]),
@@ -160,6 +168,7 @@ impl Change {
         };
         let since = self.when.duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut record = vec![RECORD, action, rights.bits()];
+        record.extend(number.to_le_bytes());
         record.extend(since.as_secs().to_le_bytes());
         for name in [self.by.as_deref().unwrap_or_default(), &self.user] {
             // The names were checked, and are much shorter than this.
@@ -170,9 +179,10 @@ impl Change {
         record
     }
 
-    /// Accepts only what [`Change::encode`] writes.
-    fn decode(record: &[u8]) -> Option<Self> {
+    /// Accepts only what [`Change::encode`] writes for this number.
+    fn decode(number: u64, record: &[u8]) -> Option<Self> {
         let ([version, action, rights], rest) = record.split_first_chunk()?;
+        let (own_number, rest) = rest.split_first_chunk()?;
         let (seconds, rest) = rest.split_first_chunk()?;
         let (by, rest) = split_name(rest)?;
         let (user, namespace) = split_name(rest)?;
@@ -188,7 +198,7 @@ impl Change {
             }
             _ => return None,
         };
-        if *version != RECORD || !is_valid_name(user) {
+        if *version != RECORD || u64::from_le_bytes(*own_number) != number || !is_valid_name(user) {
             return None;
         }
         let seconds = Duration::from_secs(u64::from_le_bytes(*seconds));
@@ -216,15 +226,34 @@ fn split_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
 pub(crate) struct Permissions {
     grants: HashMap<String, Grants>,
     administrator: Option<String>,
-    /// Number of the next change.
+    /// Number of the next change, which is also how many there are.
     next: u64,
+    /// The stored count. `None` before the first change.
+    counted: Option<u64>,
 }
 
 impl Permissions {
     pub(crate) fn load<D: Dir>(db: &Db<D>) -> Result<Self, UserError> {
         let mut permissions = Permissions::default();
-        read_changes(db, |change| permissions.apply(change))?;
+        permissions.counted = read_changes(db, |change| permissions.apply(change))?;
+        if permissions.counted.is_some() {
+            match permissions.count(db) {
+                // The access can still be read. The next change tries again, and is
+                // refused if this does not work.
+                Err(UserError::Storage(Error::DiskFull)) => {}
+                result => result?,
+            }
+        }
         Ok(permissions)
+    }
+
+    /// Stores how many changes there are, if that is not what is stored.
+    fn count<D: Dir>(&mut self, db: &Db<D>) -> Result<(), UserError> {
+        if self.counted != Some(self.next) {
+            create_internal(db, COUNT)?.put(COUNT_KEY, &self.next.to_le_bytes())?;
+            self.counted = Some(self.next);
+        }
+        Ok(())
     }
 
     fn apply(&mut self, change: Change) {
@@ -263,10 +292,12 @@ impl Permissions {
     }
 
     fn record<D: Dir>(&mut self, db: &Db<D>, change: Change) -> Result<(), UserError> {
+        // The count is never more than one change behind, even after many crashes.
+        self.count(db)?;
         let changes = create_internal(db, CHANGES)?;
-        changes.put(&self.next.to_be_bytes(), &change.encode())?;
+        changes.put(&self.next.to_be_bytes(), &change.encode(self.next))?;
         self.apply(change);
-        Ok(())
+        self.count(db)
     }
 
     /// Remembers who is the server administrator, before there are other users and
@@ -288,23 +319,48 @@ impl Permissions {
 }
 
 /// Reads every change, in order. One that is damaged, or missing in the middle, is an
-/// error, because it could be the one that took an access away. Nothing shows that the
-/// last ones are missing.
-fn read_changes<D: Dir>(db: &Db<D>, mut each: impl FnMut(Change)) -> Result<(), UserError> {
+/// error, because it could be the one that took an access away. So is a count that does
+/// not match. Returns the count, or `None` if there was never a change.
+fn read_changes<D: Dir>(
+    db: &Db<D>,
+    mut each: impl FnMut(Change),
+) -> Result<Option<u64>, UserError> {
     let mut next = 0_u64;
     for_each(db, CHANGES, |key, record| {
-        let change = Change::decode(record).filter(|_| key == next.to_be_bytes());
+        let change = Change::decode(next, record).filter(|_| key == next.to_be_bytes());
         each(change.ok_or(UserError::UnreadableAccess)?);
         next += 1;
         Ok(())
-    })
+    })?;
+    let count = match db.namespace(COUNT)? {
+        Some(count) => count.get(COUNT_KEY)?,
+        None => None,
+    };
+    let counted = match count {
+        Some(count) => {
+            let count = count.try_into().map_err(|_| UserError::UnreadableAccess)?;
+            Some(u64::from_le_bytes(count))
+        }
+        None => None,
+    };
+    let matches = match counted {
+        // One more is a crash between the change and its count. More than that is not.
+        Some(counted) => matches!(next.checked_sub(counted), Some(0 | 1)),
+        // It is there before the first change, so not even a crash explains this.
+        None => next == 0,
+    };
+    match matches {
+        true => Ok(counted),
+        false => Err(UserError::UnreadableAccess),
+    }
 }
 
 /// Lets a user do more in a namespace. Returns whether anything changed: rights that
 /// the user already had are not recorded again.
 ///
-/// It returns only after the change is durable. A server sees it when it starts. Two
-/// threads must not change users or access at the same time.
+/// It returns only after the change is durable. A server sees it when it starts. After
+/// an error of the storage, the change may have been made or not. Two threads must not
+/// change users or access at the same time.
 pub fn grant<D: Dir>(
     db: &Db<D>,
     user: &str,

@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::Settings;
+use crate::access::{Access, Rights};
 use crate::connection::{Shared, serve};
 use crate::login::Logins;
 use crate::protocol::{LEN, MAX_FRAME, MAX_VALUE_ANSWER, frame_len};
@@ -154,6 +155,10 @@ fn open(data: &Memory, log: &Memory) -> Db<Memory> {
 
 /// Each namespace has its own tree, so a change in `app` does not hold back `other`.
 fn start(settings: Settings) -> Running {
+    start_as(settings, Users::one("ana", "x"))
+}
+
+fn start_as(settings: Settings, users: Users) -> Running {
     let (data, log) = <(Memory, Memory)>::default();
     let db = open(&data, &log);
     for name in [&b"app"[..], b"other"] {
@@ -161,7 +166,6 @@ fn start(settings: Settings) -> Running {
         space.put(b"old", b"1").unwrap();
     }
     let workers = Workers::start(db, THREADS, settings.queue).unwrap();
-    let users = Users::one("ana", "x");
     let (stopping, stopped) = watch::channel(false);
     let shared = Arc::new(Shared {
         jobs: workers.queue(),
@@ -565,4 +569,55 @@ fn clients_that_leave_take_nothing_with_them() {
     drop(client);
     server.stop(true).join().unwrap().close().unwrap();
     check_writes(&server);
+}
+
+/// What is refused is told at once, even with the disk stopped, and leaves nothing
+/// behind. What is allowed still waits for it.
+#[test]
+fn refusals_do_not_wait_for_the_disk() {
+    let write = Rights {
+        read: false,
+        write: true,
+    };
+    let access = Access::Only(Arc::new([(b"app".to_vec(), write)].into()));
+    let users = Users::one("ana", "x").with_access("ana", access);
+    let mut server = start_as(Settings::default(), users);
+    let mut client = server.connect();
+    server.hold();
+    client.send_puts(1..=WRITES);
+    server.wait_until_applied(1..=WRITES);
+    let denied = Response::Error(ErrorCode::NoAccess);
+    for id in 100..200 {
+        // One at a time, as the writes hold most places of the connection.
+        let (namespace, key, value) = (&b"other"[..], &b"old"[..], &b"stolen"[..]);
+        match id % 4 {
+            0 => client.send_get(id, b"app", &1u64.to_be_bytes()),
+            1 => client.send_get(id, namespace, key),
+            2 => client.send(id, Request::Delete { namespace, key }),
+            _ => client.send(
+                id,
+                Request::Put {
+                    namespace,
+                    key,
+                    value,
+                },
+            ),
+        }
+        client.expect_all(id..=id, &denied);
+    }
+    client.expect_silence();
+    server.release(false);
+    client.expect_all(1..=WRITES, &Response::Done);
+    // When the disk fails, a refusal is still a refusal.
+    server.release(true);
+    client.send_puts(300..=300);
+    client.expect_all(300..=300, &INTERNAL);
+    client.send_get(301, b"other", b"old");
+    client.expect_all(301..=301, &denied);
+    drop(client);
+    let _ = server.stop(true).join().unwrap().close();
+    server.release(false);
+    let db = open(&server.data, &server.log);
+    let other = db.namespace(b"other").unwrap().unwrap();
+    assert_eq!(other.get(b"old").unwrap().as_deref(), Some(&b"1"[..]));
 }

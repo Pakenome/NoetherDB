@@ -241,6 +241,13 @@ impl Users {
         Users { users, nobody }
     }
 
+    /// Changes what a user can do.
+    #[cfg(test)]
+    pub(crate) fn with_access(mut self, user: &str, access: Access) -> Self {
+        self.users.get_mut(user).unwrap().access = access;
+        self
+    }
+
     /// One user, who can reach everything.
     #[cfg(test)]
     pub(crate) fn one(user: &str, password: &str) -> Self {
