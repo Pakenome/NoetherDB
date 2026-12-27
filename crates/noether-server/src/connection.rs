@@ -215,6 +215,7 @@ async fn log_in(
             }
             continue;
         }
+        let begin = Instant::now();
         match logins.attempt(frame, ip).await {
             Ok(()) => {
                 reply(id).send(&Response::Done);
@@ -222,10 +223,12 @@ async fn log_in(
             }
             Err(denied) => {
                 reply(id).send(&Response::Error(denied.code));
-                // Only this, or a client could stay forever without logging in.
-                if denied.verified {
-                    deadline = Instant::now() + shared.settings.login_deadline;
-                }
+                // Only a wrong password starts it again, or a client could stay forever
+                // without logging in. Otherwise, the time spent here does not count.
+                deadline = match denied.verified {
+                    true => Instant::now() + shared.settings.login_deadline,
+                    false => deadline + begin.elapsed(),
+                };
             }
         }
     }

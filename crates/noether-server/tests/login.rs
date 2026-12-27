@@ -857,3 +857,28 @@ fn a_wrong_password_gives_time_for_another() {
         client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
     }
 }
+
+/// The time that the server took does not count, also when it did not check the
+/// password: whoever hears that it is busy can try again.
+#[test]
+fn a_busy_answer_after_a_wait_leaves_time_to_try_again() {
+    let mut settings = Settings::default();
+    settings.login_deadline = Duration::from_millis(700);
+    let server = start(settings);
+    for _ in 0..5 {
+        let mut client = server.connect();
+        client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
+    }
+    let mut clients: Vec<_> = (0..4).map(|_| server.connect()).collect();
+    for client in &mut clients {
+        client.send(1, login(USER, WRONG));
+    }
+    let mut busy = 0;
+    for client in &mut clients {
+        if outcome(client) == Err(ErrorCode::Busy) {
+            busy += 1;
+            client.ask(get(), error(ErrorCode::LoginRequired));
+        }
+    }
+    assert!(busy > 0);
+}
