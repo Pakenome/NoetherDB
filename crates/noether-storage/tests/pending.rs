@@ -150,10 +150,8 @@ fn a_crash_never_loses_what_was_confirmed() {
                 confirmed.lock().unwrap().push((i, value));
             });
         }
-        // The data goes first, as it only has what is already durable in the log.
         let known = confirmed.lock().unwrap().clone();
-        let data = data.crash(&mut rng);
-        let log = log.crash(&mut rng);
+        let (data, log) = data.crash_both(&log, &mut rng);
         confirmed_in_total += known.len();
         let after = open(&data, &log);
         for (i, value) in known {

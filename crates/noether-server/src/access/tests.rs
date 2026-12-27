@@ -54,10 +54,8 @@ impl Disks {
     }
 
     fn crash(&self, rng: &mut Rng) -> Self {
-        Disks {
-            data: self.data.crash(rng),
-            log: self.log.crash(rng),
-        }
+        let (data, log) = self.data.crash_both(&self.log, rng);
+        Disks { data, log }
     }
 }
 
