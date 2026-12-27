@@ -2,7 +2,7 @@
 
 **English** · [Português](design.pt-BR.md)
 
-Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), but only on the same computer and without login: see [what is missing](#server-parts-still-missing).
+Status: **proposal under review**. The WAL and the storage (D1 to D9, and the disk interface of D16) are implemented, except for the [parts listed below](#storage-parts-still-missing). The server answers requests (D10, D11), with login (part of D13), but only on the same computer and without permissions: see [what is missing](#server-parts-still-missing).
 
 NoetherDB is an ordered key-value database focused on low p99 latency under high concurrency, with security built in from the start. The [threat model](threat-model.md) complements this document.
 
@@ -149,10 +149,11 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 #### Server parts still missing
 
-- TLS, login, permissions, and everything else in D12, D13, and D14 about credentials. Until then, any program on the computer can read and write all the data. So the server only listens on `127.0.0.1`, has no option to change that, and starts only with `--no-login`.
-- The maximum share of the queue per user (D10), because there are no users.
+- TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
+- Permissions (D13). **Any user who logs in can read and write every namespace.** With `--no-login`, any program on the computer can.
+- More than one user, and changing or removing a password. Today there is only the command that creates the first user.
+- The maximum share of the queue per user (D10), because there is only one user.
 - Administration over the network. Namespaces are created with `--namespace` when the server starts.
-- The 4 KiB limit for frames before the login (D11). Without login, every connection can send 128 KiB.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 ### D10. Tokio for the network, dedicated threads for storage
@@ -175,7 +176,8 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - The length and the version are always in the same place, so any version can refuse another one.
 - **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
-- **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. To change users, it opens another. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
+- **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. After that, or with `--no-login`, any login is refused as a wrong password, without being checked. To change users, the client opens another connection. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
+- **Before the login,** every request that is not a login gets `LOGIN_REQUIRED`, whatever else is wrong with it. The deadline of 5 s only counts the time waiting for the client. It starts again after a wrong password, but not after other requests, so nobody stays connected without trying to log in.
 - **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
 - **Memory:** each request reserves room for its largest possible answer before it goes to the queue, and gives back what it does not use. Without room, it gets `BUSY`. The frame of each connection still being received does not count: at most 128 KiB for each one.
 - **Limits per connection:** with 32 requests in flight, the server stops reading until one is answered. Connections above the limits are closed without an answer. All addresses of the computer itself count as one, so a single local program can use up the 64 connections and keep the others out.
@@ -215,6 +217,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 - There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.
+- **Password file:** on Linux and macOS, `create-user` refuses one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
 - TLS uses rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
 ### D13. Authentication and authorization
@@ -223,8 +226,14 @@ Passwords and login:
 
 - Passwords use Argon2id with a per-user salt. Initial parameters: 19 MiB, 2 iterations, 1 lane. The comparison is the one provided by the crate, in constant time.
 - At most 4 verifications run at once, with up to 2 per IP, and a queue of 64 logins. Each connection attempts one login at a time.
-- After 5 failures by the same user from the same IP, each new attempt waits longer, up to 30 s. There is no permanent lockout, so an attacker cannot lock someone else's account.
+- After 5 failures by the same user from the same IP, each new attempt waits longer, up to 30 s. There is no permanent lockout: the wait ends by itself, and failures from one IP do not affect other IPs.
+  - The waits are 1, 2, 4, 8, 16, and then always 30 s. A right password, or 15 minutes without a failure, starts the count again. Names that do not exist count too.
+  - Of several attempts that waited at the same time, one is checked and the others get `BUSY`. So opening more connections does not give more guesses.
+  - **Limit:** someone at the same IP who keeps failing on purpose with the name of another user can **block the logins of that user while the attack lasts**, and not only delay them. On this computer, all programs share one IP. This has to be rethought before the server accepts connections from outside, where many users can share an IP too.
+  - Whoever disconnects while waiting, or closes only their sending side, gets no answer, gives back the place of the connection at once, and finds the same wait when they return. If the client had already sent something after the login, the server only notices at the end of the wait.
+  - The server remembers up to 10,000 pairs of user and IP, and forgets the oldest first.
 - A nonexistent user also goes through a verification, so that response time does not reveal which names exist.
+- The hashes are read once, when the server starts. It refuses to start if one is damaged or has other parameters, because those would take a different time.
 
 Permissions:
 
@@ -239,11 +248,12 @@ Permissions:
 - An administrator can grant access to themselves. Preventing this would be an illusion, because they could use another account. For this reason, every permission change is explicit and recorded: who made it, for whom, on which namespace, and when.
 - The first credential has server administration. The last server administrator cannot be removed.
 - The check lives in a single place, before the request reaches the storage.
-- Credentials are kept in an internal area that the data API cannot reach.
+- Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 
 ### D14. Sensitive data in memory and logs
 
-- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap.
+- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap. The server wipes its own copies: the frames and buffers that a login goes through, and the password that `create-user` reads.
+  - **Not wiped:** the working memory of the `argon2` crate, 19 MiB derived from the password, and the memory that `rpassword` uses while the password is typed. Both go back to the system or to other uses of the program as they are.
 - Sensitive types do not implement a `Debug` that shows their contents. Logs record operation, size, duration, and result, never keys, values, or credentials.
 
 ### D15. Restricted `unsafe`

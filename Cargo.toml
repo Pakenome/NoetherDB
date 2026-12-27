@@ -17,6 +17,7 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "getrandom", "password-hash", "zeroize"] }
 crc32fast = "1"
 fs4 = "0.13"
 getrandom = "0.4"
@@ -24,4 +25,11 @@ hdrhistogram = { version = "7", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 noether-storage = { path = "crates/noether-storage", version = "0.0.0" }
 noether-wal = { path = "crates/noether-wal", version = "0.0.0" }
+rpassword = "7"
 tokio = "1"
+zeroize = "1"
+
+# Without this, each password takes seconds in the tests.
+[profile.dev.package]
+argon2.opt-level = 3
+blake2.opt-level = 3

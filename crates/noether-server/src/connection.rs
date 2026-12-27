@@ -1,19 +1,25 @@
-use std::io;
+use std::net::IpAddr;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::{io, mem};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
+use zeroize::Zeroizing;
 
 use crate::Settings;
+use crate::input::Input;
+use crate::login::Logins;
 use crate::protocol::{
-    ErrorCode, LEN, MAX_FRAME, MAX_VALUE_ANSWER, Refused, Request, Response, frame_len,
+    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
+    Response, frame_len,
 };
+use crate::users::is_internal;
 use crate::work::{Job, lock};
 
 /// Time to wait for the client to close its side. Closing with bytes still to read
@@ -28,6 +34,8 @@ pub(crate) struct Shared {
     pub(crate) jobs: SyncSender<Job>,
     pub(crate) memory: Arc<Semaphore>,
     pub(crate) settings: Settings,
+    /// Without it, connections start as if they had logged in.
+    pub(crate) logins: Option<Arc<Logins>>,
     pub(crate) stopped: watch::Receiver<bool>,
 }
 
@@ -95,11 +103,10 @@ impl Pending {
 }
 
 /// Answers one client until it leaves, breaks the protocol or runs out of time.
-pub(crate) async fn serve(stream: TcpStream, shared: &Shared) {
+pub(crate) async fn serve(stream: TcpStream, ip: IpAddr, shared: &Shared) {
     // Without it, small answers could wait for others.
     let _ = stream.set_nodelay(true);
-    let (input, mut output) = stream.into_split();
-    let mut input = BufReader::with_capacity(BUFFER, input);
+    let (mut input, mut output) = stream.into_split();
     let (answers, to_send) = unbounded_channel();
     let pending = Pending::default();
     let mut stopped = shared.stopped.clone();
@@ -111,7 +118,18 @@ pub(crate) async fn serve(stream: TcpStream, shared: &Shared) {
             shared.settings.answer_deadline,
         );
         tokio::pin!(send);
-        let receive = receive(&mut input, answers, &pending, shared);
+        let receive = async {
+            let may_go_on = match &shared.logins {
+                Some(logins) => log_in(&mut input, ip, logins, &answers, &pending, shared).await,
+                None => true,
+            };
+            if may_go_on {
+                let mut input = Input::new(&mut input, BUFFER);
+                receive(&mut input, &answers, &pending, shared).await;
+            }
+            // Without it, `send` would wait for more answers.
+            drop(answers);
+        };
         let still_open = tokio::select! {
             () = receive => true,
             _ = stopped.wait_for(|stopped| *stopped) => true,
@@ -126,9 +144,10 @@ pub(crate) async fn serve(stream: TcpStream, shared: &Shared) {
     }
 }
 
-async fn discard(input: &mut BufReader<OwnedReadHalf>) -> io::Result<()> {
-    let mut buffer = [0; 1024];
-    while input.read(&mut buffer).await? > 0 {}
+async fn discard(input: &mut OwnedReadHalf) -> io::Result<()> {
+    // What nobody read can have a password.
+    let mut buffer = Zeroizing::new([0; 1024]);
+    while input.read(&mut buffer[..]).await? > 0 {}
     Ok(())
 }
 
@@ -146,9 +165,95 @@ async fn send(
     Ok(())
 }
 
+/// Answers nothing but logins, until one is accepted. Returns whether it was.
+async fn log_in(
+    input: &mut OwnedReadHalf,
+    ip: IpAddr,
+    logins: &Arc<Logins>,
+    answers: &UnboundedSender<Answer>,
+    pending: &Pending,
+    shared: &Shared,
+) -> bool {
+    let slots = Arc::new(Semaphore::new(shared.settings.requests_per_connection));
+    let mut deadline = Instant::now() + shared.settings.login_deadline;
+    loop {
+        // Directly from the connection, because a buffer would keep the password.
+        let mut frame = Zeroizing::new(Vec::new());
+        let reading = async {
+            let slot = Arc::clone(&slots).acquire_owned().await;
+            let slot = slot.expect("it is never closed");
+            let first = input.read_u8().await?;
+            let read = read_rest(input, first, MAX_FRAME_BEFORE_LOGIN, &mut frame).await?;
+            io::Result::Ok((slot, read))
+        };
+        let Ok(Ok((slot, read))) = timeout_at(deadline, reading).await else {
+            return false;
+        };
+        let reply = |id| Reply {
+            id,
+            answers: answers.clone(),
+            memory: None,
+            slot,
+        };
+        let (id, refused) = match read.map(|()| Request::decode(&frame)) {
+            Err(code) => (0, Some(code)),
+            Ok(Ok((id, Request::Login { .. }))) => (id, None),
+            Ok(Ok((id, _))) => (id, Some(ErrorCode::LoginRequired)),
+            Ok(Err(Refused { id, code })) => match code {
+                ErrorCode::LoginFailed => (id, Some(code)),
+                _ if code.closes_connection() => (id, Some(code)),
+                // Whatever else is wrong with the request does not matter yet.
+                _ => (id, Some(ErrorCode::LoginRequired)),
+            },
+        };
+        if id != 0 && !pending.add(id) {
+            reply(0).send(&Response::Error(ErrorCode::Malformed));
+            return false;
+        }
+        if let Some(code) = refused {
+            reply(id).send(&Response::Error(code));
+            if code.closes_connection() {
+                return false;
+            }
+            continue;
+        }
+        let begin = Instant::now();
+        let attempt = tokio::select! {
+            attempt = logins.attempt(frame, ip) => attempt,
+            // A password already being checked still counts. One that waits was not
+            // checked, so whoever comes back finds the same wait.
+            () = client_left(input) => return false,
+        };
+        match attempt {
+            Ok(()) => {
+                reply(id).send(&Response::Done);
+                return true;
+            }
+            Err(denied) => {
+                reply(id).send(&Response::Error(denied.code));
+                // Only a wrong password starts it again, or a client could stay forever
+                // without logging in. Otherwise, the time spent here does not count.
+                deadline = match denied.verified {
+                    true => Instant::now() + shared.settings.login_deadline,
+                    false => deadline + begin.elapsed(),
+                };
+            }
+        }
+    }
+}
+
+/// Ends when the client closes the connection, or only its side of it. If the client
+/// sent more after the login, that can no longer be seen, and this never ends.
+async fn client_left(input: &mut OwnedReadHalf) {
+    // Takes nothing from what is still to be read.
+    if let Ok(1..) = input.peek(&mut [0]).await {
+        std::future::pending().await
+    }
+}
+
 async fn receive(
-    input: &mut BufReader<OwnedReadHalf>,
-    answers: UnboundedSender<Answer>,
+    input: &mut Input<&mut OwnedReadHalf>,
+    answers: &UnboundedSender<Answer>,
     pending: &Pending,
     shared: &Shared,
 ) {
@@ -162,7 +267,7 @@ async fn receive(
             memory: None,
             slot,
         };
-        let frame = match read_frame(input, &shared.settings).await {
+        let mut frame = match read_frame(input, &shared.settings).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(code)) => return reply(0).send(&Response::Error(code)),
             // The client left or took too long.
@@ -180,6 +285,9 @@ async fn receive(
         let needed = match needed {
             Ok(needed) => needed + frame.len(),
             Err(code) => {
+                // It can be a login that came too late, even if it is malformed. The
+                // frame is wiped when it is dropped.
+                input.wipe();
                 reply.send(&Response::Error(code));
                 match code.closes_connection() {
                     true => return,
@@ -193,6 +301,8 @@ async fn receive(
             continue;
         };
         reply.memory = Some(memory);
+        // No longer wiped: requests for data have no password.
+        let frame = mem::take(&mut *frame);
         match shared.jobs.try_send(Job { frame, reply }) {
             Ok(()) => {}
             Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
@@ -202,13 +312,22 @@ async fn receive(
     }
 }
 
-/// Largest answer to a request, in bytes.
+/// Largest answer to a request, in bytes. Every request passes here before it reaches
+/// the storage.
 fn needed(request: &Request<'_>) -> Result<usize, ErrorCode> {
     match request {
+        Request::Get { namespace, .. }
+        | Request::Scan { namespace, .. }
+        | Request::Put { namespace, .. }
+        | Request::Delete { namespace, .. }
+            if is_internal(namespace) =>
+        {
+            Err(ErrorCode::NoAccess)
+        }
         Request::Get { .. } => Ok(MAX_VALUE_ANSWER),
         Request::Scan { .. } => Ok(MAX_FRAME),
         Request::Put { .. } | Request::Delete { .. } => Ok(SMALL_ANSWER),
-        // There are no users yet.
+        // Without login, or after it. A connection logs in only once.
         Request::Login { .. } => Err(ErrorCode::LoginFailed),
     }
 }
@@ -216,20 +335,31 @@ fn needed(request: &Request<'_>) -> Result<usize, ErrorCode> {
 /// Reads a frame, without its length field. The outer error means that the
 /// connection is of no more use.
 async fn read_frame(
-    input: &mut BufReader<OwnedReadHalf>,
+    input: &mut Input<&mut OwnedReadHalf>,
     settings: &Settings,
-) -> io::Result<Result<Vec<u8>, ErrorCode>> {
+) -> io::Result<Result<Zeroizing<Vec<u8>>, ErrorCode>> {
     let first = timeout(settings.idle, input.read_u8()).await??;
-    let rest = async {
-        let mut field = [first; LEN];
-        input.read_exact(&mut field[1..]).await?;
-        let len = match frame_len(field, MAX_FRAME) {
-            Ok(len) => len,
-            Err(code) => return Ok(Err(code)),
-        };
-        let mut frame = vec![0; len];
-        input.read_exact(&mut frame).await?;
-        Ok(Ok(frame))
+    let mut frame = Zeroizing::new(Vec::new());
+    let rest = read_rest(input, first, MAX_FRAME, &mut frame);
+    let read = timeout(settings.frame_deadline, rest).await??;
+    Ok(read.map(|()| frame))
+}
+
+/// Reads a frame after its first byte. `max` is the largest whole frame, checked before
+/// any memory is reserved.
+async fn read_rest(
+    input: &mut (impl AsyncRead + Unpin),
+    first: u8,
+    max: usize,
+    frame: &mut Vec<u8>,
+) -> io::Result<Result<(), ErrorCode>> {
+    let mut field = [first; LEN];
+    input.read_exact(&mut field[1..]).await?;
+    let len = match frame_len(field, max) {
+        Ok(len) => len,
+        Err(code) => return Ok(Err(code)),
     };
-    timeout(settings.frame_deadline, rest).await?
+    *frame = vec![0; len];
+    input.read_exact(frame).await?;
+    Ok(Ok(()))
 }
