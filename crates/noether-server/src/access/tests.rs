@@ -2126,3 +2126,77 @@ fn finishing_an_administrator_does_not_accept_other_changes() {
         });
     }
 }
+
+/// Namespaces are removed while the administrator is missing, while the creation is
+/// being finished, and after it. Each step can be interrupted.
+#[test]
+fn namespaces_are_removed_before_and_after_the_administrator_is_finished() {
+    let disks = new(|db| {
+        let mut permissions = Permissions::load(db).unwrap();
+        permissions.set_administrator(db, "ana").unwrap();
+        before_permissions(db, "zed");
+        forge(db, "zed", Action::Grant(b"app".into(), BOTH));
+        forge(db, "zed", Action::Grant(b"other".into(), BOTH));
+    });
+    // Reading the changes finishes a removal that was recorded. Otherwise, the old
+    // namespace is still there. In both cases, a new one starts without access.
+    let remove = |db: &Db<Disk>, name: &[u8]| {
+        Permissions::load(db).unwrap();
+        if db.namespace(name).unwrap().is_some() {
+            remove_namespace(db, name).unwrap();
+        }
+        create_namespace(db, name).unwrap();
+        assert_eq!(rights_of(db, "zed", name), NONE);
+    };
+    let is_missing = |result| matches!(result, Err(UserError::AdministratorMissing));
+
+    let before = |db: &Db<Disk>| remove_namespace(db, b"app");
+    each_cut(&disks, before, |crashed, done| {
+        let db = crashed.open();
+        assert!(!done || db.namespace(b"app").unwrap().is_none());
+        remove(&db, b"app");
+        assert_eq!(rights_of(&db, "zed", b"other"), BOTH);
+        // It does not tell who exists, so the rest still waits for the administrator.
+        assert!(is_missing(create_user(&db, "bob", "x")));
+        assert!(is_missing(remove_user(&db, "zed")));
+        assert!(is_missing(grant(&db, "zed", b"app", BOTH).map(drop)));
+        create_user(&db, "ana", "x").unwrap();
+        grant(&db, "zed", b"app", BOTH).unwrap();
+        assert_eq!(list_users(&db).unwrap().len(), 2);
+    });
+
+    let db = disks.open();
+    remove(&db, b"app");
+    db.close().unwrap();
+    let finish = |db: &Db<Disk>| create_user(db, "ana", "x");
+    each_cut(&disks, finish, |crashed, _| {
+        let db = crashed.open();
+        // Also between the new record of the administrator and the end of the creation.
+        remove(&db, b"app");
+        if list_users(&db).unwrap().len() == 1 {
+            create_user(&db, "ana", "x").unwrap();
+        }
+        assert_eq!(rights_of(&db, "zed", b"other"), BOTH);
+    });
+
+    let db = disks.open();
+    create_user(&db, "ana", "x").unwrap();
+    db.close().unwrap();
+    let after = |db: &Db<Disk>| remove_namespace(db, b"other");
+    each_cut(&disks, after, |crashed, done| {
+        let db = crashed.open();
+        assert!(!done || db.namespace(b"other").unwrap().is_none());
+        remove(&db, b"other");
+        grant(&db, "zed", b"other", READ_ONLY).unwrap();
+        assert_eq!(rights_of(&db, "zed", b"other"), READ_ONLY);
+        remove_user(&db, "zed").unwrap();
+        create_user(&db, "bob", "x").unwrap();
+        db.close().unwrap();
+        let users = list_users(&crashed.open()).unwrap();
+        let roles: Vec<_> = users
+            .iter()
+            .map(|u| (&u.name[..], u.administrator))
+            .collect();
+        assert_eq!(roles, [("ana", true), ("bob", false)]);
+    });
+}
