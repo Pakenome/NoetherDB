@@ -21,6 +21,9 @@ pub(crate) struct Allocation<'a, D: Dir> {
     pager: &'a Pager<D>,
     first: MutexGuard<'a, u64>,
     bitmaps: Vec<(u64, Write<'a>, Page)>,
+    /// Pages taken and freed, without the bitmaps.
+    pub taken: u64,
+    pub freed: u64,
 }
 
 impl Allocator {
@@ -29,6 +32,8 @@ impl Allocator {
             pager,
             first: lock(&self.0),
             bitmaps: Vec::new(),
+            taken: 0,
+            freed: 0,
         }
     }
 }
@@ -61,6 +66,7 @@ impl<'a, D: Dir> Allocation<'a, D> {
                 let id = n * BITMAP_PAGES + bit as u64;
                 let slot = self.pager.fresh(id)?;
                 self.bitmaps[i].2.flip_bit(bit);
+                self.taken += 1;
                 return Ok((id, slot));
             }
             n += 1;
@@ -90,6 +96,7 @@ impl<'a, D: Dir> Allocation<'a, D> {
             return Err(corrupt(id, "page in use is marked as free").into());
         }
         bitmap.flip_bit(bit);
+        self.freed += 1;
         Ok(())
     }
 

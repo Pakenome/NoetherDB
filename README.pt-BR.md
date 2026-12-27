@@ -92,7 +92,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 
 | Crate | Papel | Estado |
 | --- | --- | --- |
-| `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado, com [partes faltando](docs/design.pt-BR.md#partes-do-storage-que-ainda-faltam) |
+| `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado |
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
 | `noether-server` | Protocolo TCP binário e TLS via rustls | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |

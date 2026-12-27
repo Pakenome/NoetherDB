@@ -10,18 +10,18 @@ use noether_wal::{Dir, Discarded, LogFile, Lsn, StdDir, Wal};
 
 use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
+use crate::catalog::{CATALOG, Entry, Quota, first_special, quota_key, removed_key, root_from};
 use crate::control::{self, State};
 use crate::error::{Error, Result, corrupt};
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::pager::{DATA, Pager, lock};
 use crate::record::{self, Change};
 use crate::space::{self, Expected};
-use crate::tree::{Identities, Scan, Tree};
+use crate::tree::{Identities, Limited, Scan, Tree};
 use crate::{MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE};
 
 const CONTROL: &str = "control";
 /// Root of the tree with the namespaces. Page 0 is the first bitmap.
-const CATALOG: PageId = 1;
 /// An operation can need dozens of pages in the cache at once.
 const MIN_CACHE_PAGES: usize = 256;
 const MIN_LOG_SIZE: u64 = 1 << 20;
@@ -37,9 +37,6 @@ const CHECKPOINT_BURST: usize = 32;
 const PURGE_BURST: usize = 32;
 /// Pause before trying again to free pages, after an error that can pass.
 const PURGE_PAUSE: Duration = Duration::from_millis(100);
-/// The key, in the catalog, of a tree whose namespace was removed: this, and then its
-/// root. It is longer than any name, so it can never be one.
-const REMOVED: [u8; MAX_NAME - 7] = [u8::MAX; MAX_NAME - 7];
 
 /// Settings of the database.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +126,9 @@ struct Live {
     /// Position of its removal in the log, once removed. Held for reading during each
     /// operation on the tree, so that its pages are freed only after all of them.
     removed: RwLock<Option<u64>>,
+    /// Whether it has a quota, which each write has to count then. Held for reading
+    /// during each write, and taken before `removed`.
+    limited: RwLock<bool>,
 }
 
 /// Keys and values of one application, apart from all others.
@@ -450,7 +450,8 @@ impl<D: Dir> Db<D> {
         let core = &*self.core;
         let _purging = lock(&core.purging);
         let mut used = Vec::new();
-        let (mut roots, mut removed) = (HashSet::new(), Vec::new());
+        let (mut roots, mut removed) = (HashMap::new(), Vec::new());
+        let mut quotas = Vec::new();
         core.tree(CATALOG).verify(&mut used)?;
         let mut keys = 0;
         let mut from = Bound::Unbounded;
@@ -458,14 +459,18 @@ impl<D: Dir> Db<D> {
             let from_ref = from.as_ref().map(|key: &Vec<u8>| &key[..]);
             let tree = core.tree(CATALOG);
             let (scan, _) = tree.scan(from_ref, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
-            for (name, root) in &scan.items {
-                let root = root_from(root)?;
-                if name.len() > MAX_NAME {
-                    removed.push(root);
-                    continue;
+            for (key, value) in &scan.items {
+                match Entry::decode(key, value)? {
+                    Entry::Name(root) => {
+                        let before = used.len();
+                        keys += core.tree(root).verify(&mut used)?;
+                        roots.insert(root, (used.len() - before) as u64);
+                    }
+                    Entry::Removed(root) => removed.push(root),
+                    Entry::Quota(root, quota) => quotas.push((root, quota)),
+                    // It could refer to pages, or limit something.
+                    Entry::Unknown => return Err(corrupt(CATALOG, "unknown entry")),
                 }
-                roots.insert(root);
-                keys += core.tree(root).verify(&mut used)?;
             }
             match scan.items.into_iter().next_back() {
                 Some((last, _)) if scan.more => from = Bound::Excluded(last),
@@ -473,8 +478,20 @@ impl<D: Dir> Db<D> {
             }
         }
         // A removal that failed halfway can leave both, and the namespace counts.
-        for root in removed.into_iter().filter(|root| !roots.contains(root)) {
+        for &root in removed.iter().filter(|root| !roots.contains_key(root)) {
             core.tree(root).verify(&mut used)?;
+        }
+        for (root, quota) in quotas {
+            match roots.get(&root) {
+                Some(&pages) if quota.used != pages => {
+                    return Err(corrupt(root, "the quota has a wrong count"));
+                }
+                // While its pages are freed, nobody uses the quota.
+                None if !removed.contains(&root) => {
+                    return Err(corrupt(CATALOG, "quota without a namespace"));
+                }
+                _ => {}
+            }
         }
         used.sort_unstable();
         let leaked = alloc::compare(&core.pager, &used)?;
@@ -532,11 +549,32 @@ impl<'a, D: Dir> Namespace<'a, D> {
 
     /// Like [`Namespace::run`], for writes, which are held back if the log is close to
     /// its limit.
+    ///
+    /// Needs `floor` bytes free on the disk.
     fn write(
         &self,
-        operation: impl FnOnce(Tree<'a, D>) -> Result<u64>,
+        floor: u64,
+        operation: impl FnOnce(&Tree<'a, D>) -> Result<u64>,
     ) -> Result<Pending<'a, (), D>> {
-        let mut pending = self.run(|tree| Ok(((), operation(tree)?)))?;
+        let limited = self.live.limited.read();
+        let limited = limited.unwrap_or_else(PoisonError::into_inner);
+        let _expected = self.core.make_room(floor)?;
+        let pending = self.run(|mut tree| {
+            tree.quota = limited.then(Limited::default);
+            match (operation(&tree), &tree.quota) {
+                // A crash could undo what used up the quota.
+                (Err(Error::QuotaExceeded), Some(limited)) => {
+                    Ok((Err(Error::QuotaExceeded), limited.refused_by.get()))
+                }
+                (result, _) => Ok((Ok(()), result?)),
+            }
+        })?;
+        let mut pending = Pending {
+            core: pending.core,
+            value: pending.value.and_then(|result| result),
+            lsn: pending.lsn,
+            hold: None,
+        };
         if pending.value.is_ok() {
             pending.hold = self.core.hold();
         }
@@ -566,8 +604,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
         if value.len() > MAX_VALUE {
             return Err(Error::ValueTooLarge);
         }
-        let _expected = self.core.make_room(self.core.reserve / 2)?;
-        self.write(|tree| tree.put(key, value))
+        self.write(self.core.reserve / 2, |tree| tree.put(key, value))
     }
 
     /// Removes a key. Does not tell whether it existed.
@@ -578,8 +615,70 @@ impl<'a, D: Dir> Namespace<'a, D> {
     /// Like [`Namespace::delete`], but returns as [`Namespace::start_put`] does.
     pub fn start_delete(&self, key: &[u8]) -> Result<Pending<'a, (), D>> {
         check_key(key)?;
-        let _expected = self.core.make_room(self.core.reserve / 4)?;
-        self.write(|tree| tree.delete(key))
+        self.write(self.core.reserve / 4, |tree| tree.delete(key))
+    }
+
+    /// Limit of the namespace and how much of it is in use, or `None` without a limit.
+    pub fn quota(&self) -> Result<Option<Quota>> {
+        let key = quota_key(self.live.root);
+        let found = self.run(|_| self.core.tree(CATALOG).get(&key))?;
+        let found = found.wait()?;
+        found.map(|value| Quota::decode(&value)).transpose()
+    }
+
+    /// Sets how many pages of [`crate::PAGE_SIZE`] bytes the namespace can use, or takes
+    /// the limit away. A write that needs more fails with [`Error::QuotaExceeded`].
+    ///
+    /// With a limit below what is already in use, only writes that need no more pages
+    /// work, and deletes. An empty namespace uses one page.
+    ///
+    /// The first limit counts the pages of the namespace, which reads most of its tree.
+    /// **Writes to this namespace wait meanwhile**, each one with its thread. Changing
+    /// the limit counts nothing.
+    pub fn set_quota(&self, limit: Option<u64>) -> Result<()> {
+        let Namespace { core, live } = self;
+        let limited = live.limited.write();
+        let mut limited = limited.unwrap_or_else(PoisonError::into_inner);
+        // Also after a removal, which waits for no more than one page of the count.
+        let check = || {
+            let removed = live.removed.read();
+            let removed = removed.unwrap_or_else(PoisonError::into_inner);
+            match *removed {
+                Some(_) => Err(Error::NamespaceRemoved),
+                None => Ok(removed),
+            }
+        };
+        let pages = match limit {
+            Some(_) if !*limited => core.tree(live.root).count_pages(check),
+            _ => Ok(0),
+        };
+        let changed = pages.and_then(|pages| {
+            let _expected = core.make_room(core.reserve / 4)?;
+            // The entry can only change while the namespace exists.
+            let _removed = check()?;
+            let (catalog, key) = (core.tree(CATALOG), quota_key(live.root));
+            let Some(limit) = limit else {
+                return catalog.delete(&key);
+            };
+            let used = match *limited {
+                false => pages,
+                true => {
+                    let (value, _) = catalog.get(&key)?;
+                    let value = value.ok_or(corrupt(CATALOG, "the quota is missing"))?;
+                    Quota::decode(&value)?.used
+                }
+            };
+            catalog.put(&key, &Quota { limit, used }.encode())
+        });
+        if changed.is_ok() {
+            *limited = limit.is_some();
+        }
+        drop(limited);
+        match changed {
+            // Tells it only when the removal is durable.
+            Err(Error::NamespaceRemoved) => self.run(|_| Ok(((), 0)))?.wait(),
+            changed => core.finish(changed.map(|lsn| ((), lsn))),
+        }
     }
 
     /// Keys and values in a range, in byte order.
@@ -627,6 +726,7 @@ impl<D: Dir> Core<D> {
             allocator: &self.allocator,
             identities: &self.identities,
             root,
+            quota: None,
         }
     }
 
@@ -664,9 +764,13 @@ impl<D: Dir> Core<D> {
         let Some(value) = self.finish(self.tree(CATALOG).get(name))? else {
             return Ok(None);
         };
+        let root = root_from(&value)?;
+        // Until it is known here, nobody can write to it nor change its quota.
+        let (quota, _) = self.tree(CATALOG).get(&quota_key(root))?;
         let live = Arc::new(Live {
-            root: root_from(&value)?,
+            root,
             removed: RwLock::new(None),
+            limited: RwLock::new(quota.is_some()),
         });
         let names = self.names.write();
         let mut names = names.unwrap_or_else(PoisonError::into_inner);
@@ -698,8 +802,9 @@ impl<D: Dir> Core<D> {
     /// Finds the trees that a previous opening did not finish freeing.
     fn find_removed(&self) -> Result<()> {
         let mut removed = Vec::new();
-        self.visit_catalog(Bound::Included(&REMOVED), |name, root| {
-            if name.len() > MAX_NAME {
+        self.visit_catalog(Bound::Included(&first_special()), |_, entry| {
+            // One that is not known stays as it is.
+            if let Entry::Removed(root) = entry {
                 removed.push(root);
             }
         })?;
@@ -707,8 +812,8 @@ impl<D: Dir> Core<D> {
             return Ok(());
         }
         let mut used = HashSet::new();
-        self.visit_catalog(Bound::Unbounded, |name, root| {
-            if name.len() <= MAX_NAME {
+        self.visit_catalog(Bound::Unbounded, |_, entry| {
+            if let Entry::Name(root) = entry {
                 used.insert(root);
             }
         })?;
@@ -723,15 +828,15 @@ impl<D: Dir> Core<D> {
     fn visit_catalog(
         &self,
         start: Bound<&[u8]>,
-        mut visit: impl FnMut(&[u8], PageId),
+        mut visit: impl FnMut(&[u8], Entry),
     ) -> Result<()> {
         let mut from = start.map(<[u8]>::to_vec);
         loop {
             let start = from.as_ref().map(|key| &key[..]);
             let tree = self.tree(CATALOG);
             let (scan, _) = tree.scan(start, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
-            for (name, root) in &scan.items {
-                visit(name, root_from(root)?);
+            for (key, value) in &scan.items {
+                visit(key, Entry::decode(key, value)?);
             }
             match scan.items.into_iter().next_back() {
                 Some((last, _)) if scan.more => from = Bound::Excluded(last),
@@ -787,8 +892,10 @@ impl<D: Dir> Core<D> {
                 }
                 let _purging = lock(&self.purging);
                 let Some(lsn) = self.tree(root).drop_part()? else {
-                    // Together, or a crash could lose the root or free it twice.
                     let catalog = self.tree(CATALOG);
+                    // Before the root can belong to another namespace.
+                    catalog.delete(&quota_key(root))?;
+                    // Together, or a crash could lose the root or free it twice.
                     catalog.delete_and_free(&removed_key(root), Some(root))?;
                     return Ok(());
                 };
@@ -970,17 +1077,6 @@ fn check_name(name: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn removed_key(root: PageId) -> Vec<u8> {
-    [&REMOVED[..], &root.to_be_bytes()].concat()
-}
-
-fn root_from(value: &[u8]) -> Result<PageId> {
-    let bytes = value
-        .try_into()
-        .map_err(|_| corrupt(CATALOG, "bad namespace"))?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
 fn has_segments<D: Dir>(log: &D) -> Result<bool> {
     Ok(log.list()?.iter().any(|name| name.ends_with(".wal")))
 }
@@ -1113,7 +1209,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::common::Disk;
+    use crate::common::{Disk, Rng};
     use crate::page::BITMAP_PAGES;
     use crate::page::{Reference, Value};
 
@@ -1199,17 +1295,19 @@ mod tests {
         assert_eq!(db.verify().unwrap(), kept);
     }
 
-    type Contents = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>>;
+    /// The limit and the keys of each namespace.
+    type Contents = BTreeMap<Vec<u8>, (Option<u64>, BTreeMap<Vec<u8>, Vec<u8>>)>;
 
     fn contents(db: &Db<Disk>) -> Contents {
         let mut names = Vec::new();
-        let visit = |name: &[u8], _| names.push(name.to_vec());
+        let visit = |name: &[u8], _: Entry| names.push(name.to_vec());
         db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
         names.retain(|name| name.len() <= MAX_NAME);
         let all = |name: Vec<u8>| {
             let space = db.namespace(&name).unwrap().unwrap();
             let all = space.range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX);
-            (name, all.unwrap().items.into_iter().collect())
+            let limit = space.quota().unwrap().map(|quota| quota.limit);
+            (name, (limit, all.unwrap().items.into_iter().collect()))
         };
         names.into_iter().map(all).collect()
     }
@@ -1217,6 +1315,7 @@ mod tests {
     enum Step {
         Create(Vec<u8>),
         Remove(Vec<u8>),
+        Quota(Vec<u8>, Option<u64>),
         Put(Vec<u8>, Vec<u8>, usize),
         Delete(Vec<u8>, Vec<u8>),
     }
@@ -1242,22 +1341,33 @@ mod tests {
             match step {
                 Step::Create(name) => {
                     db.create_namespace(&name).unwrap();
-                    now.insert(name, BTreeMap::new());
+                    now.insert(name, Default::default());
                 }
                 Step::Remove(name) => {
                     assert!(db.remove_namespace(&name).unwrap());
                     now.remove(&name);
                 }
+                Step::Quota(name, limit) => {
+                    let space = db.namespace(&name).unwrap().unwrap();
+                    space.set_quota(limit).unwrap();
+                    now.get_mut(&name).unwrap().0 = limit;
+                }
                 Step::Put(name, key, len) => {
                     let value = vec![states.len() as u8; len];
                     let space = db.namespace(&name).unwrap().unwrap();
-                    space.put(&key, &value).unwrap();
-                    now.get_mut(&name).unwrap().insert(key, value);
+                    match space.put(&key, &value) {
+                        // Changes nothing.
+                        Err(Error::QuotaExceeded) => {}
+                        result => {
+                            result.unwrap();
+                            now.get_mut(&name).unwrap().1.insert(key, value);
+                        }
+                    }
                 }
                 Step::Delete(name, key) => {
                     let space = db.namespace(&name).unwrap().unwrap();
                     space.delete(&key).unwrap();
-                    now.get_mut(&name).unwrap().remove(&key);
+                    now.get_mut(&name).unwrap().1.remove(&key);
                 }
             }
             states.push((wal.next_lsn(), now));
@@ -1309,14 +1419,31 @@ mod tests {
         stop_after_every_record(&data, &log, steps.collect());
     }
 
-    /// Splits, new roots, large values, and pages that are left empty.
     #[test]
     fn a_crash_during_any_change_loses_no_page() {
+        let records = check_any_change([None, None]);
+        assert!(records >= 260, "{records}");
+    }
+
+    /// After each record, `verify` compares the count of each quota with the pages.
+    #[test]
+    fn a_crash_never_leaves_a_quota_with_a_wrong_count() {
+        let records = check_any_change([Some(1000), Some(60)]);
+        // The second limit refuses some.
+        assert!(records >= 230, "{records}");
+    }
+
+    /// Splits, new roots, large values, and pages that are left empty.
+    fn check_any_change(limits: [Option<u64>; 2]) -> usize {
         let (data, log) = <(Disk, Disk)>::default();
         let name = |i: usize| vec![b'a' + i as u8; 200];
         let key = |i: usize| vec![(i * 37 % 150) as u8; 400];
         let mut steps: Vec<_> = (0..2).map(|i| Step::Create(name(i))).collect();
         for i in 0..150 {
+            // The first one counts what is there already.
+            if i == 10 && limits[0].is_some() {
+                steps.extend((0..2).map(|i| Step::Quota(name(i), limits[i])));
+            }
             let len = [100, 1000, 9000, 1][i % 4];
             steps.push(Step::Put(name(i % 2), key(i), len));
         }
@@ -1327,9 +1454,13 @@ mod tests {
         }
         steps.push(Step::Remove(name(1)));
         steps.push(Step::Create(name(1)));
+        if limits[0].is_some() {
+            steps.push(Step::Quota(name(0), Some(2000)));
+            steps.push(Step::Quota(name(1), Some(2)));
+            steps.push(Step::Quota(name(1), None));
+        }
         steps.extend((0..150).step_by(2).map(|i| Step::Delete(name(0), key(i))));
-        let records = stop_after_every_record(&data, &log, steps);
-        assert!(records >= 260, "{records}");
+        stop_after_every_record(&data, &log, steps)
     }
 
     /// The first pages after a bitmap that is full need another one.
@@ -1386,6 +1517,396 @@ mod tests {
         }
         let last = db.list_namespaces(Bound::Excluded(&names[1]), 1).unwrap();
         assert_eq!((&last.names[..], last.more), (&names[2..], false));
+    }
+
+    fn put_in_catalog(db: &Db<Disk>, key: &[u8], value: &[u8]) {
+        let lsn = db.core.tree(CATALOG).put(key, value).unwrap();
+        db.core.finish(Ok(((), lsn))).unwrap();
+    }
+
+    fn why(result: Result<Report>) -> &'static str {
+        match result {
+            Err(Error::Corrupt { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An entry from a version that knows more is never removed, nor taken for a removed
+    /// tree, and `verify` does not hide it.
+    #[test]
+    fn unknown_entries_are_kept_and_told() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let open = || Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+        let db = open();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", b"v").unwrap();
+        let root = a.live.root.to_le_bytes();
+        // Removed, but not freed when the database closes.
+        db.create_namespace(b"b").unwrap();
+        let removed = db.namespace(b"b").unwrap().unwrap().live.root;
+        db.core.detach(b"b", removed).unwrap();
+        // Almost the key of a removed tree.
+        let mut near = removed_key(a.live.root);
+        near[0] = 254;
+        let keys = [near, vec![255; 300], vec![7; 256]];
+        for key in &keys {
+            put_in_catalog(&db, key, &root);
+        }
+        assert_eq!(why(db.verify()), "unknown entry");
+        db.close().unwrap();
+        let db = open();
+        // The one that is known is freed anyway.
+        let catalog = db.core.tree(CATALOG);
+        while catalog.get(&removed_key(removed)).unwrap().0.is_some() {
+            thread::yield_now();
+        }
+        assert_eq!(why(db.verify()), "unknown entry");
+        assert_eq!(
+            db.namespace(b"a").unwrap().unwrap().get(b"k").unwrap(),
+            Some(b"v".into())
+        );
+        let list = db.list_namespaces(Bound::Unbounded, 10).unwrap();
+        assert_eq!(list.names, [b"a"]);
+        for key in &keys {
+            assert_eq!(catalog.get(key).unwrap().0.as_deref(), Some(&root[..]));
+            catalog.delete(key).unwrap();
+        }
+        assert_eq!(db.verify().unwrap().pages, 2);
+    }
+
+    #[test]
+    fn verify_tells_a_wrong_quota() {
+        let db = new();
+        let a = db.create_namespace(b"a").unwrap();
+        a.set_quota(Some(10)).unwrap();
+        let key = quota_key(a.live.root);
+        for used in [0, 2] {
+            put_in_catalog(&db, &key, &Quota { limit: 10, used }.encode());
+            assert_eq!(why(db.verify()), "the quota has a wrong count");
+        }
+        // As after a version that does not count. Removing keys works, and the first
+        // limit counts again.
+        a.put(b"k", &[1; 9000]).unwrap();
+        put_in_catalog(&db, &key, &Quota { limit: 10, used: 1 }.encode());
+        a.delete(b"k").unwrap();
+        a.set_quota(None).unwrap();
+        a.set_quota(Some(10)).unwrap();
+        db.verify().unwrap();
+        put_in_catalog(&db, &quota_key(999), &Quota { limit: 1, used: 1 }.encode());
+        assert_eq!(why(db.verify()), "quota without a namespace");
+        put_in_catalog(&db, &quota_key(999), b"short");
+        assert_eq!(why(db.verify()), "bad quota");
+    }
+
+    /// What a version that does not know quotas leaves when it frees a root.
+    fn leave_quota(db: &Db<Disk>, root: PageId) {
+        let quota = Quota { limit: 1, used: 1 };
+        put_in_catalog(db, &quota_key(root), &quota.encode());
+    }
+
+    #[test]
+    fn a_new_namespace_does_not_get_the_quota_of_an_old_tree() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let open = || Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+        let db = open();
+        let old = db.create_namespace(b"old").unwrap();
+        old.set_quota(Some(1)).unwrap();
+        let root = old.live.root;
+        // As that version does it.
+        let catalog = db.core.tree(CATALOG);
+        catalog.delete(b"old").unwrap();
+        catalog.put(b"x", &[0; 8]).unwrap();
+        catalog.delete_and_free(b"x", Some(root)).unwrap();
+        assert_eq!(why(db.verify()), "quota without a namespace");
+        drop(old);
+        db.close().unwrap();
+        let db = open();
+        let new = db.create_namespace(b"new").unwrap();
+        assert_eq!(new.live.root, root);
+        assert_eq!(new.quota().unwrap(), None);
+        new.put(b"k", &[1; 60_000]).unwrap();
+        db.verify().unwrap();
+        new.set_quota(Some(100)).unwrap();
+        assert_eq!(new.quota().unwrap().unwrap().used, 1 + 15);
+        db.close().unwrap();
+        open().verify().unwrap();
+    }
+
+    /// The old quota goes in the record of the creation, whatever that does to the
+    /// catalog: splits, more levels, and leaves left with nothing.
+    #[test]
+    fn a_crash_never_leaves_a_namespace_with_an_old_quota() {
+        for names in [1, 40, 250] {
+            for quotas in [
+                &[2..3, 3..4][..],
+                &[2..20, 20..40],
+                &[2..5, 30..90, 500..530],
+            ] {
+                check_old_quotas(names, quotas);
+            }
+        }
+    }
+
+    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>]) {
+        let (data, log) = <(Disk, Disk)>::default();
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let db = open(data.clone(), log.clone());
+        for root in quotas.iter().cloned().flatten() {
+            let used = db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap();
+            // The catalog has the first pages, and they are not free.
+            if root > used + 1 {
+                leave_quota(&db, root);
+            }
+        }
+        let (data, log) = (data.snapshot(), log.snapshot());
+        let wal = &db.core.pager.wal;
+        let start = wal.next_lsn();
+        // Before and after the names that are not names, which begin with 0xff too.
+        let name = |i: u8| {
+            let first = if i.is_multiple_of(2) { i } else { 255 };
+            [vec![first; len], vec![i]].concat()
+        };
+        for i in 0..60 {
+            db.create_namespace(&name(i)).unwrap();
+        }
+        // One record each, with the quota or without.
+        assert_eq!(wal.next_lsn().0 - start.0, 60);
+        let mut records = Vec::new();
+        let keep = |_, record: &[u8]| {
+            records.push(record.to_vec());
+            Ok(())
+        };
+        wal.replay(start, keep).unwrap();
+        let (database, redo) = {
+            let control = lock(&db.core.control);
+            (control.1.database, Lsn(control.1.redo))
+        };
+        let quotas_of = |db: &Db<Disk>| {
+            let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
+            let visit = |_: &[u8], entry| match entry {
+                Entry::Name(root) => _ = roots.insert(root),
+                Entry::Quota(root, _) => _ = quotas.insert(root),
+                other => panic!("{other:?}"),
+            };
+            db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+            (roots, quotas)
+        };
+        let before = quotas_of(&open(data.snapshot(), log.snapshot())).1;
+        for count in 0..=records.len() {
+            let (data, log) = (data.snapshot(), log.snapshot());
+            let log_options = noether_wal::Options::default();
+            let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
+            assert_eq!(cut.next_lsn(), start);
+            for record in &records[..count] {
+                cut.append(record).unwrap();
+            }
+            cut.close().unwrap();
+            let db = open(data, log);
+            let context = format!("{len}, {quotas:?}, after {count}");
+            let (roots, found) = quotas_of(&db);
+            assert_eq!(roots.len(), count, "{context}");
+            // Exactly the ones of the new roots went away.
+            let expected: HashSet<_> = before.difference(&roots).copied().collect();
+            assert_eq!(found, expected, "{context}");
+            // The rest is what `verify` tells, but no page is lost or used twice.
+            let mut used: Vec<_> = roots.into_iter().collect();
+            db.core.tree(CATALOG).verify(&mut used).unwrap();
+            used.sort_unstable();
+            assert_eq!(
+                alloc::compare(&db.core.pager, &used).unwrap(),
+                0,
+                "{context}"
+            );
+        }
+        let (roots, _) = quotas_of(&db);
+        assert!(roots.iter().any(|root| before.contains(root)));
+    }
+
+    /// Namespaces that this version and an older one create, fill and remove in turns,
+    /// with crashes. The older one ignores the quotas: it counts nothing, and leaves them
+    /// behind for whoever gets the root.
+    #[test]
+    fn old_quotas_never_reach_a_namespace_created_now() {
+        let options = Options {
+            cache_pages: 256,
+            ..Options::default()
+        };
+        let (mut inherited, mut cut) = (0, 0);
+        for seed in 0..60 {
+            let mut rng = Rng(seed);
+            let (mut data, mut log) = <(Disk, Disk)>::default();
+            // Limit of each one, all created by this version.
+            let mut model: BTreeMap<u8, Option<u64>> = BTreeMap::new();
+            for step in 0..60 {
+                let context = format!("seed {seed}, step {step}");
+                let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+                let catalog = db.core.tree(CATALOG);
+                let quota_of = |root| catalog.get(&quota_key(root)).unwrap().0;
+                if rng.below(3) == 0 {
+                    log.fail_write_after(rng.below(6));
+                }
+                let id = rng.below(4) as u8;
+                let mut next = model.clone();
+                let result = (|| {
+                    let Some(limit) = model.get(&id) else {
+                        next.insert(id, None);
+                        let new = db.create_namespace(&[id])?;
+                        assert_eq!(new.quota()?, None, "{context}");
+                        return new.put(b"k", &[1; 9000]);
+                    };
+                    let space = db.namespace(&[id])?.unwrap();
+                    match rng.below(5) {
+                        0 | 1 => {
+                            let limit = [None, Some(3), Some(50)][rng.below(3)];
+                            next.insert(id, limit);
+                            space.set_quota(limit)
+                        }
+                        2 => {
+                            next.remove(&id);
+                            db.remove_namespace(&[id]).map(drop)
+                        }
+                        // As the older version ends a removal.
+                        3 => {
+                            space.delete(b"k")?;
+                            space.delete(b"l")?;
+                            next.remove(&id);
+                            let root = space.live.root;
+                            let lsn = catalog.delete_and_free(&[id], Some(root))?;
+                            db.core.finish(Ok(((), lsn)))?;
+                            assert_eq!(quota_of(root).is_some(), limit.is_some());
+                            Ok(())
+                        }
+                        _ => match space.put(b"l", &[2; 9000]) {
+                            Err(Error::QuotaExceeded) => {
+                                assert_eq!(*limit, Some(3), "{context}");
+                                Ok(())
+                            }
+                            result => result,
+                        },
+                    }
+                })();
+                for disk in [&log, &data] {
+                    disk.fail_write_after(0);
+                    disk.fail_sync_after(0);
+                }
+                let crashed = (data.crash(&mut rng), log.crash(&mut rng));
+                drop(db);
+                (data, log) = crashed;
+                cut += u32::from(result.is_err());
+
+                let db = Db::open_in(data.snapshot(), log.snapshot(), options).unwrap();
+                let mut found = BTreeMap::new();
+                let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
+                let mut names = Vec::new();
+                let visit = |name: &[u8], entry| match entry {
+                    Entry::Name(root) => names.push((name[0], root)),
+                    Entry::Quota(root, _) => _ = quotas.insert(root),
+                    _ => {}
+                };
+                db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+                for (name, root) in names {
+                    let quota = db.namespace(&[name]).unwrap().unwrap().quota().unwrap();
+                    if let Some(quota) = quota {
+                        let pages = db.core.tree(root).count_pages(|| Ok(())).unwrap();
+                        assert_eq!(quota.used, pages, "{context}");
+                    }
+                    found.insert(name, quota.map(|quota| quota.limit));
+                    roots.insert(root);
+                }
+                let matches = found == next || (result.is_err() && found == model);
+                assert!(matches, "{context}: {found:?}, not {next:?}");
+                inherited += u32::from(quotas.difference(&roots).next().is_some());
+                model = found;
+            }
+        }
+        assert!(inherited > 100 && cut > 100, "{inherited} {cut}");
+    }
+
+    #[test]
+    fn a_page_that_was_not_checked_is_never_used_as_a_root() {
+        let db = new();
+        leave_quota(&db, 2);
+        let catalog = db.core.tree(CATALOG);
+        catalog.put_new_tree_after(b"a", 512..1024).unwrap();
+        let a = db.namespace(b"a").unwrap().unwrap();
+        assert_eq!((a.live.root, a.quota().unwrap()), (2, None));
+        db.verify().unwrap();
+    }
+
+    /// Others take and free pages, so the root can change between the attempts.
+    #[test]
+    fn old_quotas_go_away_while_others_write() {
+        let db = new();
+        let other = db.create_namespace(b"other").unwrap();
+        for root in (100..700).step_by(2) {
+            leave_quota(&db, root);
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut reused = 0;
+        thread::scope(|scope| {
+            for t in 0..3u8 {
+                let (other, done) = (&other, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        other.put(&[t], &[t; 9000]).unwrap();
+                        other.delete(&[t]).unwrap();
+                    }
+                });
+            }
+            for i in 0..300u16 {
+                let new = db.create_namespace(&i.to_be_bytes()).unwrap();
+                assert_eq!(new.quota().unwrap(), None);
+                let root = new.live.root;
+                reused += u32::from((100..700).contains(&root) && root.is_multiple_of(2));
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(reused > 50, "{reused}");
+    }
+
+    /// Every write that changes the count fails, `delete` included, until the quota is
+    /// taken away and set again.
+    #[test]
+    fn a_quota_of_the_wrong_size_can_be_set_again() {
+        let db = new();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", &[1; 9000]).unwrap();
+        a.set_quota(Some(10)).unwrap();
+        put_in_catalog(&db, &quota_key(a.live.root), &[1; 15]);
+        assert!(matches!(
+            a.put(b"l", &[1; 9000]),
+            Err(Error::Corrupt { .. })
+        ));
+        assert!(matches!(a.delete(b"k"), Err(Error::Corrupt { .. })));
+        assert!(matches!(a.set_quota(Some(20)), Err(Error::Corrupt { .. })));
+        // It changes no pages, so the count is not read.
+        a.put(b"small", b"value").unwrap();
+        assert_eq!(why(db.verify()), "bad quota");
+        a.set_quota(None).unwrap();
+        a.set_quota(Some(10)).unwrap();
+        a.delete(b"k").unwrap();
+        assert_eq!(a.quota().unwrap().unwrap().used, 1);
+        db.verify().unwrap();
+    }
+
+    #[test]
+    fn without_a_quota_writes_leave_the_catalog_alone() {
+        let db = new();
+        let space = db.create_namespace(b"a").unwrap();
+        let lsn = || {
+            db.core
+                .pager
+                .run(|| Ok(db.core.pager.read(CATALOG)?.page.lsn()))
+        };
+        let before = lsn().unwrap();
+        for i in 0..100u8 {
+            space.put(&[i; 300], &[1; 3000]).unwrap();
+        }
+        assert_eq!(lsn().unwrap(), before);
     }
 
     /// The thread that frees pages can be waiting for a checkpoint when the database

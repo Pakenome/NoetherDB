@@ -3,21 +3,26 @@
 //! Latches are taken from the root down, then the allocator, then the bitmaps.
 //! Every operation returns the LSN that has to be durable before it is answered.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noether_wal::Dir;
 
-use crate::alloc::Allocator;
-use crate::error::{Result, corrupt};
+use crate::alloc::{Allocation, Allocator};
+use crate::catalog::{CATALOG, Quota, quota_key, quota_root};
+use crate::error::{Error, Result, corrupt};
 use crate::page::{self, Identity, Kind, MAX_INTERNAL, Page, PageId, Reference, Value};
 use crate::pager::{Attempt, Change, Pager, Read, Stop, Write};
 
 /// Values outside the leaf that [`Tree::drop_part`] frees at once. The first page of
 /// each has to be in the cache at the same time.
 const DROPPED_VALUES: usize = 8;
+
+/// Pages whose old quotas [`Tree::put_new_tree`] looks for at once. Free pages are
+/// mostly taken in order, so others that take them meanwhile rarely make it look again.
+const CHECKED_ROOTS: PageId = 512;
 
 /// Result of a scan.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -60,6 +65,15 @@ pub(crate) struct Tree<'a, D: Dir> {
     pub allocator: &'a Allocator,
     pub identities: &'a Identities,
     pub root: PageId,
+    /// Of the namespace. `None` if it has no limit.
+    pub quota: Option<Limited>,
+}
+
+/// The tree belongs to a namespace with a quota.
+#[derive(Default)]
+pub(crate) struct Limited {
+    /// Latest change of the count that refused the operation.
+    pub refused_by: Cell<u64>,
 }
 
 /// A leaf and what is known from the way to it.
@@ -75,7 +89,24 @@ struct Leaf<L> {
 #[derive(Clone, Copy)]
 enum Content<'v> {
     Value(&'v [u8]),
-    NewTree,
+    NewTree(&'v OldQuotas),
+}
+
+/// Quotas left behind for pages that are free. A version that does not know quotas
+/// frees a root without them, and the next tree there would get the quota of another.
+///
+/// This version removes the quota before it frees the root, so nobody adds one for a
+/// free page, and what is known here stays true while the operation starts again.
+#[derive(Default)]
+struct OldQuotas {
+    checked: RefCell<Range<PageId>>,
+    /// Of the checked pages, the ones with a quota. Some can be in use.
+    found: RefCell<Vec<PageId>>,
+    /// Page that the new tree would have taken, but was not checked.
+    missing: Cell<Option<PageId>>,
+    /// Page with a quota that the new tree probably takes. The way to the quota is
+    /// latched too.
+    next: Cell<Option<PageId>>,
 }
 
 impl<'v> Content<'v> {
@@ -83,7 +114,7 @@ impl<'v> Content<'v> {
     fn value(self) -> &'v [u8] {
         match self {
             Content::Value(value) => value,
-            Content::NewTree => &[0; size_of::<PageId>()],
+            Content::NewTree(_) => &[0; size_of::<PageId>()],
         }
     }
 }
@@ -262,9 +293,123 @@ impl<'a, D: Dir> Tree<'a, D> {
     }
 
     /// Creates an empty tree and puts its root as the value of `key`, all in one
-    /// record, so that no crash leaves a tree that nothing refers to.
+    /// record, so that no crash leaves a tree that nothing refers to. The same record
+    /// removes the quota that an earlier tree left for that root.
+    ///
+    /// Only for the catalog.
     pub fn put_new_tree(&self, key: &[u8]) -> Result<u64> {
-        self.put_content(key, Content::NewTree)
+        self.put_content(key, Content::NewTree(&OldQuotas::default()))
+    }
+
+    /// As if others had taken pages since `checked` was checked.
+    #[cfg(test)]
+    pub fn put_new_tree_after(&self, key: &[u8], checked: Range<PageId>) -> Result<u64> {
+        let old = OldQuotas {
+            checked: RefCell::new(checked),
+            ..OldQuotas::default()
+        };
+        self.put_content(key, Content::NewTree(&old))
+    }
+
+    /// Looks for quotas of the page that is missing and the ones next to it.
+    fn look_for_quotas(&self, old: &OldQuotas) -> Result<()> {
+        let Some(id) = old.missing.take() else {
+            return Ok(());
+        };
+        let first = id - id % CHECKED_ROOTS;
+        let range = first..first.saturating_add(CHECKED_ROOTS);
+        let (start, end) = (quota_key(range.start), quota_key(range.end));
+        let (start, end) = (Bound::Included(&start[..]), Bound::Excluded(&end[..]));
+        let (scan, _) = self.scan(start, end, usize::MAX, usize::MAX)?;
+        let roots = scan.items.iter().filter_map(|(key, _)| quota_root(key));
+        *old.found.borrow_mut() = roots.collect();
+        *old.checked.borrow_mut() = range;
+        Ok(())
+    }
+
+    /// Latches for writing the pages from the root to the leaf of `key` that are not in
+    /// `path`, which has every page from the root to another leaf.
+    fn rest_of_path(&self, path: &[Write<'a>], key: &[u8]) -> Attempt<Vec<Write<'a>>> {
+        let mut rest: Vec<Write<'a>> = Vec::new();
+        let mut at = 0;
+        loop {
+            // The ways are the same down to some page, and then never meet again.
+            let page = match rest.last() {
+                Some(last) => &last.page,
+                None => &path.get(at).ok_or(Stop::Restart)?.page,
+            };
+            if page.is_leaf() {
+                return Ok(rest);
+            }
+            let (id, level) = step(page, key, &mut None)?;
+            if rest.is_empty() && path.get(at + 1).is_some_and(|next| next.page.id() == id) {
+                at += 1;
+                continue;
+            }
+            let child = self.pager.write(id)?;
+            check_level(&child.page, level)?;
+            rest.push(child);
+        }
+    }
+
+    /// Removes a small value from a tree that an operation is changing. `changes` has
+    /// its changes so far, and `latched` the other pages on the way to `key`.
+    ///
+    /// The latches of the pages that it returns must be kept until the commit.
+    fn remove_too(
+        &self,
+        changes: &mut Vec<Change<'a>>,
+        latched: Vec<Write<'a>>,
+        key: &[u8],
+        allocation: &mut Allocation<'a, D>,
+    ) -> Attempt<Vec<Change<'a>>> {
+        let before = changes.len();
+        changes.extend(latched.into_iter().map(|slot| Change {
+            page: slot.page.clone(),
+            slot,
+        }));
+        let mut is_changed = vec![true; before];
+        is_changed.resize(changes.len(), false);
+        let mut way = Vec::new();
+        let mut id = self.root;
+        loop {
+            let at = changes.iter().position(|change| change.page.id() == id);
+            let at = at.ok_or_else(|| corrupt(id, "not the expected tree page"))?;
+            way.push(at);
+            if changes[at].page.is_leaf() {
+                break;
+            }
+            id = step(&changes[at].page, key, &mut None)?.0;
+        }
+        let mut at = way.pop().ok_or(Stop::Restart)?;
+        // Without it, it was of a tree that was still being freed.
+        if let Ok(i) = changes[at].page.find(key) {
+            if let Value::Overflow(_) = changes[at].page.value(i) {
+                return Err(corrupt(changes[at].page.id(), "bad quota").into());
+            }
+            changes[at].page.remove_cell(i);
+            is_changed[at] = true;
+            // The new entry is in the tree, so the root always keeps something.
+            while changes[at].page.count() == 0 {
+                let above = way.pop();
+                let above = above.ok_or_else(|| corrupt(self.root, "empty tree"))?;
+                allocation.free(changes[at].page.id())?;
+                is_changed[at] = false;
+                at = above;
+                if changes[at].page.count() > 0 {
+                    let child = changes[at].page.child_index(key);
+                    changes[at].page.remove_child(child);
+                    is_changed[at] = true;
+                    break;
+                }
+            }
+        }
+        let mut is_changed = is_changed.into_iter();
+        let (kept, others) = std::mem::take(changes)
+            .into_iter()
+            .partition(|_| is_changed.next().unwrap_or(false));
+        *changes = kept;
+        Ok(others)
     }
 
     fn put_content(&self, key: &[u8], content: Content<'_>) -> Result<u64> {
@@ -277,7 +422,14 @@ impl<'a, D: Dir> Tree<'a, D> {
         // Almost every write only changes the leaf.
         let whole_path = Cell::new(false);
         self.pager.run(|| {
-            let path = if whole_path.get() {
+            let mut every_page = false;
+            if let Content::NewTree(old) = content {
+                self.look_for_quotas(old)?;
+                every_page = old.next.get().is_some();
+            }
+            let path = if every_page {
+                self.path_for_write(key, |_| false)?
+            } else if whole_path.get() {
                 self.path_for_write(key, |page| page.free_space() >= MAX_INTERNAL)?
             } else {
                 vec![self.leaf_for_write(key)?.latch]
@@ -295,7 +447,13 @@ impl<'a, D: Dir> Tree<'a, D> {
         whole_path: &Cell<bool>,
     ) -> Attempt<u64> {
         let value = content.value();
-        let is_new_tree = matches!(content, Content::NewTree);
+        let is_new_tree = matches!(content, Content::NewTree(_));
+        let mut others = Vec::new();
+        if let Content::NewTree(old) = content
+            && let Some(root) = old.next.get()
+        {
+            others = self.rest_of_path(&path, &quota_key(root))?;
+        }
         let slot = path.pop().ok_or(Stop::Restart)?;
         let mut leaf = slot.page.clone();
         let mut old_pages = Vec::new();
@@ -331,6 +489,7 @@ impl<'a, D: Dir> Tree<'a, D> {
             return self.pager.commit(vec![Change { slot, page: leaf }]);
         }
 
+        let counter = self.counter()?;
         let mut allocation = self.allocator.begin(self.pager);
         let mut changes = Vec::new();
         if !inline {
@@ -352,8 +511,19 @@ impl<'a, D: Dir> Tree<'a, D> {
             cell = page::leaf_cell(key, &Value::Overflow(reference));
         }
 
-        if is_new_tree {
+        let mut old_quota = None;
+        if let Content::NewTree(old) = content {
             let (id, slot) = allocation.take()?;
+            if !old.checked.borrow().contains(&id) {
+                old.missing.set(Some(id));
+                return Err(Stop::Restart);
+            }
+            if old.found.borrow().contains(&id) {
+                if old.next.replace(Some(id)) != Some(id) {
+                    return Err(Stop::Restart);
+                }
+                old_quota = Some(quota_key(id));
+            }
             let page = Page::new(Kind::Leaf, id, 0);
             changes.push(Change { slot, page });
             cell = page::leaf_cell(key, &Value::Inline(&id.to_le_bytes()));
@@ -391,9 +561,15 @@ impl<'a, D: Dir> Tree<'a, D> {
             cell = page::internal_cell(&separator, right_id);
         }
         changes.push(Change { slot, page });
+        let mut _latched = Vec::new();
+        if let Some(key) = old_quota {
+            path.append(&mut others);
+            _latched = self.remove_too(&mut changes, path, &key, &mut allocation)?;
+        }
         for id in old_pages {
             allocation.free(id)?;
         }
+        changes.extend(self.count(counter, &allocation)?);
         allocation.commit(changes)
     }
 
@@ -450,6 +626,7 @@ impl<'a, D: Dir> Tree<'a, D> {
         mut freed: Vec<PageId>,
         key: &[u8],
     ) -> Attempt<u64> {
+        let counter = self.counter()?;
         let mut allocation = self.allocator.begin(self.pager);
         let Change { mut slot, mut page } = leaf;
         let mut empty = page.count() == 0;
@@ -470,7 +647,59 @@ impl<'a, D: Dir> Tree<'a, D> {
         for id in freed {
             allocation.free(id)?;
         }
-        allocation.commit(vec![Change { slot, page }])
+        let mut changes = vec![Change { slot, page }];
+        changes.extend(self.count(counter, &allocation)?);
+        allocation.commit(changes)
+    }
+
+    /// Latches the leaf of the catalog that has the quota, if there is one.
+    ///
+    /// Call it after latching the tree and before [`Allocator::begin`]. Whoever changes
+    /// the catalog takes its latches before the allocator too, and none in other trees.
+    fn counter(&self) -> Attempt<Option<Write<'a>>> {
+        if self.quota.is_none() {
+            return Ok(None);
+        }
+        let catalog = Tree {
+            root: CATALOG,
+            quota: None,
+            ..*self
+        };
+        let leaf = catalog.leaf_for_write(&quota_key(self.root))?;
+        Ok(Some(leaf.latch))
+    }
+
+    /// Change to the count for the pages that an operation takes and frees. Refuses the
+    /// operation if it needs more pages than there are left.
+    fn count(
+        &self,
+        counter: Option<Write<'a>>,
+        allocation: &Allocation<'a, D>,
+    ) -> Attempt<Option<Change<'a>>> {
+        let (Some(slot), Some(limited)) = (counter, &self.quota) else {
+            return Ok(None);
+        };
+        let (taken, freed) = (allocation.taken, allocation.freed);
+        if taken == freed {
+            return Ok(None);
+        }
+        let missing = || corrupt(CATALOG, "the quota is missing");
+        let i = slot.page.find(&quota_key(self.root));
+        let i = i.map_err(|_| missing())?;
+        let Value::Inline(value) = slot.page.value(i) else {
+            return Err(missing().into());
+        };
+        let mut quota = Quota::decode(value)?;
+        // It can only be too low after a version that does not count. Removing keys has
+        // to work even then, and `verify` tells.
+        quota.used = quota.used.saturating_add(taken).saturating_sub(freed);
+        if taken > freed && quota.used > quota.limit {
+            limited.refused_by.set(slot.page.lsn());
+            return Err(Error::QuotaExceeded.into());
+        }
+        let mut page = slot.page.clone();
+        page.set_inline(i, &quota.encode());
+        Ok(Some(Change { slot, page }))
     }
 
     /// Removes the first leaf, or a part of it if it has many large values. Returns
@@ -581,6 +810,37 @@ impl<'a, D: Dir> Tree<'a, D> {
                 _ => return Ok((scan, lsn)),
             }
         }
+    }
+
+    /// Counts the pages, without reading the values outside the leaves. Calls `check`
+    /// before each page of the tree, and what it returns is kept until the page is read.
+    ///
+    /// Nobody else can be writing.
+    pub fn count_pages<T>(&self, check: impl Fn() -> Result<T>) -> Result<u64> {
+        let mut pages = 0;
+        let mut pending = vec![(self.root, None)];
+        while let Some((id, level)) = pending.pop() {
+            let _checked = check()?;
+            let page = self.pager.run(|| {
+                let page = &self.pager.read(id)?.page;
+                if let Some(level) = level {
+                    check_level(page, level)?;
+                }
+                Ok(page.clone())
+            })?;
+            pages += 1;
+            if !page.is_leaf() {
+                let children = (0..=page.count()).map(|i| page.child(i));
+                pending.extend(children.map(|id| (id, Some(page.level() - 1))));
+                continue;
+            }
+            for i in 0..page.count() {
+                if let Value::Overflow(reference) = page.value(i) {
+                    pages += page::overflow_count(reference.len) as u64;
+                }
+            }
+        }
+        Ok(pages)
     }
 
     /// Checks the whole tree. Adds its pages to `used` and returns its keys.
