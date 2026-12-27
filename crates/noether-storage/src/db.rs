@@ -12,7 +12,7 @@ use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
 use crate::catalog::{CATALOG, Entry, Quota, first_special, quota_key, removed_key, root_from};
 use crate::control::{self, State};
-use crate::error::{Error, Result, corrupt};
+use crate::error::{Error, Result, corrupt, from_log};
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::pager::{DATA, Pager, lock};
 use crate::record::{self, Change};
@@ -185,7 +185,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
     pub fn wait(self) -> Result<T> {
         let Core { pager, brake, .. } = self.core;
         let durable = pager.wal.wait_durable(Lsn(self.lsn));
-        durable.map_err(|e| pager.health.note(e.into()))?;
+        durable.map_err(|e| pager.health.note(from_log(e)))?;
         if let Some(hold) = self.hold {
             brake.wait(hold);
         }
@@ -210,7 +210,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
             (Ok(()), Some(hold)) => brake.then(hold, move || done(value)),
             (Ok(()), None) => done(value),
             // Before anyone hears of the failure, the database is already stopped.
-            (Err(e), _) => done(Err(health.note(e.into()))),
+            (Err(e), _) => done(Err(health.note(from_log(e)))),
         });
     }
 
@@ -266,7 +266,8 @@ impl<D: Dir> Db<D> {
                     return Err(lost("the log is missing"));
                 }
                 let file = data.open(DATA).map_err(|_| lost("no data file"))?;
-                let wal = Wal::open(log, state.database, Lsn(state.redo), log_options)?;
+                let wal = Wal::open(log, state.database, Lsn(state.redo), log_options);
+                let wal = wal.map_err(from_log)?;
                 (file, control_file, state, wal)
             }
             None => create(&data, log, log_options)?,
@@ -1039,12 +1040,12 @@ impl<D: Dir> Core<D> {
         }
         self.pager.sync()?;
         if let Some(last) = redo.0.checked_sub(1) {
-            self.pager.wal.wait_durable(Lsn(last))?;
+            self.pager.wal.wait_durable(Lsn(last)).map_err(from_log)?;
         }
         let (file, state) = &mut *control;
         let saved = state.save(file, redo.0, closing);
         saved.map_err(|e| self.pager.fail(e.kind()))?;
-        self.pager.wal.remove_before(redo)?;
+        self.pager.wal.remove_before(redo).map_err(from_log)?;
         Ok(())
     }
 }
@@ -1060,7 +1061,11 @@ impl<D: Dir> Drop for FailOnPanic<'_, D> {
 }
 
 fn lost(reason: &'static str) -> Error {
-    Error::Corrupt { page: None, reason }
+    Error::Corrupt {
+        page: None,
+        reason,
+        cause: None,
+    }
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -1122,7 +1127,7 @@ fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result
         file.write_all_at(page.bytes(), page.id() * PAGE_SIZE as u64)?;
     }
     file.sync()?;
-    let wal = Wal::open(log, state.database, Lsn::FIRST, log_options)?;
+    let wal = Wal::open(log, state.database, Lsn::FIRST, log_options).map_err(from_log)?;
     let control_file = open(CONTROL)?;
     data.sync()?;
     state.save(&control_file, Lsn::FIRST.0, false)?;
@@ -1203,7 +1208,7 @@ fn recover<D: Dir>(pager: &Pager<D>, redo: Lsn) -> Result<()> {
     });
     match failure {
         Some(e) => Err(e),
-        None => Ok(result?),
+        None => result.map_err(from_log),
     }
 }
 

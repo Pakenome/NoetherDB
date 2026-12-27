@@ -37,11 +37,7 @@ fn snapshot(disks: &Disks) -> Disks {
 }
 
 fn is_corrupt<T>(result: Result<T, Error>) -> bool {
-    use noether_wal::Error as Log;
-    matches!(
-        result,
-        Err(Error::Corrupt { .. } | Error::Log(Log::Corrupt { .. }))
-    )
+    matches!(result, Err(Error::Corrupt { .. }))
 }
 
 #[test]
