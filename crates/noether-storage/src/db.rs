@@ -1876,7 +1876,7 @@ mod tests {
                         disk.fail_write_after(0);
                         disk.fail_sync_after(0);
                     }
-                    let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+                    let (data, log) = data.crash_both(&log, &mut rng);
                     drop(db);
                     let db = open(&data, &log);
                     let is_there = db.namespace(b"new").unwrap().is_some();
