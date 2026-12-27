@@ -25,7 +25,7 @@ hdrhistogram = { version = "7", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 noether-storage = { path = "crates/noether-storage", version = "0.0.0" }
 noether-wal = { path = "crates/noether-wal", version = "0.0.0" }
-rpassword = "8"
+rpassword = "7"
 tokio = "1"
 zeroize = "1"
 
