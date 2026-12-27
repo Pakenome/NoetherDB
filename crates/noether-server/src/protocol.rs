@@ -278,7 +278,7 @@ impl<'a> Request<'a> {
         Ok(request)
     }
 
-    fn check(&self) -> Result<(), ErrorCode> {
+    pub(crate) fn check(&self) -> Result<(), ErrorCode> {
         let within = |bytes: &[u8], max, code| match bytes.len() {
             len if len == 0 || len > max => Err(code),
             _ => Ok(()),
