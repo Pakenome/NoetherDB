@@ -70,6 +70,7 @@ The catalog, which is one more tree, maps each name to its root.
 2. A thread frees the pages, one leaf at a time. After each step, what is left is a valid tree, so a crash loses no page. The last step frees the root and removes the entry, in a single WAL record. After reopening, it goes on from where it stopped. If the catalog is damaged, the database opens but frees nothing.
 
 - **Who was using it:** the removal waits for the operations in progress on the namespace. Later ones, through an old reference, get `NamespaceRemoved`, but only when the removal is durable (D5). A write from before the removal still gets its own result.
+- **List of namespaces:** in byte order, with a limit and a way to continue, like `range_scan`, and with the same consistency (D5). It leaves out the removed ones. The storage gives all the names, so hiding the internal ones is up to the server.
 - **Same name:** it can be created again at once, with another tree, and starts empty. Old references do not reach it.
 - **Reason:** the removal does not depend on the size of the namespace, and no operation ever sees a page that already belongs to another one. The formats of the pages, the WAL and the control file did not change.
 - **Cost:** the space comes back gradually, and only inside the data file, which does not shrink.
@@ -172,17 +173,15 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - The maximum share of the queue per user (D10). One user can fill the queue and delay the others.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Removing a user.
-- Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
 - Removing a namespace with a command. Only the library can, and it knows nothing about access: a new namespace with the same name keeps the access given to the old one.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
 
-- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- From the list above: TLS and the maximum share of the queue per user.
 - Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
-- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
-- Recording who created each user and who changed each password.
+- Removing a namespace also removes the accesses to it, so that a new one with the same name does not inherit them.
+- Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
 ### D10. Tokio for the network, dedicated threads for storage
@@ -280,14 +279,20 @@ Permissions:
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
 - Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
 - The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- It also refuses changes that no command makes after the ones before them, such as removing the administrator, creating a user who already has changes, or changing one who was removed. Nothing is deleted before every change is accepted. **Limit:** the creation of older users was not recorded, so in their databases a change to a name that never existed is only noticed if it needs a stored user.
 - One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
 - **Limits:** the server does not notice
   - someone who changes the files on purpose, who can also change the count;
-  - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
+  - a record with other rights, another user, or another action, if it still makes sense after the ones before it and the storage accepts its page: each page has a CRC32, but the record has no check of its own;
   - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
-- Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- Creating a user, replacing a password, and removing a user are recorded in the same place, without the password or its hash, and before they are done. So a crash never leaves one of them without a record. **Limit:** if a command fails or is interrupted, its record of a creation or of a new password can be there without the change having been made. Repeating the command makes it, and leaves another record.
+- Removing a user takes effect with its record: from then on, the user can do nothing and has no access. If a crash comes before the user is deleted, the next opening finishes it. A new user with the same name starts without access, and creating it again does not bring the old password back. The changes of the removed user stay in the record.
+- If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
+- **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
+- A server that has permissions, but is from before these records, refuses to start with a database that has them. The ones from before permissions open it and ignore everything, as said above.
+- A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 

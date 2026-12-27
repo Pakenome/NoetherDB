@@ -140,6 +140,16 @@ pub struct Namespace<'a, D: Dir = StdDir> {
     live: Arc<Live>,
 }
 
+/// Result of [`Db::list_namespaces`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Names {
+    /// In byte order.
+    pub names: Vec<Vec<u8>>,
+    /// There are more. To continue, start after the last name.
+    pub more: bool,
+}
+
 /// Result of an operation that may depend on changes that are not durable yet.
 ///
 /// A crash can still undo them, so the result is only available once they are. For a
@@ -337,6 +347,49 @@ impl<D: Dir> Db<D> {
         }
         let live = core.find(name, &lock(&core.creation))?;
         Ok(live.map(|live| Namespace { core, live }))
+    }
+
+    /// Names of the namespaces, in byte order, up to `limit` and [`MAX_SCAN`].
+    ///
+    /// These are **all** the names, also the ones that a program keeps for its own use.
+    /// Hiding them, or the ones that a user has no permission for, is up to the caller.
+    ///
+    /// A removed namespace is not listed, even if its pages are not free yet. As with
+    /// [`Namespace::range_scan`], everything in the answer is durable, but it is not a
+    /// snapshot: a namespace created or removed meanwhile can be there or not.
+    pub fn list_namespaces(&self, start: Bound<&[u8]>, limit: usize) -> Result<Names> {
+        if limit == 0 || limit > MAX_SCAN {
+            return Err(Error::InvalidLimit);
+        }
+        if let Bound::Included(name) | Bound::Excluded(name) = start
+            && name.len() > MAX_NAME
+        {
+            return Err(Error::InvalidName);
+        }
+        let core = &*self.core;
+        core.pager.check_health()?;
+        let mut names = Vec::new();
+        let mut from = start.map(<[u8]>::to_vec);
+        let mut latest = 0;
+        loop {
+            let start = from.as_ref().map(|name| &name[..]);
+            // One more, to know whether there are more.
+            let missing = limit + 1 - names.len();
+            let tree = core.tree(CATALOG);
+            let (scan, lsn) = tree.scan(start, Bound::Unbounded, missing, usize::MAX)?;
+            latest = latest.max(lsn);
+            let last = scan.items.last().map(|(name, _)| name.clone());
+            // Entries of removed trees can be between the names.
+            let found = scan.items.into_iter().map(|(name, _)| name);
+            names.extend(found.filter(|name| name.len() <= MAX_NAME));
+            match last {
+                Some(last) if scan.more && names.len() <= limit => from = Bound::Excluded(last),
+                _ => break,
+            }
+        }
+        let more = names.len() > limit;
+        names.truncate(limit);
+        core.finish(Ok((Names { names, more }, latest)))
     }
 
     /// Creates an empty namespace.
@@ -1309,6 +1362,30 @@ mod tests {
             ];
             stop_after_every_record(&data, &log, steps);
         }
+    }
+
+    /// They are in the middle of the names, and can be more than what is asked for.
+    #[test]
+    fn removed_trees_are_never_listed() {
+        let db = new();
+        let names = [vec![1], vec![255; 248], vec![255; 255]];
+        for name in &names {
+            db.create_namespace(name).unwrap();
+        }
+        for root in 1000..1050u64 {
+            let value = root.to_le_bytes();
+            db.core
+                .tree(CATALOG)
+                .put(&removed_key(root), &value)
+                .unwrap();
+        }
+        for limit in 1..=4 {
+            let list = db.list_namespaces(Bound::Unbounded, limit).unwrap();
+            assert_eq!(list.names, names[..limit.min(3)]);
+            assert_eq!(list.more, limit < 3);
+        }
+        let last = db.list_namespaces(Bound::Excluded(&names[1]), 1).unwrap();
+        assert_eq!((&last.names[..], last.more), (&names[2..], false));
     }
 
     /// The thread that frees pages can be waiting for a checkpoint when the database

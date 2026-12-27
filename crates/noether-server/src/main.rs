@@ -1,9 +1,10 @@
-//! Starts the server, or manages its users while it is stopped.
+//! Starts the server, or manages users and namespaces while it is stopped.
 //!
 //! ```text
 //! cargo run --release -p noether-server -- create-user --dir data --user ana
-//! cargo run --release -p noether-server -- --dir data --namespace app
+//! cargo run --release -p noether-server -- create-namespace --dir data --namespace app
 //! cargo run --release -p noether-server -- grant --dir data --user ana --namespace app --read
+//! cargo run --release -p noether-server -- --dir data
 //! ```
 
 mod admin;
@@ -17,8 +18,8 @@ use std::{env, io};
 
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
-    Rights, Server, Settings, UserError, create_user, grant, list_changes, list_users, revoke,
-    set_password,
+    Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_changes,
+    list_namespaces, list_users, remove_user, revoke, set_password,
 };
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
@@ -44,6 +45,12 @@ set-password            replaces the password of a user
                         it, asks for the password in the terminal. On Linux and
                         macOS, only its owner can have permission to read it
 
+remove-user             removes a user and every access that the user had
+  --user NAME           name of the user, who is not the server administrator
+
+create-namespace        creates an empty namespace, that no user can reach yet
+  --namespace NAME      a name that does not exist yet
+
 grant                   lets a user do more in a namespace
 revoke                  takes that away
   --user NAME           name of the user
@@ -52,7 +59,8 @@ revoke                  takes that away
   --write               inserting, replacing and removing values
 
 list-users              shows every user and what each one can do
-list-changes            shows every change of access, from the oldest";
+list-namespaces         shows the name of every namespace
+list-changes            shows every change of users and access, from the oldest";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -61,10 +69,25 @@ enum Command {
     Start(Arguments),
     CreateUser(Credential),
     SetPassword(Credential),
+    RemoveUser(OneUser),
+    CreateNamespace(NewNamespace),
     Grant(AccessChange),
     Revoke(AccessChange),
     ListUsers(PathBuf),
+    ListNamespaces(PathBuf),
     ListChanges(PathBuf),
+}
+
+#[derive(Debug, PartialEq)]
+struct OneUser {
+    dir: PathBuf,
+    name: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct NewNamespace {
+    dir: PathBuf,
+    name: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,9 +130,24 @@ fn main() -> ExitCode {
             println!("password replaced");
             Ok(())
         }
+        Command::RemoveUser(user) => {
+            let db = open_existing(&user.dir)?;
+            with(db, |db| remove_user(db, &user.name))?;
+            println!("user removed, with every access");
+            Ok(())
+        }
+        Command::CreateNamespace(new) => {
+            let db = open_existing(&new.dir)?;
+            with(db, |db| create_namespace(db, new.name.as_bytes()))?;
+            println!("namespace created, and no user can reach it yet; see grant in --help");
+            Ok(())
+        }
         Command::Grant(change) => change_access(change, grant),
         Command::Revoke(change) => change_access(change, revoke),
         Command::ListUsers(dir) => list(&dir, |db| Ok(admin::users(&list_users(db)?))),
+        Command::ListNamespaces(dir) => {
+            list(&dir, |db| Ok(admin::namespaces(&list_namespaces(db)?)))
+        }
         Command::ListChanges(dir) => list(&dir, |db| Ok(admin::changes(&list_changes(db)?))),
     });
     match result {
@@ -128,9 +166,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
         None => parse_start(args).map(Command::Start),
         Some("create-user") => parse_credential(args).map(Command::CreateUser),
         Some("set-password") => parse_credential(args).map(Command::SetPassword),
+        Some("remove-user") => {
+            let (dir, name) = parse_name(args, "--user")?;
+            Ok(Command::RemoveUser(OneUser { dir, name }))
+        }
+        Some("create-namespace") => {
+            let (dir, name) = parse_name(args, "--namespace")?;
+            Ok(Command::CreateNamespace(NewNamespace { dir, name }))
+        }
         Some("grant") => parse_access_change(args).map(Command::Grant),
         Some("revoke") => parse_access_change(args).map(Command::Revoke),
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
+        Some("list-namespaces") => parse_dir(args).map(Command::ListNamespaces),
         Some("list-changes") => parse_dir(args).map(Command::ListChanges),
         // Not repeated, as in `value`.
         Some(_) => Err("unknown command; see --help".into()),
@@ -178,6 +225,26 @@ fn parse_credential(mut args: impl Iterator<Item = String>) -> Result<Credential
         user: user.ok_or("--user is missing; see --help")?,
         password_file,
     })
+}
+
+/// The directory and the only other option of a command.
+fn parse_name(
+    mut args: impl Iterator<Item = String>,
+    other: &str,
+) -> Result<(PathBuf, String), Failure> {
+    let mut seen = Vec::new();
+    let (mut dir, mut other_value) = (None, None);
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
+        let value = value(&name, &["--dir", other], &mut args)?;
+        match &name[..] {
+            "--dir" => dir = Some(value.into()),
+            _ => other_value = Some(value),
+        }
+    }
+    Ok((
+        dir.ok_or("--dir is missing; see --help")?,
+        other_value.ok_or(format!("{other} is missing; see --help"))?,
+    ))
 }
 
 fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
@@ -395,8 +462,8 @@ fn password_from_file(path: &Path) -> Result<Zeroizing<String>, Failure> {
 fn start(arguments: Arguments) -> Result<(), Failure> {
     let db = open(&arguments.dir)?;
     for name in &arguments.namespaces {
-        match db.create_namespace(name.as_bytes()) {
-            Ok(_) | Err(Error::NamespaceExists) => {}
+        match create_namespace(&db, name.as_bytes()) {
+            Ok(()) | Err(UserError::Storage(Error::NamespaceExists)) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -514,7 +581,16 @@ mod tests {
             "list-users",
             "list-users --dir x --user ana",
             "list-changes --dir x extra",
+            "list-namespaces",
+            "list-namespaces --dir x --namespace app",
             "set-password --dir x",
+            "create-namespace --dir x",
+            "remove-user --dir x",
+            "remove-user --user ana",
+            "remove-user --dir x --user ana --namespace app",
+            "create-namespace --namespace app",
+            "create-namespace --dir x --namespace app --user ana",
+            "create-namespace --dir x app",
             "grant --dir x --user ana --namespace app",
             "grant --dir x --user ana --read",
             "grant --dir x --namespace app --read",
@@ -565,7 +641,16 @@ mod tests {
                     "--dir y",
                 ],
             ),
+            (
+                "remove-user --user a --dir x",
+                &["--user a", "--user b", "--dir y"],
+            ),
+            (
+                "create-namespace --namespace n --dir x",
+                &["--namespace n", "--namespace m", "--dir y"],
+            ),
             ("list-users --dir x", &["--dir x", "--dir y"]),
+            ("list-namespaces --dir x", &["--dir x", "--dir y"]),
             ("list-changes --dir x", &["--dir x", "--dir y"]),
         ] {
             assert!(parse_all(args).is_ok(), "{args}");

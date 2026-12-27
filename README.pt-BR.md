@@ -64,16 +64,16 @@ Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mant�
 
 ## Servidor
 
-Crie um usuário, com a senha pedida na hora. Inicie o servidor uma vez para criar o namespace e pare com Ctrl+C. Depois, permita que o usuário leia e grave ali e inicie de novo:
+Crie um usuário, com a senha pedida na hora, e um namespace. Permita que o usuário leia e grave ali e inicie o servidor:
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- --dir my-data --namespace users
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
 cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
 
-Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `list-users` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
+Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `remove-user`, `list-users`, `list-namespaces` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
 
 ## Próximos passos
 
