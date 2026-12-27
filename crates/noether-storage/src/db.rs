@@ -451,8 +451,15 @@ impl<D: Dir> Db<D> {
         self.core.checkpoint(false)
     }
 
-    /// Checks every page in use. Nobody else can be writing meanwhile.
-    pub fn verify(&self) -> Result<Report> {
+    /// Checks every page in use. It needs the database only for itself, because a write
+    /// meanwhile would look like damage.
+    pub fn verify(&mut self) -> Result<Report> {
+        self.verify_shared()
+    }
+
+    /// Only for the tests, which know that nobody is writing. Not a stable interface.
+    #[doc(hidden)]
+    pub fn verify_shared(&self) -> Result<Report> {
         let core = &*self.core;
         let _purging = lock(&core.purging);
         let mut used = Vec::new();
@@ -1267,7 +1274,7 @@ mod tests {
         let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
         let db = open(data.clone(), log.clone());
         db.create_namespace(b"kept").unwrap();
-        let kept = db.verify().unwrap();
+        let kept = db.verify_shared().unwrap();
         let space = db.create_namespace(b"gone").unwrap();
         for i in 0..150u16 {
             let len = if i % 4 == 0 { 9000 } else { 500 };
@@ -1275,18 +1282,18 @@ mod tests {
                 .put(&i.to_be_bytes().repeat(100), &vec![1; len])
                 .unwrap();
         }
-        let whole = db.verify().unwrap();
+        let whole = db.verify_shared().unwrap();
         let check = |lsn: u64, is_there: bool| {
             db.core.pager.wal.wait_durable(Lsn(lsn)).unwrap();
             let after = open(data.snapshot(), log.snapshot());
-            assert_eq!(after.verify().unwrap().leaked, 0);
+            assert_eq!(after.verify_shared().unwrap().leaked, 0);
             assert_eq!(after.namespace(b"gone").unwrap().is_some(), is_there);
             if is_there {
-                assert_eq!(after.verify().unwrap(), whole);
+                assert_eq!(after.verify_shared().unwrap(), whole);
                 assert!(after.remove_namespace(b"gone").unwrap());
             }
-            while after.verify().unwrap() != kept {
-                assert_eq!(after.verify().unwrap().leaked, 0);
+            while after.verify_shared().unwrap() != kept {
+                assert_eq!(after.verify_shared().unwrap().leaked, 0);
                 thread::yield_now();
             }
         };
@@ -1302,7 +1309,7 @@ mod tests {
         }
         assert!(parts > 10, "{parts}");
         check(catalog.delete_and_free(&key, Some(root)).unwrap(), false);
-        assert_eq!(db.verify().unwrap(), kept);
+        assert_eq!(db.verify_shared().unwrap(), kept);
     }
 
     /// The limit and the keys of each namespace.
@@ -1341,7 +1348,7 @@ mod tests {
         let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
         let db = open(data.clone(), log.clone());
         let (data, log) = (data.snapshot(), log.snapshot());
-        let leaked = db.verify().unwrap().leaked;
+        let leaked = db.verify_shared().unwrap().leaked;
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
         // What there is after each step, and where the log was by then.
@@ -1403,7 +1410,7 @@ mod tests {
             cut.close().unwrap();
             let db = open(data, log);
             let context = format!("after {count} of {} records", records.len());
-            assert_eq!(db.verify().unwrap().leaked, leaked, "{context}");
+            assert_eq!(db.verify_shared().unwrap().leaked, leaked, "{context}");
             let end = start.0 + count as u64;
             // The last step that is whole, and the next one if it has just a part.
             let last = states.partition_point(|(after, _)| after.0 <= end) - 1;
@@ -1562,7 +1569,7 @@ mod tests {
         for key in &keys {
             put_in_catalog(&db, key, &root);
         }
-        assert_eq!(why(db.verify()), "unknown entry");
+        assert_eq!(why(db.verify_shared()), "unknown entry");
         db.close().unwrap();
         let db = open();
         // The one that is known is freed anyway.
@@ -1570,7 +1577,7 @@ mod tests {
         while catalog.get(&removed_key(removed)).unwrap().0.is_some() {
             thread::yield_now();
         }
-        assert_eq!(why(db.verify()), "unknown entry");
+        assert_eq!(why(db.verify_shared()), "unknown entry");
         assert_eq!(
             db.namespace(b"a").unwrap().unwrap().get(b"k").unwrap(),
             Some(b"v".into())
@@ -1581,7 +1588,7 @@ mod tests {
             assert_eq!(catalog.get(key).unwrap().0.as_deref(), Some(&root[..]));
             catalog.delete(key).unwrap();
         }
-        assert_eq!(db.verify().unwrap().pages, 2);
+        assert_eq!(db.verify_shared().unwrap().pages, 2);
     }
 
     #[test]
@@ -1592,7 +1599,7 @@ mod tests {
         let key = quota_key(a.live.root);
         for used in [0, 2] {
             put_in_catalog(&db, &key, &Quota { limit: 10, used }.encode());
-            assert_eq!(why(db.verify()), "the quota has a wrong count");
+            assert_eq!(why(db.verify_shared()), "the quota has a wrong count");
         }
         // As after a version that does not count. Removing keys works, and the first
         // limit counts again.
@@ -1601,14 +1608,14 @@ mod tests {
         a.delete(b"k").unwrap();
         a.set_quota(None).unwrap();
         a.set_quota(Some(10)).unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         put_in_catalog(&db, &quota_key(999), &Quota { limit: 1, used: 1 }.encode());
-        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
         // What an orphan says does not matter, but what the others say does.
         put_in_catalog(&db, &quota_key(999), b"short");
-        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
         put_in_catalog(&db, &key, b"short");
-        assert_eq!(why(db.verify()), "bad quota");
+        assert_eq!(why(db.verify_shared()), "bad quota");
     }
 
     /// The orphans do not hide what comes after them.
@@ -1621,7 +1628,7 @@ mod tests {
         for root in 50..60 {
             leave_quota(&db, root);
         }
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         let found = (
             report.keys,
             report.pages,
@@ -1639,7 +1646,7 @@ mod tests {
         );
         // Loses the tree of `a`, without freeing it.
         db.core.tree(CATALOG).delete(b"a").unwrap();
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(
             (report.keys, report.leaked, report.orphan_quotas),
             (0, 1, 10)
@@ -1647,10 +1654,10 @@ mod tests {
         // With a tree still to be freed, it is not an orphan.
         put_in_catalog(&db, &removed_key(root), &root.to_le_bytes());
         leave_quota(&db, root);
-        assert_eq!(db.verify().unwrap().orphan_quotas, 10);
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 10);
         // One page is free but still in use.
         put_in_catalog(&db, b"b", &999_u64.to_le_bytes());
-        db.verify().unwrap_err();
+        db.verify_shared().unwrap_err();
     }
 
     /// Not even if it refers to pages that make no sense.
@@ -1670,7 +1677,7 @@ mod tests {
         let a = db.create_namespace(b"a").unwrap();
         assert_eq!((a.live.root, a.quota().unwrap()), (4, None));
         a.put(b"k", &[1; 9000]).unwrap();
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!((report.leaked, report.orphan_quotas), (2, 0));
     }
 
@@ -1696,7 +1703,7 @@ mod tests {
         catalog.delete(b"old").unwrap();
         catalog.put(b"x", &[0; 8]).unwrap();
         catalog.delete_and_free(b"x", Some(root)).unwrap();
-        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
         drop(old);
         db.close().unwrap();
         let db = open();
@@ -1704,11 +1711,11 @@ mod tests {
         assert_eq!(new.live.root, root);
         assert_eq!(new.quota().unwrap(), None);
         new.put(b"k", &[1; 60_000]).unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         new.set_quota(Some(100)).unwrap();
         assert_eq!(new.quota().unwrap().unwrap().used, 1 + 15);
         db.close().unwrap();
-        open().verify().unwrap();
+        open().verify_shared().unwrap();
     }
 
     /// The old quota goes in the record of the creation, whatever that does to the
@@ -1798,7 +1805,7 @@ mod tests {
             let expected: HashSet<_> = before.difference(&roots).copied().collect();
             assert_eq!(found, expected, "{context}");
             // `verify` checks everything, and no page is used twice.
-            let report = db.verify().unwrap();
+            let report = db.verify_shared().unwrap();
             assert_eq!(report.orphan_quotas, found.len() as u64, "{context}");
             let large = |root: &&PageId| damaged && *root % 4 == 2 && before.contains(root);
             let leaked = 2 * roots.iter().filter(large).count() as u64;
@@ -1916,7 +1923,7 @@ mod tests {
         catalog.put_new_tree_after(b"a", 512..1024).unwrap();
         let a = db.namespace(b"a").unwrap().unwrap();
         assert_eq!((a.live.root, a.quota().unwrap()), (2, None));
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 
     /// Others take and free pages, so the root can change between the attempts.
@@ -1967,12 +1974,12 @@ mod tests {
         assert!(matches!(a.set_quota(Some(20)), Err(Error::Corrupt { .. })));
         // It changes no pages, so the count is not read.
         a.put(b"small", b"value").unwrap();
-        assert_eq!(why(db.verify()), "bad quota");
+        assert_eq!(why(db.verify_shared()), "bad quota");
         a.set_quota(None).unwrap();
         a.set_quota(Some(10)).unwrap();
         a.delete(b"k").unwrap();
         assert_eq!(a.quota().unwrap().unwrap().used, 1);
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 
     #[test]

@@ -135,7 +135,7 @@ fn nothing_that_was_told_is_ever_undone() {
             (known, disk.crash(&mut Rng(seed)))
         });
         let db = open(&crashed);
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         let a = db.namespace(b"a").unwrap().unwrap();
         for w in 0..WRITERS {
             for k in 0..KEYS {

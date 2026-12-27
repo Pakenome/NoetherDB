@@ -352,7 +352,7 @@ fn failures_to_ask_neither_block_nor_hide() {
                 space.put(b"k", b"6").unwrap();
             }
             db.checkpoint().unwrap();
-            db.verify().unwrap();
+            db.verify_shared().unwrap();
             db.close().unwrap();
             assert!(dir.is_unused());
         }
@@ -601,7 +601,7 @@ fn segment_changes_are_counted() {
             );
             assert!(accepted > 100);
             assert!(spare >= 0, "{} bytes below the limit", -spare);
-            db.verify().unwrap();
+            db.verify_shared().unwrap();
         }
     });
 }
@@ -639,7 +639,7 @@ fn an_answer_older_than_a_growth_does_not_bring_space_back() {
         println!("{short:?}: accepted {accepted}, refused {refused}, {spare} KiB above");
         assert!(accepted > 30 && refused > 0);
         assert!(spare >= 0, "{} KiB below the limit", -spare);
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 }
 
@@ -691,7 +691,7 @@ fn accepted_writes_that_nobody_waits_for_always_fit() {
                 }
             });
             db.checkpoint().unwrap();
-            db.verify().unwrap();
+            db.verify_shared().unwrap();
             let (accepted, refused) = (accepted.into_inner(), refused.into_inner());
             db.close().unwrap();
             let spare = dir.plan.lowest.load(Relaxed) as i64 - (RESERVE / 2) as i64;

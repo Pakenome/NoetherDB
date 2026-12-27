@@ -158,7 +158,7 @@ fn a_crash_never_loses_what_was_confirmed() {
             let found = space(&after, b"a").get(&i.to_be_bytes()).unwrap();
             assert!(found == Some(value), "seed {seed}: lost {i}");
         }
-        after.verify().unwrap();
+        after.verify_shared().unwrap();
     }
     assert!(confirmed_in_total > 0, "nothing was confirmed in time");
 }

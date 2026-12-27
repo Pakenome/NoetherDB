@@ -51,7 +51,7 @@ fn check(db: &Db<Disk>, expected: &Values, context: &str) {
     for (key, value) in expected {
         assert!(space.get(key).unwrap().as_ref() == Some(value), "{context}");
     }
-    let report = db.verify().unwrap();
+    let report = db.verify_shared().unwrap();
     let keys = expected.len() as u64;
     assert_eq!((report.keys, report.leaked), (keys, 0), "{context}");
 }
@@ -285,7 +285,7 @@ fn failed_writes_give_their_space_back() {
         works(if how == 1 { "errors" } else { "panics" });
         leave(0);
     }
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }
 
 /// The log just moved to its second segment, whose first batch is still being

@@ -1522,7 +1522,7 @@ fn a_removed_namespace_leaves_nothing_to_another_with_the_same_name() {
 fn wait_until_freed(db: &Db<Disk>, pages: u64) {
     let start = Instant::now();
     loop {
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0);
         if report.pages <= pages {
             return;
