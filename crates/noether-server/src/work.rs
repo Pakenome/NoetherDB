@@ -1,13 +1,17 @@
 //! Threads that use the storage, so that waiting for the disk never delays the network.
+//!
+//! A request that depends on a change still on its way to the disk leaves its thread, and
+//! is answered by another one when the log tells that the change is durable. Each still
+//! holds its place in its connection and its memory, which limits how many there are.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use noether_storage::{Db, Error, Scan};
+use noether_storage::{Db, Dir, Error, Pending, Scan, StdDir};
 
 use crate::connection::Reply;
 use crate::protocol::{ErrorCode, MAX_SCAN_BYTES, Request, Response};
@@ -22,16 +26,21 @@ pub(crate) struct Job {
     pub(crate) reply: Reply,
 }
 
-pub(crate) struct Workers {
-    db: Arc<Db>,
+/// A result that had to wait for the log.
+type Finished = (Reply, Result<Outcome, Failure>);
+
+pub(crate) struct Workers<D: Dir = StdDir> {
+    db: Arc<Db<D>>,
     jobs: SyncSender<Job>,
+    /// The ones that use the storage, and last the one that answers what waited.
     threads: Vec<JoinHandle<()>>,
 }
 
-impl Workers {
-    pub(crate) fn start(db: Db, threads: usize, queue: usize) -> io::Result<Self> {
+impl<D: Dir> Workers<D> {
+    pub(crate) fn start(db: Db<D>, threads: usize, queue: usize) -> io::Result<Self> {
         let (jobs, received) = sync_channel(queue);
         let received = Arc::new(Mutex::new(received));
+        let (finished, to_answer) = channel();
         let last_report = Arc::new(Mutex::new(None));
         let mut workers = Workers {
             db: Arc::new(db),
@@ -42,9 +51,18 @@ impl Workers {
             let db = Arc::clone(&workers.db);
             let (received, last_report) = (Arc::clone(&received), Arc::clone(&last_report));
             let thread = thread::Builder::new().name("noether-storage".into());
-            let run = move || work(&db, &received, &last_report);
+            let finished = finished.clone();
+            let run = move || work(&db, &received, &finished, &last_report);
             workers.threads.push(thread.spawn(run)?);
         }
+        // Not on the thread of the log, which has to go on with the next batch.
+        let thread = thread::Builder::new().name("noether-answers".into());
+        let run = move || {
+            for (reply, result) in to_answer {
+                answer(reply, result, &last_report);
+            }
+        };
+        workers.threads.push(thread.spawn(run)?);
         Ok(workers)
     }
 
@@ -52,9 +70,11 @@ impl Workers {
         self.jobs.clone()
     }
 
-    /// Waits for the requests already in the queue. Every other sender must be gone.
-    pub(crate) fn finish(self) -> Db {
+    /// Waits for the requests already in the queue, and for the log to tell what
+    /// happened to each change. Every other sender must be gone.
+    pub(crate) fn finish(self) -> Db<D> {
         drop(self.jobs);
+        // The last one ends when nothing waits for the log anymore.
         for thread in self.threads {
             thread.join().expect("panics are caught");
         }
@@ -62,7 +82,12 @@ impl Workers {
     }
 }
 
-fn work(db: &Db, jobs: &Mutex<Receiver<Job>>, last_report: &Mutex<Option<Instant>>) {
+fn work<D: Dir>(
+    db: &Db<D>,
+    jobs: &Mutex<Receiver<Job>>,
+    finished: &Sender<Finished>,
+    last_report: &Mutex<Option<Instant>>,
+) {
     loop {
         let received = lock(jobs).recv();
         let Ok(Job { frame, reply }) = received else {
@@ -75,20 +100,33 @@ fn work(db: &Db, jobs: &Mutex<Receiver<Job>>, last_report: &Mutex<Option<Instant
         // The storage takes care of its own state.
         let result = catch_unwind(AssertUnwindSafe(|| run(db, &frame)));
         drop(frame);
-        let result = result.unwrap_or(Err(Failure::Panic));
-        reply.send(&match &result {
-            Ok(Outcome::Done) => Response::Done,
-            Ok(Outcome::Value(value)) => Response::Value(value),
-            Ok(Outcome::NotFound) => Response::NotFound,
-            Ok(Outcome::Items(scan)) => Response::Items {
-                items: scan.items.iter().map(|(k, v)| (&k[..], &v[..])).collect(),
-                more: scan.more,
-            },
-            Err(failure) => Response::Error(failure.code()),
-        });
-        if let Err(failure) = result {
-            failure.report(last_report);
+        match result.unwrap_or(Err(Failure::Panic)) {
+            Ok(pending) if !pending.is_durable() => {
+                let finished = finished.clone();
+                pending.then(move |result| {
+                    // The other side ends only after every sender is gone.
+                    let _ = finished.send((reply, result.map_err(Failure::from)));
+                });
+            }
+            Ok(pending) => answer(reply, pending.wait().map_err(Failure::from), last_report),
+            Err(failure) => answer(reply, Err(failure), last_report),
         }
+    }
+}
+
+fn answer(reply: Reply, result: Result<Outcome, Failure>, last_report: &Mutex<Option<Instant>>) {
+    reply.send(&match &result {
+        Ok(Outcome::Done) => Response::Done,
+        Ok(Outcome::Value(value)) => Response::Value(value),
+        Ok(Outcome::NotFound) => Response::NotFound,
+        Ok(Outcome::Items(scan)) => Response::Items {
+            items: scan.items.iter().map(|(k, v)| (&k[..], &v[..])).collect(),
+            more: scan.more,
+        },
+        Err(failure) => Response::Error(failure.code()),
+    });
+    if let Err(failure) = result {
+        failure.report(last_report);
     }
 }
 
@@ -141,7 +179,7 @@ impl Failure {
     }
 }
 
-fn run(db: &Db, frame: &[u8]) -> Result<Outcome, Failure> {
+fn run<'a, D: Dir>(db: &'a Db<D>, frame: &[u8]) -> Result<Pending<'a, Outcome, D>, Failure> {
     let (_, request) = Request::decode(frame).map_err(|e| Failure::Refused(e.code))?;
     let find = |name| {
         let found = db.namespace(name)?;
@@ -149,21 +187,21 @@ fn run(db: &Db, frame: &[u8]) -> Result<Outcome, Failure> {
     };
     Ok(match request {
         Request::Login { .. } => return Err(Failure::Refused(ErrorCode::LoginFailed)),
-        Request::Get { namespace, key } => match find(namespace)?.get(key)? {
-            Some(value) => Outcome::Value(value),
-            None => Outcome::NotFound,
-        },
+        Request::Get { namespace, key } => {
+            let found = find(namespace)?.start_get(key)?;
+            found.map(|value| value.map_or(Outcome::NotFound, Outcome::Value))
+        }
         Request::Put {
             namespace,
             key,
             value,
         } => {
-            find(namespace)?.put(key, value)?;
-            Outcome::Done
+            let put = find(namespace)?.start_put(key, value)?;
+            put.map(|()| Outcome::Done)
         }
         Request::Delete { namespace, key } => {
-            find(namespace)?.delete(key)?;
-            Outcome::Done
+            let delete = find(namespace)?.start_delete(key)?;
+            delete.map(|()| Outcome::Done)
         }
         Request::Scan {
             namespace,
@@ -172,10 +210,14 @@ fn run(db: &Db, frame: &[u8]) -> Result<Outcome, Failure> {
             limit,
         } => {
             let namespace = find(namespace)?;
-            Outcome::Items(namespace.range_scan(start, end, limit as usize, MAX_SCAN_BYTES)?)
+            let scan = namespace.start_range_scan(start, end, limit as usize, MAX_SCAN_BYTES)?;
+            scan.map(Outcome::Items)
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Nothing here can be left half changed by a panic.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
