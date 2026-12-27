@@ -87,7 +87,7 @@ The catalog, which is one more tree, maps each name to its root.
   - `delete` may not lower the use at once, because a leaf is freed only when it is empty. Until then, the space only serves keys that go to the same leaf.
   - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing.
   - Versions from before quotas ignore them and do not count, and their `verify` reports the entry as damage. Back in this version, `verify` tells that the count is wrong. Taking the quota away and setting it again counts from the start.
-  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An old quota whose root is not in use limits nobody, but `verify` reports it until a namespace takes that root.
+  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An orphan quota, whose root is not of a namespace, limits nobody. `verify` counts it apart and goes on, and it goes away when a namespace takes that root. Its content does not matter, so a damaged one does not stop that either. If the damage gave it pages of its own, they are not freed, and `verify` counts them as leaked.
   - A quota entry with the wrong size is damage, and it is not ignored: the writes that take or free pages fail, **`delete` included**, and so does changing the limit. Taking the quota away and setting it again fixes it.
 
 ### D3. Per-page latches, always top-down
