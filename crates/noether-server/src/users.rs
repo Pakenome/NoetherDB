@@ -10,9 +10,10 @@ use std::ops::Bound;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{self, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
-use noether_storage::{Db, MAX_SCAN};
+use noether_storage::{Db, Dir, MAX_SCAN, Namespace};
 use zeroize::Zeroizing;
 
+use crate::access::{Access, Permissions};
 use crate::protocol::{MAX_PASSWORD, Request};
 
 /// First byte of the names of internal namespaces.
@@ -31,7 +32,8 @@ pub(crate) fn is_internal(namespace: &[u8]) -> bool {
     namespace.first() == Some(&INTERNAL)
 }
 
-/// Why a user could not be created or read. It never has the name or the password.
+/// Why users or their access could not be read or changed. It never has the name or the
+/// password.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UserError {
@@ -40,10 +42,16 @@ pub enum UserError {
     InvalidName,
     /// The password is empty or larger than [`MAX_PASSWORD`].
     InvalidPassword,
-    /// There is already a user, so this would not be the first.
+    /// There is already a user with this name.
     AlreadyExists,
+    /// There is no user with this name.
+    NoSuchUser,
+    /// There is no namespace with this name.
+    NoSuchNamespace,
     /// A stored user is damaged, or was written by another version.
     Unreadable,
+    /// A stored change of access is damaged, missing, or was written by another version.
+    UnreadableAccess,
     /// The system could not provide memory or random numbers for the hash.
     Hash(password_hash::Error),
     /// The storage failed.
@@ -59,10 +67,15 @@ impl fmt::Display for UserError {
             UserError::InvalidPassword => {
                 write!(f, "the password is empty or above {MAX_PASSWORD} bytes")
             }
-            UserError::AlreadyExists => f.write_str("there is already a user"),
+            UserError::AlreadyExists => f.write_str("there is already a user with this name"),
+            UserError::NoSuchUser => f.write_str("there is no user with this name"),
+            UserError::NoSuchNamespace => f.write_str("there is no namespace with this name"),
             UserError::Unreadable => {
                 f.write_str("a stored user is damaged or was written by another version")
             }
+            UserError::UnreadableAccess => f.write_str(
+                "a stored change of access is damaged, missing or was written by another version",
+            ),
             UserError::Hash(e) => write!(f, "could not hash the password: {e}"),
             UserError::Storage(e) => e.fmt(f),
         }
@@ -83,29 +96,107 @@ impl From<password_hash::Error> for UserError {
     }
 }
 
-/// Creates the first user. Fails if there is already one.
+/// Whether a user can have this name. The same rules as in a login.
+pub(crate) fn is_valid_name(user: &str) -> bool {
+    let password = "x";
+    Request::Login { user, password }.check().is_ok()
+}
+
+/// Creates a user, who can reach no namespace until [`crate::grant`]. The first one is
+/// the server administrator, which gives no access to data either.
 ///
-/// It returns only after the user is durable. The password itself is not stored.
-pub fn create_first_user(db: &Db, user: &str, password: &str) -> Result<(), UserError> {
-    // The same rules as in a login, or the user could never log in.
-    let valid = |user, password| Request::Login { user, password }.check().is_ok();
-    if !valid(user, "x") {
+/// It returns only after the user is durable. The password itself is not stored. Two
+/// threads must not change users or access at the same time.
+pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(), UserError> {
+    if !is_valid_name(user) {
         return Err(UserError::InvalidName);
     }
-    if !valid("x", password) {
-        return Err(UserError::InvalidPassword);
-    }
-    let users = match db.namespace(USERS)? {
-        Some(users) => users,
-        None => db.create_namespace(USERS)?,
-    };
-    let any = users.range_scan(Bound::Unbounded, Bound::Unbounded, 1, usize::MAX)?;
-    if !any.items.is_empty() {
+    let record = new_record(password)?;
+    let mut permissions = Permissions::load(db)?;
+    let names = user_names(db)?;
+    if names.iter().any(|name| name == user) {
         return Err(UserError::AlreadyExists);
     }
+    // Before the user, so that a crash never leaves two users and no way to tell which
+    // one was the first.
+    match &names[..] {
+        [] => permissions.set_administrator(db, user)?,
+        // From before permissions, when there was only one user.
+        [only] if !permissions.has_administrator() => permissions.set_administrator(db, only)?,
+        _ => {}
+    }
+    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
+}
+
+/// Replaces the password of a user. The access stays the same. The rest is as in
+/// [`create_user`].
+pub fn set_password<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(), UserError> {
+    let record = new_record(password)?;
+    if !user_exists(db, user)? {
+        return Err(UserError::NoSuchUser);
+    }
+    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
+}
+
+fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
+    // The same rules as in a login, or the user could never log in.
+    let user = "x";
+    if (Request::Login { user, password }).check().is_err() {
+        return Err(UserError::InvalidPassword);
+    }
     let hash = argon2().hash_password(password.as_bytes())?.to_string();
-    let record = [&[RECORD], hash.as_bytes()].concat();
-    Ok(users.put(user.as_bytes(), &record)?)
+    Ok([&[RECORD], hash.as_bytes()].concat())
+}
+
+pub(crate) fn user_exists<D: Dir>(db: &Db<D>, user: &str) -> Result<bool, UserError> {
+    match db.namespace(USERS)? {
+        Some(users) if is_valid_name(user) => Ok(users.get(user.as_bytes())?.is_some()),
+        _ => Ok(false),
+    }
+}
+
+/// In order.
+pub(crate) fn user_names<D: Dir>(db: &Db<D>) -> Result<Vec<String>, UserError> {
+    let mut names = Vec::new();
+    for_each(db, USERS, |name, _| {
+        names.push(String::from_utf8(name.to_vec()).map_err(|_| UserError::Unreadable)?);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Finds an internal namespace, or creates it.
+pub(crate) fn create_internal<'a, D: Dir>(
+    db: &'a Db<D>,
+    name: &[u8],
+) -> Result<Namespace<'a, D>, UserError> {
+    Ok(match db.namespace(name)? {
+        Some(namespace) => namespace,
+        None => db.create_namespace(name)?,
+    })
+}
+
+/// Reads every key and value of an internal namespace, in order. It may not exist yet.
+pub(crate) fn for_each<D: Dir>(
+    db: &Db<D>,
+    name: &[u8],
+    mut each: impl FnMut(&[u8], &[u8]) -> Result<(), UserError>,
+) -> Result<(), UserError> {
+    let Some(namespace) = db.namespace(name)? else {
+        return Ok(());
+    };
+    let mut from = Bound::Unbounded;
+    loop {
+        let start = from.as_ref().map(|key: &Vec<u8>| &key[..]);
+        let scan = namespace.range_scan(start, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
+        for (key, value) in &scan.items {
+            each(key, value)?;
+        }
+        match scan.items.into_iter().next_back() {
+            Some((last, _)) if scan.more => from = Bound::Excluded(last),
+            _ => return Ok(()),
+        }
+    }
 }
 
 fn argon2() -> Argon2<'static> {
@@ -114,64 +205,65 @@ fn argon2() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-/// Every user, read when the server starts. They cannot change while it runs, because
-/// only one program can have the database open.
+/// Every user and what each one can do, read when the server starts. They cannot change
+/// while it runs, because only one program can have the database open.
 pub(crate) struct Users {
-    hashes: HashMap<String, PasswordHash>,
+    users: HashMap<String, User>,
     /// Checked for users that do not exist, so that they take the same work.
     nobody: PasswordHash,
 }
 
+struct User {
+    hash: PasswordHash,
+    access: Access,
+}
+
 impl Users {
-    pub(crate) fn load(db: &Db) -> Result<Self, UserError> {
+    pub(crate) fn load<D: Dir>(db: &Db<D>) -> Result<Self, UserError> {
         let random = Zeroizing::new(password_hash::generate_salt());
         let nobody = argon2().hash_password(&*random)?;
-        let mut hashes = HashMap::new();
-        let Some(users) = db.namespace(USERS)? else {
-            return Ok(Users { hashes, nobody });
-        };
-        let mut from = Bound::Unbounded;
-        loop {
-            let start = from.as_ref().map(|name: &Vec<u8>| &name[..]);
-            let scan = users.range_scan(start, Bound::Unbounded, MAX_SCAN, usize::MAX)?;
-            for (name, record) in &scan.items {
-                let (name, hash) = read(name, record, &nobody).ok_or(UserError::Unreadable)?;
-                hashes.insert(name, hash);
-            }
-            match scan.items.into_iter().next_back() {
-                Some((last, _)) if scan.more => from = Bound::Excluded(last),
-                _ => return Ok(Users { hashes, nobody }),
-            }
-        }
+        let mut permissions = Permissions::load(db)?;
+        let mut users = HashMap::new();
+        for_each(db, USERS, |name, record| {
+            let (name, hash) = read(name, record, &nobody).ok_or(UserError::Unreadable)?;
+            let access = permissions.take(&name);
+            users.insert(name, User { hash, access });
+            Ok(())
+        })?;
+        Ok(Users { users, nobody })
     }
 
     /// Without any user.
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         let nobody = argon2().hash_password(b"x").unwrap();
-        let hashes = HashMap::new();
-        Users { hashes, nobody }
+        let users = HashMap::new();
+        Users { users, nobody }
     }
 
+    /// One user, who can reach everything.
     #[cfg(test)]
     pub(crate) fn one(user: &str, password: &str) -> Self {
         let mut users = Users::none();
         let hash = argon2().hash_password(password.as_bytes()).unwrap();
-        users.hashes.insert(user.into(), hash);
+        let access = Access::Everything;
+        users.users.insert(user.into(), User { hash, access });
         users
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
+        self.users.is_empty()
     }
 
-    /// Checks a password. It takes tens of milliseconds and 19 MiB, also when the user
-    /// does not exist.
-    pub(crate) fn verify(&self, user: &str, password: &str) -> bool {
-        let found = self.hashes.get(user);
-        let hash = found.unwrap_or(&self.nobody);
+    /// Checks a password, and returns what the user can do. It takes tens of milliseconds
+    /// and 19 MiB, also when the user does not exist.
+    pub(crate) fn verify(&self, user: &str, password: &str) -> Option<Access> {
+        let found = self.users.get(user);
+        let hash = found.map_or(&self.nobody, |user| &user.hash);
         let matches = argon2().verify_password(password.as_bytes(), hash);
-        matches.is_ok() && found.is_some()
+        found
+            .filter(|_| matches.is_ok())
+            .map(|user| user.access.clone())
     }
 }
 

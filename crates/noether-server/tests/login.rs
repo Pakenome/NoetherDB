@@ -1,183 +1,20 @@
 //! Users, logins and what happens before them, over real connections.
 
+mod common;
+
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::ops::Bound;
-use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread::{self, JoinHandle};
+use std::net::{Shutdown, TcpStream};
+use std::process::Stdio;
+use std::thread;
 use std::time::{Duration, Instant};
-use std::{env, fs};
 
+use common::*;
 use noether_server::protocol::{
-    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_PASSWORD, MAX_USER, Request, Response,
-    VERSION, frame_len,
+    ErrorCode, LEN, MAX_FRAME_BEFORE_LOGIN, MAX_PASSWORD, MAX_USER, Request, Response, VERSION,
 };
-use noether_server::{Server, Settings, UserError, create_first_user};
-use noether_storage::{Db, MAX_VALUE, Options};
-use tokio::sync::oneshot;
-
-const PATIENCE: Duration = Duration::from_secs(20);
-const USER: &str = "ana";
-const PASSWORD: &str = "correct horse battery";
-const WRONG: &str = "wrong horse battery";
-/// Where the server keeps the users.
-const INTERNAL: &[u8] = b"\0users";
-
-/// A directory that is removed at the end.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Folder(env::temp_dir().join(format!("noether-login-{}-{n}", process::id())))
-    }
-
-    fn open(&self) -> Db {
-        Db::open(&self.0, Options::default()).unwrap()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Running {
-    address: SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<Db>>,
-    _folder: Folder,
-}
-
-/// A server with the namespace `app` and one user.
-fn start(settings: Settings) -> Running {
-    start_with(settings, true)
-}
-
-fn start_with(settings: Settings, login: bool) -> Running {
-    let folder = Folder::new();
-    let db = folder.open();
-    db.create_namespace(b"app").unwrap();
-    create_first_user(&db, USER, PASSWORD).unwrap();
-    let (stop, stopped) = oneshot::channel();
-    let (ready, address) = std::sync::mpsc::channel();
-    let thread = thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let server = match login {
-                true => Server::bind(db, 0, settings).await,
-                false => Server::bind_without_login(db, 0, settings).await,
-            };
-            let server = server.unwrap();
-            ready.send(server.local_addr().unwrap()).unwrap();
-            server.run(async { drop(stopped.await) }).await
-        })
-    });
-    Running {
-        address: address.recv().unwrap(),
-        stop: Some(stop),
-        thread: Some(thread),
-        _folder: folder,
-    }
-}
-
-impl Running {
-    fn connect(&self) -> Client {
-        let stream = TcpStream::connect(self.address).unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        stream.set_write_timeout(Some(PATIENCE)).unwrap();
-        stream.set_nodelay(true).unwrap();
-        Client(stream)
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        drop(self.stop.take());
-        let ended = self.thread.take().unwrap().join();
-        if !thread::panicking() {
-            ended.unwrap().close().unwrap();
-        }
-    }
-}
-
-struct Client(TcpStream);
-
-impl Client {
-    fn send(&mut self, id: u64, request: Request<'_>) {
-        let mut out = Vec::new();
-        request.encode(id, &mut out).unwrap();
-        self.0.write_all(&out).unwrap();
-    }
-
-    fn frame(&mut self) -> Vec<u8> {
-        let mut field = [0; LEN];
-        self.0.read_exact(&mut field).unwrap();
-        let mut frame = vec![0; frame_len(field, MAX_FRAME).unwrap()];
-        self.0.read_exact(&mut frame).unwrap();
-        frame
-    }
-
-    fn expect(&mut self, id: u64, response: Response<'_>) {
-        assert_eq!(Response::decode(&self.frame()), Ok((id, response)));
-    }
-
-    fn ask(&mut self, request: Request<'_>, response: Response<'_>) {
-        self.send(1, request);
-        self.expect(1, response);
-    }
-
-    fn log_in(&mut self) {
-        self.ask(login(USER, PASSWORD), Response::Done);
-    }
-
-    fn expect_end(&mut self) {
-        use ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
-        match self.0.read(&mut [0]) {
-            Ok(n) => assert_eq!(n, 0),
-            Err(e) => assert!(
-                matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset),
-                "{e}"
-            ),
-        }
-    }
-}
-
-fn login<'a>(user: &'a str, password: &'a str) -> Request<'a> {
-    Request::Login { user, password }
-}
-
-fn error<'a>(code: ErrorCode) -> Response<'a> {
-    Response::Error(code)
-}
-
-/// One request of each kind.
-fn requests(namespace: &[u8]) -> [Request<'_>; 4] {
-    let (key, value) = (b"ana", b"x");
-    [
-        Request::Get { namespace, key },
-        Request::Put {
-            namespace,
-            key,
-            value,
-        },
-        Request::Delete { namespace, key },
-        Request::Scan {
-            namespace,
-            start: Bound::Unbounded,
-            end: Bound::Unbounded,
-            limit: 10,
-        },
-    ]
-}
-
-fn get() -> Request<'static> {
-    requests(b"app")[0]
-}
+use noether_server::{Server, Settings, UserError, create_user};
+use noether_storage::MAX_VALUE;
 
 #[test]
 fn only_the_right_user_and_password_are_accepted() {
@@ -395,23 +232,22 @@ fn requests_never_reach_the_users() {
 }
 
 #[test]
-fn only_the_first_user_can_be_created() {
+fn a_user_needs_a_valid_name_that_is_not_taken() {
     let folder = Folder::new();
     let db = folder.open();
     let long = "x".repeat(MAX_USER + 1);
     for user in ["", "a\nb", &long] {
-        let refused = create_first_user(&db, user, PASSWORD);
+        let refused = create_user(&db, user, PASSWORD);
         assert!(matches!(refused, Err(UserError::InvalidName)));
     }
     for password in ["", &"x".repeat(MAX_PASSWORD + 1)] {
-        let refused = create_first_user(&db, USER, password);
+        let refused = create_user(&db, USER, password);
         assert!(matches!(refused, Err(UserError::InvalidPassword)));
     }
-    create_first_user(&db, USER, PASSWORD).unwrap();
-    for user in [USER, "bia"] {
-        let refused = create_first_user(&db, user, WRONG);
-        assert!(matches!(refused, Err(UserError::AlreadyExists)));
-    }
+    create_user(&db, USER, PASSWORD).unwrap();
+    let refused = create_user(&db, USER, WRONG);
+    assert!(matches!(refused, Err(UserError::AlreadyExists)));
+    create_user(&db, "bia", WRONG).unwrap();
     db.close().unwrap();
 }
 
@@ -419,7 +255,7 @@ fn only_the_first_user_can_be_created() {
 fn a_damaged_user_stops_the_start_and_is_not_shown() {
     let folder = Folder::new();
     let db = folder.open();
-    create_first_user(&db, USER, PASSWORD).unwrap();
+    create_user(&db, USER, PASSWORD).unwrap();
     let users = db.namespace(INTERNAL).unwrap().unwrap();
     users.put(USER.as_bytes(), b"\x01secret").unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -447,34 +283,6 @@ fn login_limits_cannot_be_turned_off() {
         change(&mut settings);
         assert!(settings.check().is_err(), "{settings:?}");
     }
-}
-
-fn program(args: &[&str], folder: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_noether-server"));
-    command.args(args).arg("--dir").arg(folder);
-    command.stdin(Stdio::null());
-    command
-}
-
-/// Writes a password file that only its owner can read, or the program refuses it.
-fn write_private(file: &Path, contents: &[u8]) {
-    fs::write(file, contents).unwrap();
-    #[cfg(unix)]
-    set_mode(file, 0o600);
-}
-
-#[cfg(unix)]
-fn set_mode(file: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// Everything that the program wrote, which can never have the password.
-fn text(output: &Output) -> String {
-    let text = [&output.stdout[..], &output.stderr[..]].concat();
-    let text = String::from_utf8(text).unwrap();
-    assert!(!text.contains("horse"), "{text}");
-    text
 }
 
 #[test]
@@ -705,34 +513,10 @@ fn stopping_with_logins_in_line_is_quick() {
             ));
         }
     }
-    let refused = create_first_user(&db, "bia", PASSWORD);
+    let refused = create_user(&db, USER, PASSWORD);
     assert!(matches!(refused, Err(UserError::AlreadyExists)));
     // `Running` would do this.
     server.thread = Some(thread::spawn(move || db));
-}
-
-/// Starts the program and returns where it listens, or what it wrote before ending.
-fn run_program(args: &[&str], dir: &Path) -> Result<(process::Child, String), String> {
-    let mut command = program(args, dir);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let mut line = Vec::new();
-    let stdout = child.stdout.as_mut().unwrap();
-    let mut byte = [0];
-    while stdout.read(&mut byte).unwrap() > 0 && byte != *b"\n" {
-        line.push(byte[0]);
-    }
-    let line = String::from_utf8(line).unwrap();
-    match line.strip_prefix("listening on ") {
-        Some(address) => Ok((child, address.trim_end().into())),
-        None => Err(text(&child.wait_with_output().unwrap())),
-    }
-}
-
-fn connect_to(address: &str) -> Client {
-    let stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    Client(stream)
 }
 
 /// The program ends at any moment while it creates the user. Afterwards, either the

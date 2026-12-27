@@ -1,0 +1,394 @@
+//! Who can read and write each namespace.
+//!
+//! Only the changes are stored, and never the result of them: what each user can do
+//! comes from reading every change in order. So a change and its record are the same
+//! write, and a crash cannot leave one without the other.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use noether_storage::{Db, Dir, MAX_NAME};
+
+use crate::users::{
+    UserError, create_internal, for_each, is_internal, is_valid_name, user_exists, user_names,
+};
+
+/// Key: number of the change, from zero, in big-endian order. Value: see
+/// [`Change::encode`].
+pub(crate) const CHANGES: &[u8] = b"\0access";
+/// Version of the format of each change.
+const RECORD: u8 = 1;
+
+const GRANT: u8 = 1;
+const REVOKE: u8 = 2;
+const MAKE_ADMINISTRATOR: u8 = 3;
+
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+
+/// What a user can do in a namespace. Nothing, by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    /// Read values and ranges.
+    pub read: bool,
+    /// Insert, replace and remove values.
+    pub write: bool,
+}
+
+impl Rights {
+    /// Neither reading nor writing.
+    pub fn is_empty(self) -> bool {
+        !self.read && !self.write
+    }
+
+    fn bits(self) -> u8 {
+        u8::from(self.read) * READ + u8::from(self.write) * WRITE
+    }
+
+    fn from_bits(bits: u8) -> Option<Self> {
+        (bits & !(READ | WRITE) == 0).then_some(Rights {
+            read: bits & READ != 0,
+            write: bits & WRITE != 0,
+        })
+    }
+
+    fn with(self, other: Rights) -> Self {
+        Rights {
+            read: self.read || other.read,
+            write: self.write || other.write,
+        }
+    }
+
+    fn without(self, other: Rights) -> Self {
+        Rights {
+            read: self.read && !other.read,
+            write: self.write && !other.write,
+        }
+    }
+}
+
+/// Namespaces and rights of one user.
+type Grants = BTreeMap<Vec<u8>, Rights>;
+
+/// What a connection can reach.
+#[derive(Clone)]
+pub(crate) enum Access {
+    /// There is no login.
+    Everything,
+    /// Only these. Every other namespace is refused, whether it exists or not.
+    Only(Arc<Grants>),
+}
+
+impl Access {
+    /// Whether every one of these rights was granted in this namespace.
+    pub(crate) fn allows(&self, namespace: &[u8], needed: Rights) -> bool {
+        // Nobody can reach these, not even without login.
+        if is_internal(namespace) {
+            return false;
+        }
+        match self {
+            Access::Everything => true,
+            Access::Only(grants) => {
+                let granted = grants.get(namespace).copied().unwrap_or_default();
+                !needed.is_empty() && needed.without(granted).is_empty()
+            }
+        }
+    }
+}
+
+/// Without the names of the namespaces.
+impl fmt::Debug for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Access::Everything => "Everything",
+            Access::Only(_) => "Only",
+        })
+    }
+}
+
+/// What changed in the access of a user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Action {
+    /// These rights in this namespace were given.
+    Grant(Vec<u8>, Rights),
+    /// These rights in this namespace were taken away.
+    Revoke(Vec<u8>, Rights),
+    /// The user became the server administrator. This does not let them read or write
+    /// any data.
+    MakeAdministrator,
+}
+
+/// The record of one change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Change {
+    /// When it was made, in whole seconds, by the clock of the system.
+    pub when: SystemTime,
+    /// User who made it, or `None` for whoever ran a command on this computer.
+    pub by: Option<String>,
+    /// User whose access changed.
+    pub user: String,
+    /// What changed.
+    pub action: Action,
+}
+
+impl Change {
+    /// By whoever is running this program, now.
+    fn local(user: &str, action: Action) -> Self {
+        // A clock before 1970 is as wrong as 1970 itself.
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        Change {
+            when: UNIX_EPOCH + Duration::from_secs(since.unwrap_or_default().as_secs()),
+            by: None,
+            user: user.into(),
+            action,
+        }
+    }
+
+    /// Version, action, rights, seconds since 1970 (8 bytes, little-endian), who made
+    /// it and whose access changed (each after its length in one byte), and the
+    /// namespace. Whoever ran a command on this computer is an empty name.
+    fn encode(&self) -> Vec<u8> {
+        let none = Rights::default();
+        let (action, rights, namespace) = match &self.action {
+            Action::Grant(namespace, rights) => (GRANT, *rights, &namespace[..]),
+            Action::Revoke(namespace, rights) => (REVOKE, *rights, &namespace[..]),
+            Action::MakeAdministrator => (MAKE_ADMINISTRATOR, none, &[][..]),
+        };
+        let since = self.when.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut record = vec![RECORD, action, rights.bits()];
+        record.extend(since.as_secs().to_le_bytes());
+        for name in [self.by.as_deref().unwrap_or_default(), &self.user] {
+            // The names were checked, and are much shorter than this.
+            record.push(name.len() as u8);
+            record.extend(name.as_bytes());
+        }
+        record.extend(namespace);
+        record
+    }
+
+    /// Accepts only what [`Change::encode`] writes.
+    fn decode(record: &[u8]) -> Option<Self> {
+        let ([version, action, rights], rest) = record.split_first_chunk()?;
+        let (seconds, rest) = rest.split_first_chunk()?;
+        let (by, rest) = split_name(rest)?;
+        let (user, namespace) = split_name(rest)?;
+        let rights = Rights::from_bits(*rights)?;
+        let has_target = !rights.is_empty()
+            && (1..=MAX_NAME).contains(&namespace.len())
+            && !is_internal(namespace);
+        let action = match *action {
+            GRANT if has_target => Action::Grant(namespace.into(), rights),
+            REVOKE if has_target => Action::Revoke(namespace.into(), rights),
+            MAKE_ADMINISTRATOR if rights.is_empty() && namespace.is_empty() => {
+                Action::MakeAdministrator
+            }
+            _ => return None,
+        };
+        if *version != RECORD || !is_valid_name(user) {
+            return None;
+        }
+        let seconds = Duration::from_secs(u64::from_le_bytes(*seconds));
+        Some(Change {
+            when: UNIX_EPOCH.checked_add(seconds)?,
+            by: match by {
+                "" => None,
+                by if is_valid_name(by) => Some(by.into()),
+                _ => return None,
+            },
+            user: user.into(),
+            action,
+        })
+    }
+}
+
+fn split_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    let (len, rest) = bytes.split_first()?;
+    let (name, rest) = rest.split_at_checked((*len).into())?;
+    Some((str::from_utf8(name).ok()?, rest))
+}
+
+/// The result of every change so far.
+#[derive(Default)]
+pub(crate) struct Permissions {
+    grants: HashMap<String, Grants>,
+    administrator: Option<String>,
+    /// Number of the next change.
+    next: u64,
+}
+
+impl Permissions {
+    pub(crate) fn load<D: Dir>(db: &Db<D>) -> Result<Self, UserError> {
+        let mut permissions = Permissions::default();
+        read_changes(db, |change| permissions.apply(change))?;
+        Ok(permissions)
+    }
+
+    fn apply(&mut self, change: Change) {
+        self.next += 1;
+        let before = |namespace: &[u8]| self.granted(&change.user, namespace);
+        let (namespace, after) = match change.action {
+            Action::Grant(namespace, rights) => {
+                let after = before(&namespace).with(rights);
+                (namespace, after)
+            }
+            Action::Revoke(namespace, rights) => {
+                let after = before(&namespace).without(rights);
+                (namespace, after)
+            }
+            Action::MakeAdministrator => {
+                self.administrator = Some(change.user);
+                return;
+            }
+        };
+        let grants = self.grants.entry(change.user).or_default();
+        match after.is_empty() {
+            true => grants.remove(&namespace),
+            false => grants.insert(namespace, after),
+        };
+    }
+
+    fn granted(&self, user: &str, namespace: &[u8]) -> Rights {
+        let grants = self.grants.get(user);
+        let rights = grants.and_then(|grants| grants.get(namespace));
+        rights.copied().unwrap_or_default()
+    }
+
+    /// Takes the access of a user out. One without any grant can reach nothing.
+    pub(crate) fn take(&mut self, user: &str) -> Access {
+        Access::Only(Arc::new(self.grants.remove(user).unwrap_or_default()))
+    }
+
+    fn record<D: Dir>(&mut self, db: &Db<D>, change: Change) -> Result<(), UserError> {
+        let changes = create_internal(db, CHANGES)?;
+        changes.put(&self.next.to_be_bytes(), &change.encode())?;
+        self.apply(change);
+        Ok(())
+    }
+
+    /// Remembers who is the server administrator, before there are other users and
+    /// nobody can tell which one came first. `only` is the first user.
+    pub(crate) fn set_administrator<D: Dir>(
+        &mut self,
+        db: &Db<D>,
+        only: &str,
+    ) -> Result<(), UserError> {
+        if self.administrator.as_deref() == Some(only) {
+            return Ok(());
+        }
+        self.record(db, Change::local(only, Action::MakeAdministrator))
+    }
+
+    pub(crate) fn has_administrator(&self) -> bool {
+        self.administrator.is_some()
+    }
+}
+
+/// Reads every change, in order. One that is damaged or missing is an error, because it
+/// could be the one that took an access away.
+fn read_changes<D: Dir>(db: &Db<D>, mut each: impl FnMut(Change)) -> Result<(), UserError> {
+    let mut next = 0_u64;
+    for_each(db, CHANGES, |key, record| {
+        let change = Change::decode(record).filter(|_| key == next.to_be_bytes());
+        each(change.ok_or(UserError::UnreadableAccess)?);
+        next += 1;
+        Ok(())
+    })
+}
+
+/// Lets a user do more in a namespace. Returns whether anything changed: rights that
+/// the user already had are not recorded again.
+///
+/// It returns only after the change is durable. A server sees it when it starts. Two
+/// threads must not change users or access at the same time.
+pub fn grant<D: Dir>(
+    db: &Db<D>,
+    user: &str,
+    namespace: &[u8],
+    rights: Rights,
+) -> Result<bool, UserError> {
+    let mut permissions = check_change(db, user, namespace)?;
+    let missing = rights.without(permissions.granted(user, namespace));
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let action = Action::Grant(namespace.into(), missing);
+    permissions.record(db, Change::local(user, action))?;
+    Ok(true)
+}
+
+/// Takes rights of a user in a namespace away. The rest is as in [`grant`].
+pub fn revoke<D: Dir>(
+    db: &Db<D>,
+    user: &str,
+    namespace: &[u8],
+    rights: Rights,
+) -> Result<bool, UserError> {
+    let mut permissions = check_change(db, user, namespace)?;
+    let granted = permissions.granted(user, namespace);
+    let taken = granted.without(granted.without(rights));
+    if taken.is_empty() {
+        return Ok(false);
+    }
+    let action = Action::Revoke(namespace.into(), taken);
+    permissions.record(db, Change::local(user, action))?;
+    Ok(true)
+}
+
+fn check_change<D: Dir>(
+    db: &Db<D>,
+    user: &str,
+    namespace: &[u8],
+) -> Result<Permissions, UserError> {
+    if !user_exists(db, user)? {
+        return Err(UserError::NoSuchUser);
+    }
+    // The storage refuses names with a wrong size.
+    let is_valid = (1..=MAX_NAME).contains(&namespace.len()) && !is_internal(namespace);
+    if !is_valid || db.namespace(namespace)?.is_none() {
+        return Err(UserError::NoSuchNamespace);
+    }
+    Permissions::load(db)
+}
+
+/// A user, without the hash of the password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UserInfo {
+    /// Name of the user.
+    pub name: String,
+    /// Whether this is the server administrator, which gives no access to data.
+    pub administrator: bool,
+    /// Every namespace that the user can read or write.
+    pub access: BTreeMap<Vec<u8>, Rights>,
+}
+
+/// Every user and what each one can do, in order of name.
+pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
+    let mut permissions = Permissions::load(db)?;
+    let names = user_names(db)?;
+    // Databases from before permissions have only the first user, and no record of it.
+    let administrator = match (permissions.administrator.take(), &names[..]) {
+        (None, [only]) => Some(only.clone()),
+        (administrator, _) => administrator,
+    };
+    let users = names.into_iter().map(|name| UserInfo {
+        administrator: administrator.as_deref() == Some(&name),
+        access: permissions.grants.remove(&name).unwrap_or_default(),
+        name,
+    });
+    Ok(users.collect())
+}
+
+/// Every change of access since the database was created, from the oldest.
+pub fn list_changes<D: Dir>(db: &Db<D>) -> Result<Vec<Change>, UserError> {
+    let mut changes = Vec::new();
+    read_changes(db, |change| changes.push(change))?;
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests;
