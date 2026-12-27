@@ -164,6 +164,7 @@ fn start(settings: Settings) -> Running {
         jobs: workers.queue(),
         memory: Arc::new(Semaphore::new(settings.memory)),
         settings,
+        logins: None,
         stopped,
     });
     let runtime = Runtime::new().unwrap();
@@ -181,7 +182,7 @@ fn start(settings: Settings) -> Running {
                 stream = listener.accept() => stream.unwrap().0,
             };
             let shared = Arc::clone(&shared);
-            let serve = async move { serve(stream, &shared).await };
+            let serve = async move { serve(stream, [127, 0, 0, 1].into(), &shared).await };
             accepted.lock().await.spawn(serve);
         }
     });
