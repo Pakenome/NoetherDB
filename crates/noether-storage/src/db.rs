@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -57,6 +58,36 @@ pub struct Options {
     pub reserve: u64,
 }
 
+impl Options {
+    /// Changes [`Options::cache_pages`].
+    #[must_use]
+    pub fn with_cache_pages(mut self, pages: usize) -> Self {
+        self.cache_pages = pages;
+        self
+    }
+
+    /// Changes [`Options::max_log_size`].
+    #[must_use]
+    pub fn with_max_log_size(mut self, bytes: u64) -> Self {
+        self.max_log_size = bytes;
+        self
+    }
+
+    /// Changes [`Options::max_write_delay`].
+    #[must_use]
+    pub fn with_max_write_delay(mut self, delay: Duration) -> Self {
+        self.max_write_delay = delay;
+        self
+    }
+
+    /// Changes [`Options::reserve`].
+    #[must_use]
+    pub fn with_reserve(mut self, bytes: u64) -> Self {
+        self.reserve = bytes;
+        self
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -109,6 +140,13 @@ pub struct Db<D: Dir = StdDir> {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// Without anything from the database.
+impl<D: Dir> fmt::Debug for Db<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
+}
+
 struct Core<D: Dir> {
     pager: Pager<D>,
     allocator: Allocator,
@@ -159,14 +197,31 @@ pub struct Namespace<'a, D: Dir = StdDir> {
     live: Arc<Live>,
 }
 
+/// Without the name, which is user data.
+impl<D: Dir> fmt::Debug for Namespace<'_, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Namespace").finish_non_exhaustive()
+    }
+}
+
 /// Result of [`Db::list_namespaces`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Names {
     /// In byte order.
     pub names: Vec<Vec<u8>>,
     /// There are more. To continue, start after the last name.
     pub more: bool,
+}
+
+/// Shows only how many there are, because the names are user data.
+impl fmt::Debug for Names {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Names")
+            .field("names", &self.names.len())
+            .field("more", &self.more)
+            .finish()
+    }
 }
 
 /// Result of an operation that may depend on changes that are not durable yet.
@@ -181,6 +236,13 @@ pub struct Pending<'a, T, D: Dir = StdDir> {
     lsn: u64,
     /// Only for writes, while the log is close to its limit.
     hold: Option<Hold>,
+}
+
+/// Without the result, which can be user data and is not confirmed yet.
+impl<T, D: Dir> fmt::Debug for Pending<'_, T, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending").finish_non_exhaustive()
+    }
 }
 
 impl<'a, T, D: Dir> Pending<'a, T, D> {
@@ -646,7 +708,8 @@ impl<'a, D: Dir> Namespace<'a, D> {
         self.write(self.core.reserve / 2, |tree| tree.put(key, value))
     }
 
-    /// Removes a key. Does not tell whether it existed.
+    /// Removes a key. Does not tell whether it existed, because that would be reading: an
+    /// application can let someone write and not read.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         self.start_delete(key)?.wait()
     }

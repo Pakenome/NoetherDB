@@ -2,9 +2,11 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use noether_storage::{Db, Options};
+use noether_storage::{Db, Error, Names, Namespace, Options, Pending, Quota, Report, Scan};
 
 /// A directory that is removed at the end.
 struct Folder(PathBuf);
@@ -44,4 +46,58 @@ fn an_incomplete_end_of_the_log_is_reported_once() {
     assert!(db.namespace(b"a").unwrap().is_some());
     db.close().unwrap();
     assert_eq!(open().discarded(), None);
+}
+
+/// It only has to compile.
+#[test]
+fn everything_can_be_used_from_other_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Db>();
+    check::<Namespace<'_>>();
+    check::<Pending<'_, Option<Vec<u8>>>>();
+    check::<Error>();
+    check::<Options>();
+    check::<Names>();
+    check::<Scan>();
+    check::<Report>();
+    check::<Quota>();
+}
+
+#[test]
+fn nothing_shows_user_data() {
+    let folder = Folder::new("debug");
+    let db = Db::open(&folder.0, Options::default()).unwrap();
+    let space = db.create_namespace(b"secret").unwrap();
+    let put = space.start_put(b"secret", b"secret").unwrap();
+    let mut shown = format!("{db:?} {space:?} {put:?}");
+    put.wait().unwrap();
+    let get = space.start_get(b"secret").unwrap();
+    shown += &format!("{get:?}");
+    assert_eq!(get.wait().unwrap().as_deref(), Some(&b"secret"[..]));
+    let names = db.list_namespaces(Bound::Unbounded, 10).unwrap();
+    assert_eq!(names.names, [b"secret"]);
+    let scan = space.range_scan(Bound::Unbounded, Bound::Unbounded, 10, 100);
+    shown += &format!("{names:?} {:?}", scan.unwrap());
+    let twice = db.create_namespace(b"secret").unwrap_err();
+    shown += &format!("{twice:?} {twice}");
+    // Also as a list of bytes: `s` and `e` are 115 and 101.
+    for hidden in ["secret", "115", "101"] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    assert!(shown.contains("names: 1"), "{shown}");
+}
+
+#[test]
+fn each_option_changes_only_itself() {
+    let values = |o: &Options| (o.cache_pages, o.max_log_size, o.max_write_delay, o.reserve);
+    let old = values(&Options::default());
+    let delay = Duration::from_secs(5);
+    let cache = values(&Options::default().with_cache_pages(300));
+    assert_eq!(cache, (300, old.1, old.2, old.3));
+    let log = values(&Options::default().with_max_log_size(2 << 20));
+    assert_eq!(log, (old.0, 2 << 20, old.2, old.3));
+    let wait = values(&Options::default().with_max_write_delay(delay));
+    assert_eq!(wait, (old.0, old.1, delay, old.3));
+    let reserve = values(&Options::default().with_reserve(1 << 30));
+    assert_eq!(reserve, (old.0, old.1, old.2, 1 << 30));
 }
