@@ -29,4 +29,4 @@ Vulnerabilidades não vão em issue nem em PR: siga o [SECURITY.md](SECURITY.pt-
 
 ## Licença
 
-Salvo indicação explícita em contrário, toda contribuição enviada para inclusão no projeto, conforme definido na licença Apache-2.0, será licenciada sob MIT OR Apache-2.0, sem termos adicionais.
+Salvo indicação explícita em contrário, toda contribuição enviada para inclusão no projeto será licenciada sob [AGPL-3.0-only](LICENSE), sem termos adicionais.

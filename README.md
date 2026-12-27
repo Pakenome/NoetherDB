@@ -99,4 +99,4 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 
 ## License
 
-Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
