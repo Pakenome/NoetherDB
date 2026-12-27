@@ -506,7 +506,11 @@ fn every_request_has_one_answer_whenever_the_disk_fails() {
         assert_eq!(confirmed.len() + failed, (CLIENTS * REQUESTS) as usize);
         failed_in_total += failed;
         let closed = server.stop(true).join().unwrap().close();
-        assert_eq!(closed.is_err(), failed > 0, "round {round}");
+        // The failure can also come only while closing.
+        assert!(
+            closed.is_err() || failed == 0,
+            "round {round}: hidden failure"
+        );
         server.release(false);
         let db = open(&server.data, &server.log);
         let app = db.namespace(b"app").unwrap().unwrap();

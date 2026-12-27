@@ -54,16 +54,18 @@ fn nothing_that_was_told_is_ever_undone() {
         }
         let known: Known = Arc::new(Mutex::new(vec![0; (WRITERS * KEYS) as usize]));
         let (started, told) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
-        let stopped = AtomicUsize::new(0);
+        let (stopped, undone) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
         let crashed = thread::scope(|scope| {
             for t in 0..WRITERS + 2 {
                 let (db, known, started, told, stopped) = (&db, &known, &started, &told, &stopped);
+                let undone = &undone;
                 scope.spawn(move || {
                     let mut rng = Rng(seed * 1000 + t);
                     let mut run = || -> Result<(), Error> {
                         let a = db.namespace(b"a")?.unwrap();
                         for i in 1..=300u64 {
                             let (known, told) = (Arc::clone(known), Arc::clone(told));
+                            let undone = Arc::clone(undone);
                             let k = rng.next() % KEYS;
                             if t < WRITERS {
                                 let mut value = vec![t as u8; 8 + rng.below(4000)];
@@ -72,6 +74,7 @@ fn nothing_that_was_told_is_ever_undone() {
                                 started.fetch_add(1, SeqCst);
                                 put.then(move |result| {
                                     told.fetch_add(1, SeqCst);
+                                    undone.fetch_add(usize::from(result.is_err()), SeqCst);
                                     if result.is_ok() {
                                         learn(&known, t, k, i);
                                     }
@@ -84,6 +87,7 @@ fn nothing_that_was_told_is_ever_undone() {
                                 started.fetch_add(1, SeqCst);
                                 get.then(move |result| {
                                     told.fetch_add(1, SeqCst);
+                                    undone.fetch_add(usize::from(result.is_err()), SeqCst);
                                     if let Ok(Some(value)) = result {
                                         learn(&known, w, k, version(&value));
                                     }
@@ -96,6 +100,7 @@ fn nothing_that_was_told_is_ever_undone() {
                             started.fetch_add(1, SeqCst);
                             scan.then(move |result| {
                                 told.fetch_add(1, SeqCst);
+                                undone.fetch_add(usize::from(result.is_err()), SeqCst);
                                 for (key, value) in result.into_iter().flat_map(|s| s.items) {
                                     learn(&known, w, key[1].into(), version(&value));
                                 }
@@ -119,7 +124,10 @@ fn nothing_that_was_told_is_ever_undone() {
             Some((before, disk.crash(&mut Rng(seed))))
         });
         let closed = db.close();
-        assert_eq!(closed.is_err(), stopped.into_inner() > 0, "seed {seed}");
+        // The failure can come after every operation started, or even while closing.
+        let failed = stopped.into_inner() + undone.load(SeqCst) > 0;
+        assert!(closed.is_err() || !failed, "seed {seed}: hidden failure");
+        assert!(closed.is_ok() || fails, "seed {seed}: {closed:?}");
         assert_eq!(told.load(SeqCst), started.into_inner(), "seed {seed}");
         failures += usize::from(closed.is_err());
         let (known, crashed) = crashed.unwrap_or_else(|| {
