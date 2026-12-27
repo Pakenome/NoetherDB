@@ -188,8 +188,9 @@ impl Disk {
     /// Full copy of the disk as the system sees it now.
     pub fn snapshot(&self) -> Disk {
         let copy = Disk::default();
-        for name in self.names() {
-            copy.set_contents(&name, self.contents(&name));
+        // Under one lock, or a file could be deleted halfway through.
+        for (name, file) in &self.state().files {
+            copy.set_contents(name, file.lock().unwrap().current.clone());
         }
         copy
     }
