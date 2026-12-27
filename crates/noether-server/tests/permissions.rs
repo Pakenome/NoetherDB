@@ -275,7 +275,7 @@ fn losing_the_last_revoke_stops_the_start() {
     grant(&db, USER, b"app", BOTH).unwrap();
     revoke(&db, USER, b"app", BOTH).unwrap();
     let changes = db.namespace(CHANGES).unwrap().unwrap();
-    changes.delete(&2_u64.to_be_bytes()).unwrap();
+    changes.delete(&3_u64.to_be_bytes()).unwrap();
     db.close().unwrap();
     for _ in 0..2 {
         let shown = run_program(&["--port", "0"], &folder.0).err();
@@ -356,11 +356,16 @@ fn the_commands_manage_users_and_access() {
     let changes = works(&["list-changes"], dir);
     let expected = [
         "local operator: made \"ana\" the server administrator",
+        "local operator: created the user \"ana\"",
+        "local operator: created the user \"bia\"",
         "local operator: granted read and write on \"app\" to \"ana\"",
         "local operator: granted read on \"app\" to \"bia\"",
         "local operator: revoked write on \"app\" from \"ana\"",
     ];
-    let lines = changes.lines().take(4).map(|line| line.split_once(' '));
+    let lines = changes
+        .lines()
+        .take(expected.len())
+        .map(|line| line.split_once(' '));
     for (line, expected) in lines.zip(expected) {
         let (when, what) = line.unwrap();
         assert!(when.starts_with("20") && when.ends_with('Z'), "{when}");
@@ -416,6 +421,7 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         vec!["list-users"],
         vec!["list-changes"],
         vec!["create-namespace", "--namespace", "app"],
+        vec!["remove-user", "--user", USER],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
@@ -520,6 +526,58 @@ fn internal_namespaces_cannot_be_created_by_hand() {
         assert!(matches!(refused, Err(UserError::InternalNamespace)));
     }
     assert!(db.namespace(b"\0new").unwrap().is_none());
+}
+
+#[test]
+fn a_user_can_be_removed_and_created_again_with_the_program() {
+    let (files, folder) = (Folder::new(), Folder::new());
+    let dir = &folder.0;
+    let file = password_file(&files, PASSWORD);
+    let create = |user| ["create-user", "--user", user, "--password-file", &file];
+    let remove = |user| ["remove-user", "--user", user];
+    works(&create(USER), dir);
+    works(&create("bia"), dir);
+    works(&["create-namespace", "--namespace", "app"], dir);
+    works(&on("grant", "bia", &["--read", "--write"]), dir);
+    let (success, shown) = run(&remove(USER), dir);
+    assert!(!success && shown.contains("administrator"), "{shown}");
+    assert!(run(&remove("eva"), dir).1.contains("no user"));
+    assert!(works(&remove("bia"), dir).contains("user removed"));
+    assert!(!run(&remove("bia"), dir).0);
+
+    let answer = |request: Request<'_>| {
+        let (mut child, address) = run_program(&["--port", "0"], dir).unwrap();
+        let mut client = connect_to(&address);
+        client.send(1, login("bia", PASSWORD));
+        let first = client.frame();
+        client.send(1, request);
+        let second = client.frame();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        (first, second)
+    };
+    let get = requests(b"app")[0];
+    let (login, _) = answer(get);
+    let failed = error(ErrorCode::LoginFailed);
+    assert_eq!(Response::decode(&login), Ok((1, failed)));
+    works(&create("bia"), dir);
+    let (login, get) = answer(get);
+    assert_eq!(Response::decode(&login), Ok((1, Response::Done)));
+    assert_eq!(Response::decode(&get), Ok((1, denied())));
+
+    let changes = works(&["list-changes"], dir);
+    let about: Vec<_> = changes
+        .lines()
+        .filter(|line| line.contains("bia"))
+        .collect();
+    let expected = ["created", "granted", "removed", "created"];
+    assert_eq!(about.len(), expected.len(), "{changes}");
+    assert!(
+        about
+            .iter()
+            .zip(expected)
+            .all(|(line, what)| line.contains(what))
+    );
 }
 
 /// Databases from before permissions have a user and no record of any change.

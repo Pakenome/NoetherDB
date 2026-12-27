@@ -7,7 +7,7 @@
 //! Each change has its own number, and how many there are is stored apart, after each
 //! one. So a change that was lost, copied or moved is noticed, even the last one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noether_storage::{Db, Dir, Error, MAX_NAME};
 
 use crate::users::{
-    UserError, create_internal, for_each, is_internal, is_valid_name, user_exists, user_names,
+    UserError, create_internal, delete_user, for_each, is_internal, is_valid_name, user_exists,
+    user_names,
 };
 
 /// Key: number of the change, from zero, in big-endian order. Value: see
@@ -31,6 +32,9 @@ const RECORD: u8 = 1;
 const GRANT: u8 = 1;
 const REVOKE: u8 = 2;
 const MAKE_ADMINISTRATOR: u8 = 3;
+const CREATE_USER: u8 = 4;
+const SET_PASSWORD: u8 = 5;
+const REMOVE_USER: u8 = 6;
 
 const READ: u8 = 1;
 const WRITE: u8 = 2;
@@ -115,7 +119,7 @@ impl fmt::Debug for Access {
     }
 }
 
-/// What changed in the access of a user.
+/// What changed in a user or in the access of one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
@@ -126,6 +130,13 @@ pub enum Action {
     /// The user became the server administrator. This does not let them read or write
     /// any data.
     MakeAdministrator,
+    /// The user was created. This and the next two are recorded before they are done, so
+    /// after a crash or an error, the last one may not have happened.
+    CreateUser,
+    /// The password of the user was replaced.
+    SetPassword,
+    /// The user was removed, with every access. If this is recorded, it happened.
+    RemoveUser,
 }
 
 /// The record of one change.
@@ -165,6 +176,9 @@ impl Change {
             Action::Grant(namespace, rights) => (GRANT, *rights, &namespace[..]),
             Action::Revoke(namespace, rights) => (REVOKE, *rights, &namespace[..]),
             Action::MakeAdministrator => (MAKE_ADMINISTRATOR, none, &[][..]),
+            Action::CreateUser => (CREATE_USER, none, &[][..]),
+            Action::SetPassword => (SET_PASSWORD, none, &[][..]),
+            Action::RemoveUser => (REMOVE_USER, none, &[][..]),
         };
         let since = self.when.duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut record = vec![RECORD, action, rights.bits()];
@@ -193,9 +207,12 @@ impl Change {
         let action = match *action {
             GRANT if has_target => Action::Grant(namespace.into(), rights),
             REVOKE if has_target => Action::Revoke(namespace.into(), rights),
-            MAKE_ADMINISTRATOR if rights.is_empty() && namespace.is_empty() => {
-                Action::MakeAdministrator
-            }
+            // The others have neither.
+            _ if !rights.is_empty() || !namespace.is_empty() => return None,
+            MAKE_ADMINISTRATOR => Action::MakeAdministrator,
+            CREATE_USER => Action::CreateUser,
+            SET_PASSWORD => Action::SetPassword,
+            REMOVE_USER => Action::RemoveUser,
             _ => return None,
         };
         if *version != RECORD || u64::from_le_bytes(*own_number) != number || !is_valid_name(user) {
@@ -226,6 +243,9 @@ fn split_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
 pub(crate) struct Permissions {
     grants: HashMap<String, Grants>,
     administrator: Option<String>,
+    /// Users that were removed and not created again. A crash can leave one stored, but
+    /// it is as if it was not there.
+    removed: HashSet<String>,
     /// Number of the next change, which is also how many there are.
     next: u64,
     /// The stored count. `None` before the first change.
@@ -237,9 +257,10 @@ impl Permissions {
         let mut permissions = Permissions::default();
         permissions.counted = read_changes(db, |change| permissions.apply(change))?;
         if permissions.counted.is_some() {
-            match permissions.count(db) {
-                // The access can still be read. The next change tries again, and is
-                // refused if this does not work.
+            let repaired = permissions.count(db);
+            match repaired.and_then(|()| permissions.finish_removals(db)) {
+                // The access can still be read, and a removed user stays out. The next
+                // change tries again, and is refused if this does not work.
                 Err(UserError::Storage(Error::DiskFull)) => {}
                 result => result?,
             }
@@ -252,6 +273,14 @@ impl Permissions {
         if self.counted != Some(self.next) {
             create_internal(db, COUNT)?.put(COUNT_KEY, &self.next.to_le_bytes())?;
             self.counted = Some(self.next);
+        }
+        Ok(())
+    }
+
+    /// Deletes the users that a crash left after their removal was recorded.
+    fn finish_removals<D: Dir>(&self, db: &Db<D>) -> Result<(), UserError> {
+        for user in &self.removed {
+            delete_user(db, user)?;
         }
         Ok(())
     }
@@ -272,6 +301,18 @@ impl Permissions {
                 self.administrator = Some(change.user);
                 return;
             }
+            // A new user never inherits what another one with the same name had.
+            Action::CreateUser => {
+                self.grants.remove(&change.user);
+                self.removed.remove(&change.user);
+                return;
+            }
+            Action::RemoveUser => {
+                self.grants.remove(&change.user);
+                self.removed.insert(change.user);
+                return;
+            }
+            Action::SetPassword => return,
         };
         let grants = self.grants.entry(change.user).or_default();
         match after.is_empty() {
@@ -291,7 +332,18 @@ impl Permissions {
         Access::Only(Arc::new(self.grants.remove(user).unwrap_or_default()))
     }
 
-    fn record<D: Dir>(&mut self, db: &Db<D>, change: Change) -> Result<(), UserError> {
+    pub(crate) fn is_removed(&self, user: &str) -> bool {
+        self.removed.contains(user)
+    }
+
+    /// Makes a change by whoever is running this program, now.
+    pub(crate) fn record<D: Dir>(
+        &mut self,
+        db: &Db<D>,
+        user: &str,
+        action: Action,
+    ) -> Result<(), UserError> {
+        let change = Change::local(user, action);
         // The count is never more than one change behind, even after many crashes.
         self.count(db)?;
         let changes = create_internal(db, CHANGES)?;
@@ -310,11 +362,22 @@ impl Permissions {
         if self.administrator.as_deref() == Some(only) {
             return Ok(());
         }
-        self.record(db, Change::local(only, Action::MakeAdministrator))
+        self.record(db, only, Action::MakeAdministrator)
     }
 
+    /// Whether there is a record of who it is.
     pub(crate) fn has_administrator(&self) -> bool {
         self.administrator.is_some()
+    }
+
+    /// The server administrator, given the names of every user.
+    pub(crate) fn administrator<'a>(&'a self, names: &'a [String]) -> Option<&'a str> {
+        match (&self.administrator, names) {
+            // Databases from before permissions have only the first user, and no record
+            // of it.
+            (None, [only]) => Some(only),
+            (administrator, _) => administrator.as_deref(),
+        }
     }
 }
 
@@ -373,7 +436,7 @@ pub fn grant<D: Dir>(
         return Ok(false);
     }
     let action = Action::Grant(namespace.into(), missing);
-    permissions.record(db, Change::local(user, action))?;
+    permissions.record(db, user, action)?;
     Ok(true)
 }
 
@@ -391,7 +454,7 @@ pub fn revoke<D: Dir>(
         return Ok(false);
     }
     let action = Action::Revoke(namespace.into(), taken);
-    permissions.record(db, Change::local(user, action))?;
+    permissions.record(db, user, action)?;
     Ok(true)
 }
 
@@ -400,7 +463,8 @@ fn check_change<D: Dir>(
     user: &str,
     namespace: &[u8],
 ) -> Result<Permissions, UserError> {
-    if !user_exists(db, user)? {
+    let permissions = Permissions::load(db)?;
+    if !user_exists(db, user, &permissions)? {
         return Err(UserError::NoSuchUser);
     }
     // The storage refuses names with a wrong size.
@@ -408,7 +472,7 @@ fn check_change<D: Dir>(
     if !is_valid || db.namespace(namespace)?.is_none() {
         return Err(UserError::NoSuchNamespace);
     }
-    Permissions::load(db)
+    Ok(permissions)
 }
 
 /// A user, without the hash of the password.
@@ -426,12 +490,8 @@ pub struct UserInfo {
 /// Every user and what each one can do, in order of name.
 pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
     let mut permissions = Permissions::load(db)?;
-    let names = user_names(db)?;
-    // Databases from before permissions have only the first user, and no record of it.
-    let administrator = match (permissions.administrator.take(), &names[..]) {
-        (None, [only]) => Some(only.clone()),
-        (administrator, _) => administrator,
-    };
+    let names = user_names(db, &permissions)?;
+    let administrator = permissions.administrator(&names).map(String::from);
     let users = names.into_iter().map(|name| UserInfo {
         administrator: administrator.as_deref() == Some(&name),
         access: permissions.grants.remove(&name).unwrap_or_default(),
@@ -440,7 +500,8 @@ pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
     Ok(users.collect())
 }
 
-/// Every change of access since the database was created, from the oldest.
+/// Every change of users and access, from the oldest. The ones made by versions that did
+/// not record them are missing.
 pub fn list_changes<D: Dir>(db: &Db<D>) -> Result<Vec<Change>, UserError> {
     let mut changes = Vec::new();
     read_changes(db, |change| changes.push(change))?;

@@ -19,7 +19,7 @@ use std::{env, io};
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
     Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_changes,
-    list_users, revoke, set_password,
+    list_users, remove_user, revoke, set_password,
 };
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
@@ -45,6 +45,9 @@ set-password            replaces the password of a user
                         it, asks for the password in the terminal. On Linux and
                         macOS, only its owner can have permission to read it
 
+remove-user             removes a user and every access that the user had
+  --user NAME           name of the user, who is not the server administrator
+
 create-namespace        creates an empty namespace, that no user can reach yet
   --namespace NAME      a name that does not exist yet
 
@@ -56,7 +59,7 @@ revoke                  takes that away
   --write               inserting, replacing and removing values
 
 list-users              shows every user and what each one can do
-list-changes            shows every change of access, from the oldest";
+list-changes            shows every change of users and access, from the oldest";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -65,11 +68,18 @@ enum Command {
     Start(Arguments),
     CreateUser(Credential),
     SetPassword(Credential),
+    RemoveUser(OneUser),
     CreateNamespace(NewNamespace),
     Grant(AccessChange),
     Revoke(AccessChange),
     ListUsers(PathBuf),
     ListChanges(PathBuf),
+}
+
+#[derive(Debug, PartialEq)]
+struct OneUser {
+    dir: PathBuf,
+    name: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -118,6 +128,12 @@ fn main() -> ExitCode {
             println!("password replaced");
             Ok(())
         }
+        Command::RemoveUser(user) => {
+            let db = open_existing(&user.dir)?;
+            with(db, |db| remove_user(db, &user.name))?;
+            println!("user removed, with every access");
+            Ok(())
+        }
         Command::CreateNamespace(new) => {
             let db = open_existing(&new.dir)?;
             with(db, |db| create_namespace(db, new.name.as_bytes()))?;
@@ -145,7 +161,14 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
         None => parse_start(args).map(Command::Start),
         Some("create-user") => parse_credential(args).map(Command::CreateUser),
         Some("set-password") => parse_credential(args).map(Command::SetPassword),
-        Some("create-namespace") => parse_namespace(args).map(Command::CreateNamespace),
+        Some("remove-user") => {
+            let (dir, name) = parse_name(args, "--user")?;
+            Ok(Command::RemoveUser(OneUser { dir, name }))
+        }
+        Some("create-namespace") => {
+            let (dir, name) = parse_name(args, "--namespace")?;
+            Ok(Command::CreateNamespace(NewNamespace { dir, name }))
+        }
         Some("grant") => parse_access_change(args).map(Command::Grant),
         Some("revoke") => parse_access_change(args).map(Command::Revoke),
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
@@ -198,20 +221,24 @@ fn parse_credential(mut args: impl Iterator<Item = String>) -> Result<Credential
     })
 }
 
-fn parse_namespace(mut args: impl Iterator<Item = String>) -> Result<NewNamespace, Failure> {
+/// The directory and the only other option of a command.
+fn parse_name(
+    mut args: impl Iterator<Item = String>,
+    other: &str,
+) -> Result<(PathBuf, String), Failure> {
     let mut seen = Vec::new();
-    let (mut dir, mut namespace) = (None, None);
+    let (mut dir, mut other_value) = (None, None);
     while let Some(name) = option(&mut args, &mut seen, &[])? {
-        let value = value(&name, &["--dir", "--namespace"], &mut args)?;
+        let value = value(&name, &["--dir", other], &mut args)?;
         match &name[..] {
             "--dir" => dir = Some(value.into()),
-            _ => namespace = Some(value),
+            _ => other_value = Some(value),
         }
     }
-    Ok(NewNamespace {
-        dir: dir.ok_or("--dir is missing; see --help")?,
-        name: namespace.ok_or("--namespace is missing; see --help")?,
-    })
+    Ok((
+        dir.ok_or("--dir is missing; see --help")?,
+        other_value.ok_or(format!("{other} is missing; see --help"))?,
+    ))
 }
 
 fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
@@ -550,6 +577,9 @@ mod tests {
             "list-changes --dir x extra",
             "set-password --dir x",
             "create-namespace --dir x",
+            "remove-user --dir x",
+            "remove-user --user ana",
+            "remove-user --dir x --user ana --namespace app",
             "create-namespace --namespace app",
             "create-namespace --dir x --namespace app --user ana",
             "create-namespace --dir x app",
@@ -602,6 +632,10 @@ mod tests {
                     "--write",
                     "--dir y",
                 ],
+            ),
+            (
+                "remove-user --user a --dir x",
+                &["--user a", "--user b", "--dir y"],
             ),
             (
                 "create-namespace --namespace n --dir x",
