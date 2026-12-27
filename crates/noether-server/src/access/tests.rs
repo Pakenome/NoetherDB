@@ -1662,6 +1662,8 @@ fn nothing_changes_while_the_administrator_is_missing() {
         assert!(!revoke(&db, "zed", b"app", BOTH).unwrap());
         assert_eq!((list_changes(&db).unwrap(), counts(&db)), before);
         assert_eq!(list_users(&db).unwrap().len(), 1);
+        // This says nothing about who exists.
+        remove_namespace(&db, b"other").unwrap();
         db.close().unwrap();
 
         // What it asks for works, even if it is interrupted too.
