@@ -120,7 +120,16 @@ pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(),
         return Err(UserError::InvalidName);
     }
     let record = new_record(password)?;
-    let mut permissions = Permissions::load(db)?;
+    store_new_user(db, Permissions::load(db)?, user, &record)
+}
+
+/// The rest of [`create_user`], with the changes already read.
+pub(crate) fn store_new_user<D: Dir>(
+    db: &Db<D>,
+    mut permissions: Permissions,
+    user: &str,
+    record: &[u8],
+) -> Result<(), UserError> {
     let names = user_names(db, &permissions)?;
     if names.iter().any(|name| name == user) {
         return Err(UserError::AlreadyExists);
@@ -133,12 +142,13 @@ pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(),
         [only] if !permissions.has_administrator() => permissions.set_administrator(db, only)?,
         _ => {}
     }
-    // The old password of a removed user must not come back with the name.
+    // The old password of a removed user must not come back with the name. Reading the
+    // changes already deleted it, unless the disk was full.
     if permissions.is_removed(user) {
         delete_user(db, user)?;
     }
     permissions.record(db, user, Action::CreateUser)?;
-    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
+    Ok(create_internal(db, USERS)?.put(user.as_bytes(), record)?)
 }
 
 /// Replaces the password of a user. The access stays the same. The rest is as in
@@ -170,15 +180,23 @@ pub fn remove_user<D: Dir>(db: &Db<D>, user: &str) -> Result<(), UserError> {
 }
 
 pub(crate) fn delete_user<D: Dir>(db: &Db<D>, user: &str) -> Result<(), UserError> {
-    if let Some(users) = db.namespace(USERS)?
-        && users.get(user.as_bytes())?.is_some()
+    if is_stored(db, user)?
+        && let Some(users) = db.namespace(USERS)?
     {
         users.delete(user.as_bytes())?;
     }
     Ok(())
 }
 
-fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
+/// Also if the user was removed and a crash left it here.
+pub(crate) fn is_stored<D: Dir>(db: &Db<D>, user: &str) -> Result<bool, UserError> {
+    match db.namespace(USERS)? {
+        Some(users) if is_valid_name(user) => Ok(users.get(user.as_bytes())?.is_some()),
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
     // The same rules as in a login, or the user could never log in.
     let user = "x";
     if (Request::Login { user, password }).check().is_err() {
@@ -193,12 +211,7 @@ pub(crate) fn user_exists<D: Dir>(
     user: &str,
     permissions: &Permissions,
 ) -> Result<bool, UserError> {
-    match db.namespace(USERS)? {
-        Some(users) if is_valid_name(user) && !permissions.is_removed(user) => {
-            Ok(users.get(user.as_bytes())?.is_some())
-        }
-        _ => Ok(false),
-    }
+    Ok(!permissions.is_removed(user) && is_stored(db, user)?)
 }
 
 /// In order.

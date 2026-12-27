@@ -4,7 +4,7 @@ use noether_storage::{Error, Options};
 use proptest::prelude::*;
 
 use super::*;
-use crate::users::{Users, create_user, remove_user, set_password};
+use crate::users::{Users, create_user, new_record, remove_user, set_password, store_new_user};
 
 #[allow(dead_code)]
 #[path = "../../../noether-wal/tests/common/mod.rs"]
@@ -145,7 +145,7 @@ proptest! {
                     Action::Revoke(namespace, rights)
                 }
             };
-            permissions.apply(Change { user: user.to_string(), ..change(action) });
+            permissions.apply(Change { user: user.to_string(), ..change(action) }).unwrap();
         }
         for (user, spaces) in model.iter().enumerate() {
             let access = permissions.take(&user.to_string());
@@ -237,7 +237,11 @@ fn set_count(db: &Db<Disk>, count: u64) {
 /// How many changes there are, and the stored count, without repairing anything.
 fn counts(db: &Db<Disk>) -> (u64, Option<u64>) {
     let mut changes = 0;
-    let counted = read_changes(db, |_| changes += 1).unwrap();
+    let counted = read_changes(db, |_| {
+        changes += 1;
+        Ok(())
+    })
+    .unwrap();
     (changes, counted)
 }
 
@@ -247,7 +251,7 @@ fn before_permissions(db: &Db<Disk>, user: &str) {
     let other = other.open();
     let users = other.namespace(b"\0users").unwrap().unwrap();
     let record = users.get(user.as_bytes()).unwrap().unwrap();
-    let users = db.create_namespace(b"\0users").unwrap();
+    let users = create_internal(db, b"\0users").unwrap();
     users.put(user.as_bytes(), &record).unwrap();
 }
 
@@ -1236,4 +1240,185 @@ fn a_first_change_without_any_count_is_refused() {
     );
     assert!(Users::load(&db).is_err());
     assert!(create_user(&db, "bia", "x").is_err());
+}
+
+/// Adds a change without asking whether it is possible.
+fn forge(db: &Db<Disk>, user: &str, action: Action) {
+    let changes = create_internal(db, CHANGES).unwrap();
+    let all = changes.range_scan(Bound::Unbounded, Bound::Unbounded, 1000, usize::MAX);
+    let number = all.unwrap().items.len() as u64;
+    let user = user.into();
+    let change = Change {
+        user,
+        ..change(action)
+    };
+    changes
+        .put(&number.to_be_bytes(), &change.encode(number))
+        .unwrap();
+    let counts = create_internal(db, COUNT).unwrap();
+    counts.put(COUNT_KEY, &(number + 1).to_le_bytes()).unwrap();
+}
+
+/// Each one is well formed, but no command writes it after the others. Nothing is
+/// deleted because of them.
+#[test]
+fn changes_that_no_command_makes_are_refused() {
+    use Action::{CreateUser, Grant, MakeAdministrator, RemoveUser, Revoke, SetPassword};
+    let app = || b"app".to_vec();
+    let cases = [
+        vec![("ana", RemoveUser)],
+        vec![("ana", CreateUser)],
+        vec![("ana", MakeAdministrator)],
+        vec![("bia", MakeAdministrator)],
+        vec![("bia", CreateUser)],
+        vec![("eva", RemoveUser)],
+        vec![("eva", SetPassword)],
+        vec![("eva", Grant(app(), BOTH))],
+        vec![("eva", Revoke(app(), BOTH))],
+        // The first one is possible, and still has no effect.
+        vec![("bia", RemoveUser), ("bia", RemoveUser)],
+        vec![("bia", RemoveUser), ("bia", SetPassword)],
+        vec![("bia", RemoveUser), ("bia", Grant(app(), BOTH))],
+        vec![("bia", RemoveUser), ("bia", Revoke(app(), BOTH))],
+        vec![("bia", RemoveUser), ("bia", MakeAdministrator)],
+        vec![("bia", RemoveUser), ("ana", RemoveUser)],
+        // A command would have found this user, who is not stored.
+        vec![
+            ("bia", RemoveUser),
+            ("eva", CreateUser),
+            ("eva", SetPassword),
+        ],
+    ];
+    let whole = with_bia();
+    for case in cases {
+        // Also as if a crash came before the last one was counted.
+        for is_counted in [true, false] {
+            let disks = whole.copy();
+            let db = disks.open();
+            for (user, action) in case.clone() {
+                forge(&db, user, action);
+            }
+            if !is_counted {
+                set_count(&db, 5 + case.len() as u64 - 1);
+            }
+            let unreadable = |e| matches!(e, UserError::UnreadableAccess);
+            assert!(Users::load(&db).err().is_some_and(unreadable), "{case:?}");
+            assert!(list_users(&db).err().is_some_and(unreadable), "{case:?}");
+            assert!(list_changes(&db).err().is_some_and(unreadable), "{case:?}");
+            assert!(remove_user(&db, "bia").err().is_some_and(unreadable));
+            assert!(create_user(&db, "leo", "x").err().is_some_and(unreadable));
+            let users = db.namespace(b"\0users").unwrap().unwrap();
+            for user in [&b"ana"[..], b"bia"] {
+                assert!(users.get(user).unwrap().is_some(), "{case:?}");
+            }
+        }
+    }
+}
+
+/// The first versions with permissions did not record who was created.
+#[test]
+fn old_databases_have_users_without_a_record() {
+    let works = |db: &Db<Disk>| {
+        let users = list_users(db).unwrap();
+        let roles: Vec<_> = users
+            .iter()
+            .map(|u| (&u.name[..], u.administrator))
+            .collect();
+        assert_eq!(roles, [("ana", true), ("bia", false), ("eva", false)]);
+        set_password(db, "bia", "y").unwrap();
+        grant(db, "eva", b"other", BOTH).unwrap();
+        remove_user(db, "eva").unwrap();
+        remove_user(db, "bia").unwrap();
+        create_user(db, "eva", "z").unwrap();
+        create_user(db, "leo", "z").unwrap();
+        set_password(db, "ana", "y").unwrap();
+        Permissions::load(db).unwrap();
+        assert_eq!(list_users(db).unwrap().len(), 3);
+    };
+    for with_grants in [true, false] {
+        new(|db| {
+            for user in ["ana", "bia", "eva"] {
+                before_permissions(db, user);
+            }
+            forge(db, "ana", Action::MakeAdministrator);
+            if with_grants {
+                forge(db, "bia", Action::Grant(b"app".into(), BOTH));
+                forge(db, "ana", Action::Grant(b"app".into(), BOTH));
+                forge(db, "bia", Action::Revoke(b"app".into(), BOTH));
+            }
+            works(db);
+        });
+    }
+    // The only user got access before there was a record of the administrator.
+    new(|db| {
+        before_permissions(db, "ana");
+        grant(db, "ana", b"app", BOTH).unwrap();
+        create_user(db, "bia", "x").unwrap();
+        create_user(db, "eva", "x").unwrap();
+        works(db);
+    });
+}
+
+/// The first user was recorded and not stored, and then another one was the first.
+#[test]
+fn an_interrupted_first_user_does_not_lock_the_database() {
+    for created in [false, true] {
+        new(|db| {
+            let mut permissions = Permissions::load(db).unwrap();
+            permissions.set_administrator(db, "ana").unwrap();
+            if created {
+                permissions.record(db, "ana", Action::CreateUser).unwrap();
+            }
+            create_user(db, "bia", "x").unwrap();
+            create_user(db, "ana", "x").unwrap();
+            grant(db, "ana", b"app", BOTH).unwrap();
+            remove_user(db, "ana").unwrap();
+            let users = list_users(db).unwrap();
+            assert_eq!(users.len(), 1);
+            assert!(users[0].administrator && users[0].name == "bia");
+        });
+    }
+}
+
+/// The disk was too full to finish a removal when the changes were read, and has space
+/// again when the name is used. A crash then does not bring the old password back.
+#[test]
+fn space_that_comes_back_does_not_bring_an_old_password() {
+    let whole = with_bia();
+    let db = whole.open();
+    let mut permissions = Permissions::load(&db).unwrap();
+    permissions.record(&db, "bia", Action::RemoveUser).unwrap();
+    db.close().unwrap();
+    let record = new_record("new").unwrap();
+    let mut rng = Rng(5);
+    let mut interrupted = 0;
+    for n in 0.. {
+        let disks = whole.copy();
+        let mut options = Options::default();
+        options.cache_pages = 256;
+        disks.data.set_free_space(Some(0));
+        let db = Db::open_in(disks.data.clone(), disks.log.clone(), options).unwrap();
+        let permissions = Permissions::load(&db).unwrap();
+        let users = db.namespace(b"\0users").unwrap().unwrap();
+        assert!(
+            users.get(b"bia").unwrap().is_some(),
+            "the disk was not full"
+        );
+        disks.data.set_free_space(None);
+        disks.log.fail_write_after(n);
+        let done = store_new_user(&db, permissions, "bia", &record).is_ok();
+        let crashed = disks.crash(&mut rng);
+        drop(db);
+        let db = crashed.open();
+        let created = list_changes(&db).unwrap().last().unwrap().action == Action::CreateUser;
+        let users = Users::load(&db).unwrap();
+        assert!(users.verify("bia", "old").is_none(), "after {n} writes");
+        let is_new = users.verify("bia", "new").is_some();
+        interrupted += u32::from(created && !is_new);
+        if done {
+            assert!(is_new);
+            break;
+        }
+    }
+    assert!(interrupted > 0);
 }

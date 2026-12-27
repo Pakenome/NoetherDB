@@ -7,7 +7,7 @@
 //! Each change has its own number, and how many there are is stored apart, after each
 //! one. So a change that was lost, copied or moved is noticed, even the last one.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noether_storage::{Db, Dir, Error, MAX_NAME};
 
 use crate::users::{
-    UserError, create_internal, delete_user, for_each, is_internal, is_valid_name, user_exists,
-    user_names,
+    UserError, create_internal, delete_user, for_each, is_internal, is_stored, is_valid_name,
+    user_exists, user_names,
 };
 
 /// Key: number of the change, from zero, in big-endian order. Value: see
@@ -238,14 +238,27 @@ fn split_name(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((str::from_utf8(name).ok()?, rest))
 }
 
+/// What the changes tell about whether a user exists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// The last change created it. A crash can come before the user is stored, and then
+    /// it is created again.
+    Maybe,
+    /// A command found it, and made another change.
+    Yes,
+    /// It was removed. A crash can leave it stored, but it is as if it was not there.
+    No,
+}
+
 /// The result of every change so far.
 #[derive(Default)]
 pub(crate) struct Permissions {
     grants: HashMap<String, Grants>,
     administrator: Option<String>,
-    /// Users that were removed and not created again. A crash can leave one stored, but
-    /// it is as if it was not there.
-    removed: HashSet<String>,
+    /// The users in the changes. Older versions did not record their creation.
+    users: HashMap<String, Stored>,
+    /// Whether the creation of every user was recorded.
+    knows_all: bool,
     /// Number of the next change, which is also how many there are.
     next: u64,
     /// The stored count. `None` before the first change.
@@ -256,6 +269,12 @@ impl Permissions {
     pub(crate) fn load<D: Dir>(db: &Db<D>) -> Result<Self, UserError> {
         let mut permissions = Permissions::default();
         permissions.counted = read_changes(db, |change| permissions.apply(change))?;
+        // Nothing was written until here, where every change was accepted.
+        for (user, stored) in &permissions.users {
+            if *stored == Stored::Yes && !is_stored(db, user)? {
+                return Err(UserError::UnreadableAccess);
+            }
+        }
         if permissions.counted.is_some() {
             let repaired = permissions.count(db);
             match repaired.and_then(|()| permissions.finish_removals(db)) {
@@ -279,14 +298,69 @@ impl Permissions {
 
     /// Deletes the users that a crash left after their removal was recorded.
     fn finish_removals<D: Dir>(&self, db: &Db<D>) -> Result<(), UserError> {
-        for user in &self.removed {
-            delete_user(db, user)?;
+        for (user, stored) in &self.users {
+            if *stored == Stored::No {
+                delete_user(db, user)?;
+            }
         }
         Ok(())
     }
 
-    fn apply(&mut self, change: Change) {
+    /// Whether a command could have made this change now. The commands look at the
+    /// stored users first, and what they found is known here only in part.
+    fn is_possible(&self, change: &Change) -> bool {
+        let user = &change.user;
+        let stored = self.users.get(user).copied();
+        let is_administrator = self.administrator.as_ref() == Some(user);
+        let mut found = self
+            .users
+            .iter()
+            .filter(|(_, stored)| **stored == Stored::Yes);
+        let can_exist = match stored {
+            Some(stored) => stored != Stored::No,
+            None => !self.knows_all,
+        };
+        match change.action {
+            Action::Grant(..) | Action::Revoke(..) | Action::SetPassword => can_exist,
+            Action::RemoveUser => can_exist && self.administrator.is_some() && !is_administrator,
+            // When there is no user yet. Or when there is only this one, from before
+            // there was a record of who it is.
+            Action::MakeAdministrator => match self.administrator {
+                None => found.all(|(name, _)| name == user),
+                Some(_) => !is_administrator && found.next().is_none(),
+            },
+            // The administrator is always the first one.
+            Action::CreateUser if is_administrator => found.next().is_none(),
+            Action::CreateUser => self.administrator.is_some() && stored != Some(Stored::Yes),
+        }
+    }
+
+    /// Fails if no command makes such a change after the ones before it.
+    fn apply(&mut self, change: Change) -> Result<(), UserError> {
+        if !self.is_possible(&change) {
+            return Err(UserError::UnreadableAccess);
+        }
         self.next += 1;
+        // Any other user is only created or removed after the administrator is found.
+        if let Action::CreateUser | Action::RemoveUser = change.action
+            && let Some(administrator) = &self.administrator
+        {
+            match *administrator == change.user {
+                true => self.knows_all = true,
+                false => {
+                    self.users.insert(administrator.clone(), Stored::Yes);
+                }
+            }
+        }
+        let stored = match change.action {
+            Action::CreateUser => Some(Stored::Maybe),
+            Action::RemoveUser => Some(Stored::No),
+            Action::MakeAdministrator => None,
+            _ => Some(Stored::Yes),
+        };
+        if let Some(stored) = stored {
+            self.users.insert(change.user.clone(), stored);
+        }
         let before = |namespace: &[u8]| self.granted(&change.user, namespace);
         let (namespace, after) = match change.action {
             Action::Grant(namespace, rights) => {
@@ -299,26 +373,21 @@ impl Permissions {
             }
             Action::MakeAdministrator => {
                 self.administrator = Some(change.user);
-                return;
+                return Ok(());
             }
             // A new user never inherits what another one with the same name had.
-            Action::CreateUser => {
+            Action::CreateUser | Action::RemoveUser => {
                 self.grants.remove(&change.user);
-                self.removed.remove(&change.user);
-                return;
+                return Ok(());
             }
-            Action::RemoveUser => {
-                self.grants.remove(&change.user);
-                self.removed.insert(change.user);
-                return;
-            }
-            Action::SetPassword => return,
+            Action::SetPassword => return Ok(()),
         };
         let grants = self.grants.entry(change.user).or_default();
         match after.is_empty() {
             true => grants.remove(&namespace),
             false => grants.insert(namespace, after),
         };
+        Ok(())
     }
 
     fn granted(&self, user: &str, namespace: &[u8]) -> Rights {
@@ -333,7 +402,7 @@ impl Permissions {
     }
 
     pub(crate) fn is_removed(&self, user: &str) -> bool {
-        self.removed.contains(user)
+        self.users.get(user) == Some(&Stored::No)
     }
 
     /// Makes a change by whoever is running this program, now.
@@ -344,11 +413,15 @@ impl Permissions {
         action: Action,
     ) -> Result<(), UserError> {
         let change = Change::local(user, action);
+        // Or the next opening would refuse it.
+        if !self.is_possible(&change) {
+            return Err(UserError::UnreadableAccess);
+        }
         // The count is never more than one change behind, even after many crashes.
         self.count(db)?;
         let changes = create_internal(db, CHANGES)?;
         changes.put(&self.next.to_be_bytes(), &change.encode(self.next))?;
-        self.apply(change);
+        self.apply(change)?;
         self.count(db)
     }
 
@@ -381,17 +454,17 @@ impl Permissions {
     }
 }
 
-/// Reads every change, in order. One that is damaged, or missing in the middle, is an
+/// Reads every change, in order, and stops if `each` fails. One that is damaged, or missing in the middle, is an
 /// error, because it could be the one that took an access away. So is a count that does
 /// not match. Returns the count, or `None` if there was never a change.
 fn read_changes<D: Dir>(
     db: &Db<D>,
-    mut each: impl FnMut(Change),
+    mut each: impl FnMut(Change) -> Result<(), UserError>,
 ) -> Result<Option<u64>, UserError> {
     let mut next = 0_u64;
     for_each(db, CHANGES, |key, record| {
         let change = Change::decode(next, record).filter(|_| key == next.to_be_bytes());
-        each(change.ok_or(UserError::UnreadableAccess)?);
+        each(change.ok_or(UserError::UnreadableAccess)?)?;
         next += 1;
         Ok(())
     })?;
@@ -503,8 +576,13 @@ pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
 /// Every change of users and access, from the oldest. The ones made by versions that did
 /// not record them are missing.
 pub fn list_changes<D: Dir>(db: &Db<D>) -> Result<Vec<Change>, UserError> {
+    // Only if they are accepted, or the list would hide that something is wrong.
+    Permissions::load(db)?;
     let mut changes = Vec::new();
-    read_changes(db, |change| changes.push(change))?;
+    read_changes(db, |change| {
+        changes.push(change);
+        Ok(())
+    })?;
     Ok(changes)
 }
 
