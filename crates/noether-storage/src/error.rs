@@ -20,6 +20,7 @@ pub enum Error {
     /// effect. Reads and deletes still work.
     QuotaExceeded,
     /// Stored data is damaged or missing.
+    #[non_exhaustive]
     Corrupt {
         /// Page with the damage, if it is in one.
         page: Option<u64>,
