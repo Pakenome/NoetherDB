@@ -1520,7 +1520,8 @@ mod tests {
     }
 
     fn put_in_catalog(db: &Db<Disk>, key: &[u8], value: &[u8]) {
-        db.core.tree(CATALOG).put(key, value).unwrap();
+        let lsn = db.core.tree(CATALOG).put(key, value).unwrap();
+        db.core.finish(Ok(((), lsn))).unwrap();
     }
 
     fn why(result: Result<Report>) -> &'static str {
@@ -1595,6 +1596,201 @@ mod tests {
         assert_eq!(why(db.verify()), "quota without a namespace");
         put_in_catalog(&db, &quota_key(999), b"short");
         assert_eq!(why(db.verify()), "bad quota");
+    }
+
+    /// What a version that does not know quotas leaves when it frees a root.
+    fn leave_quota(db: &Db<Disk>, root: PageId) {
+        let quota = Quota { limit: 1, used: 1 };
+        put_in_catalog(db, &quota_key(root), &quota.encode());
+    }
+
+    #[test]
+    fn a_new_namespace_does_not_get_the_quota_of_an_old_tree() {
+        let (data, log) = <(Disk, Disk)>::default();
+        let open = || Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+        let db = open();
+        let old = db.create_namespace(b"old").unwrap();
+        old.set_quota(Some(1)).unwrap();
+        let root = old.live.root;
+        // As that version does it.
+        let catalog = db.core.tree(CATALOG);
+        catalog.delete(b"old").unwrap();
+        catalog.put(b"x", &[0; 8]).unwrap();
+        catalog.delete_and_free(b"x", Some(root)).unwrap();
+        assert_eq!(why(db.verify()), "quota without a namespace");
+        drop(old);
+        db.close().unwrap();
+        let db = open();
+        let new = db.create_namespace(b"new").unwrap();
+        assert_eq!(new.live.root, root);
+        assert_eq!(new.quota().unwrap(), None);
+        new.put(b"k", &[1; 60_000]).unwrap();
+        db.verify().unwrap();
+        new.set_quota(Some(100)).unwrap();
+        assert_eq!(new.quota().unwrap().unwrap().used, 1 + 15);
+        db.close().unwrap();
+        open().verify().unwrap();
+    }
+
+    /// The old quota goes in the record of the creation, whatever that does to the
+    /// catalog: splits, more levels, and leaves left with nothing.
+    #[test]
+    fn a_crash_never_leaves_a_namespace_with_an_old_quota() {
+        for names in [1, 40, 250] {
+            for quotas in [
+                &[2..3, 3..4][..],
+                &[2..20, 20..40],
+                &[2..5, 30..90, 500..530],
+            ] {
+                check_old_quotas(names, quotas);
+            }
+        }
+    }
+
+    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>]) {
+        let (data, log) = <(Disk, Disk)>::default();
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let db = open(data.clone(), log.clone());
+        for root in quotas.iter().cloned().flatten() {
+            let used = db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap();
+            // The catalog has the first pages, and they are not free.
+            if root > used + 1 {
+                leave_quota(&db, root);
+            }
+        }
+        let (data, log) = (data.snapshot(), log.snapshot());
+        let wal = &db.core.pager.wal;
+        let start = wal.next_lsn();
+        // Before and after the names that are not names, which begin with 0xff too.
+        let name = |i: u8| {
+            let first = if i.is_multiple_of(2) { i } else { 255 };
+            [vec![first; len], vec![i]].concat()
+        };
+        for i in 0..60 {
+            db.create_namespace(&name(i)).unwrap();
+        }
+        // One record each, with the quota or without.
+        assert_eq!(wal.next_lsn().0 - start.0, 60);
+        let mut records = Vec::new();
+        let keep = |_, record: &[u8]| {
+            records.push(record.to_vec());
+            Ok(())
+        };
+        wal.replay(start, keep).unwrap();
+        let (database, redo) = {
+            let control = lock(&db.core.control);
+            (control.1.database, Lsn(control.1.redo))
+        };
+        let quotas_of = |db: &Db<Disk>| {
+            let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
+            let visit = |_: &[u8], entry| match entry {
+                Entry::Name(root) => _ = roots.insert(root),
+                Entry::Quota(root, _) => _ = quotas.insert(root),
+                other => panic!("{other:?}"),
+            };
+            db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
+            (roots, quotas)
+        };
+        let before = quotas_of(&open(data.snapshot(), log.snapshot())).1;
+        for count in 0..=records.len() {
+            let (data, log) = (data.snapshot(), log.snapshot());
+            let log_options = noether_wal::Options::default();
+            let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
+            assert_eq!(cut.next_lsn(), start);
+            for record in &records[..count] {
+                cut.append(record).unwrap();
+            }
+            cut.close().unwrap();
+            let db = open(data, log);
+            let context = format!("{len}, {quotas:?}, after {count}");
+            let (roots, found) = quotas_of(&db);
+            assert_eq!(roots.len(), count, "{context}");
+            // Exactly the ones of the new roots went away.
+            let expected: HashSet<_> = before.difference(&roots).copied().collect();
+            assert_eq!(found, expected, "{context}");
+            // The rest is what `verify` tells, but no page is lost or used twice.
+            let mut used: Vec<_> = roots.into_iter().collect();
+            db.core.tree(CATALOG).verify(&mut used).unwrap();
+            used.sort_unstable();
+            assert_eq!(
+                alloc::compare(&db.core.pager, &used).unwrap(),
+                0,
+                "{context}"
+            );
+        }
+        let (roots, _) = quotas_of(&db);
+        assert!(roots.iter().any(|root| before.contains(root)));
+    }
+
+    #[test]
+    fn a_page_that_was_not_checked_is_never_used_as_a_root() {
+        let db = new();
+        leave_quota(&db, 2);
+        let catalog = db.core.tree(CATALOG);
+        catalog.put_new_tree_after(b"a", 512..1024).unwrap();
+        let a = db.namespace(b"a").unwrap().unwrap();
+        assert_eq!((a.live.root, a.quota().unwrap()), (2, None));
+        db.verify().unwrap();
+    }
+
+    /// Others take and free pages, so the root can change between the attempts.
+    #[test]
+    fn old_quotas_go_away_while_others_write() {
+        let db = new();
+        let other = db.create_namespace(b"other").unwrap();
+        for root in (100..700).step_by(2) {
+            leave_quota(&db, root);
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut reused = 0;
+        thread::scope(|scope| {
+            for t in 0..3u8 {
+                let (other, done) = (&other, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        other.put(&[t], &[t; 9000]).unwrap();
+                        other.delete(&[t]).unwrap();
+                    }
+                });
+            }
+            for i in 0..300u16 {
+                let new = db.create_namespace(&i.to_be_bytes()).unwrap();
+                assert_eq!(new.quota().unwrap(), None);
+                let root = new.live.root;
+                reused += u32::from((100..700).contains(&root) && root.is_multiple_of(2));
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(reused > 50, "{reused}");
+    }
+
+    /// Every write that changes the count fails, `delete` included, until the quota is
+    /// taken away and set again.
+    #[test]
+    fn a_quota_of_the_wrong_size_can_be_set_again() {
+        let db = new();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", &[1; 9000]).unwrap();
+        a.set_quota(Some(10)).unwrap();
+        put_in_catalog(&db, &quota_key(a.live.root), &[1; 15]);
+        assert!(matches!(
+            a.put(b"l", &[1; 9000]),
+            Err(Error::Corrupt { .. })
+        ));
+        assert!(matches!(a.delete(b"k"), Err(Error::Corrupt { .. })));
+        assert!(matches!(a.set_quota(Some(20)), Err(Error::Corrupt { .. })));
+        // It changes no pages, so the count is not read.
+        a.put(b"small", b"value").unwrap();
+        assert_eq!(why(db.verify()), "bad quota");
+        a.set_quota(None).unwrap();
+        a.set_quota(Some(10)).unwrap();
+        a.delete(b"k").unwrap();
+        assert_eq!(a.quota().unwrap().unwrap().used, 1);
+        db.verify().unwrap();
     }
 
     #[test]

@@ -78,7 +78,7 @@ The catalog, which is one more tree, maps each name to its root.
 
 **Quota of a namespace:** a limit on its pages of 4 KiB, with the root, the internal pages, and the pages of large values. This is the space it takes from the disk, and `verify` compares the count with the real pages.
 
-- **Where it is:** in an entry of the catalog with the limit and the pages in use, tied to the root of the tree. So a namespace created again with the same name does not inherit it. The formats of the pages, the WAL and the control file did not change.
+- **Where it is:** in an entry of the catalog with the limit and the pages in use, tied to the root of the tree. So a namespace created again with the same name does not inherit it. A version without quotas can free a root and leave its quota behind, so creating a namespace also removes any quota of its root, in the same WAL record. The formats of the pages, the WAL and the control file did not change.
 - **Always right:** the count changes in the same WAL record as the pages, so a crash keeps both or neither. The page with the count stays latched until the record is in the log, so writes at the same time cannot go over the limit together.
 - **At the limit:** a `put` that needs more pages than it frees fails with `QuotaExceeded`, and changes nothing. One that fits in the pages in use works, and so does `delete`. The refusal is told only when what used up the quota is durable (D5).
 - **Lowering the limit** below what is in use removes nothing: the namespace just cannot grow.
@@ -87,6 +87,8 @@ The catalog, which is one more tree, maps each name to its root.
   - `delete` may not lower the use at once, because a leaf is freed only when it is empty. Until then, the space only serves keys that go to the same leaf.
   - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing.
   - Versions from before quotas ignore them and do not count, and their `verify` reports the entry as damage. Back in this version, `verify` tells that the count is wrong. Taking the quota away and setting it again counts from the start.
+  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An old quota whose root is not in use limits nobody, but `verify` reports it until a namespace takes that root.
+  - A quota entry with the wrong size is damage, and it is not ignored: the writes that take or free pages fail, **`delete` included**, and so does changing the limit. Taking the quota away and setting it again fixes it.
 
 ### D3. Per-page latches, always top-down
 

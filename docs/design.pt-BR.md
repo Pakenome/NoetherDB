@@ -78,7 +78,7 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 
 **Cota de um namespace:** um limite para as páginas de 4 KiB dele, com a raiz, as páginas internas e as dos valores grandes. É o espaço que ele ocupa no disco, e o `verify` compara a contagem com as páginas reais.
 
-- **Onde fica:** em uma entrada do catálogo com o limite e as páginas em uso, ligada à raiz da árvore. Assim, um namespace criado de novo com o mesmo nome não herda a cota. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
+- **Onde fica:** em uma entrada do catálogo com o limite e as páginas em uso, ligada à raiz da árvore. Assim, um namespace criado de novo com o mesmo nome não herda a cota. Uma versão sem cotas pode liberar uma raiz e deixar a cota dela para trás, então criar um namespace também apaga qualquer cota da raiz dele, no mesmo registro do WAL. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
 - **Sempre certa:** a contagem muda no mesmo registro do WAL que as páginas, então uma queda mantém as duas ou nenhuma. A página com a contagem fica com o latch até o registro entrar no log, então escritas simultâneas não passam juntas do limite.
 - **No limite:** um `put` que precisa de mais páginas do que libera falha com `QuotaExceeded` e não muda nada. O que cabe nas páginas em uso funciona, e o `delete` também. A recusa só é informada quando o que esgotou a cota está durável (D5).
 - **Baixar o limite** para menos que o uso não remove nada: o namespace só não pode crescer.
@@ -87,6 +87,8 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
   - O `delete` pode não baixar o uso na hora, porque uma folha só é liberada quando fica vazia. Até lá, o espaço só serve a chaves que vão para a mesma folha.
   - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada.
   - Versões de antes das cotas as ignoram e não contam, e o `verify` delas acusa a entrada como dano. De volta a esta versão, o `verify` avisa que a contagem está errada. Tirar a cota e definir de novo conta desde o início.
+  - O que esta versão não corrige sozinha: um namespace que a versão antiga criou em uma raiz com cota antiga continua com ela, até a cota ser tirada. Uma cota antiga cuja raiz não está em uso não limita ninguém, mas o `verify` a acusa até um namespace pegar essa raiz.
+  - Uma entrada de cota com o tamanho errado é um dano e não é ignorada: as escritas que pegam ou liberam páginas falham, **inclusive o `delete`**, e trocar o limite também. Tirar a cota e definir de novo resolve.
 
 ### D3. Latches por página, sempre de cima para baixo
 

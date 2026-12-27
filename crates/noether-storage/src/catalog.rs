@@ -93,6 +93,13 @@ pub(crate) fn quota_key(root: PageId) -> Vec<u8> {
     [&[u8::MAX; QUOTA][..], &root.to_be_bytes()].concat()
 }
 
+/// Root in the key of a quota, or `None` for any other key.
+pub(crate) fn quota_root(key: &[u8]) -> Option<PageId> {
+    let (prefix, root) = key.split_last_chunk()?;
+    let is_quota = prefix.len() == QUOTA && prefix.iter().all(|byte| *byte == u8::MAX);
+    is_quota.then(|| u64::from_be_bytes(*root))
+}
+
 pub(crate) fn root_from(value: &[u8]) -> Result<PageId> {
     let bytes = value
         .try_into()
@@ -116,6 +123,8 @@ mod tests {
         assert_eq!(decode(&removed_key(root), &value), Entry::Removed(root));
         let entry = decode(&quota_key(root), &quota.encode());
         assert_eq!(entry, Entry::Quota(root, quota));
+        assert_eq!(quota_root(&quota_key(root)), Some(root));
+        assert_eq!(quota_root(&removed_key(root)), None);
         // One byte apart from each of them.
         for mut key in [removed_key(root), quota_key(root)] {
             key.insert(0, 255);
