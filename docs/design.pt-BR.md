@@ -83,9 +83,10 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 - **No limite:** um `put` que precisa de mais páginas do que libera falha com `QuotaExceeded` e não muda nada. O que cabe nas páginas em uso funciona, e o `delete` também. A recusa só é informada quando o que esgotou a cota está durável (D5).
 - **Baixar o limite** para menos que o uso não remove nada: o namespace só não pode crescer.
 - **Custo:** sem cota, uma escrita só confere que não há uma. Com cota, as operações que pegam ou liberam páginas também mudam uma página do catálogo. Elas já passam uma por vez pelo alocador, mas agora ficam nele um pouco mais.
+- **Comandos:** `set-quota` define ou retira o limite de um namespace, com o servidor parado, e `list-namespaces` mostra o limite e as páginas em uso. Sem limite, ninguém conta as páginas, então nenhuma aparece. Os namespaces internos não podem ter um, porque ele poderia impedir a retirada de um acesso. Uma mudança de cota não aparece em `list-changes`.
 - **Limites:**
   - O `delete` pode não baixar o uso na hora, porque uma folha só é liberada quando fica vazia. Até lá, o espaço só serve a chaves que vão para a mesma folha.
-  - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada.
+  - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada. No programa isso só acontece com o servidor parado: o primeiro `set-quota` de um namespace grande demora, e o servidor não pode iniciar até ele terminar.
   - Versões de antes das cotas as ignoram e não contam, e o `verify` delas acusa a entrada como dano. De volta a esta versão, o `verify` avisa que a contagem está errada. Tirar a cota e definir de novo conta desde o início.
   - O que esta versão não corrige sozinha: um namespace que a versão antiga criou em uma raiz com cota antiga continua com ela, até a cota ser tirada. Uma cota antiga cuja raiz não está em uso não limita ninguém, mas o `verify` a acusa até um namespace pegar essa raiz.
   - Uma entrada de cota com o tamanho errado é um dano e não é ignorada: as escritas que pegam ou liberam páginas falham, **inclusive o `delete`**, e trocar o limite também. Tirar a cota e definir de novo resolve.
@@ -187,7 +188,7 @@ Nenhuma da fase 1.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Cotas de namespaces (D2). Só a biblioteca pode definir uma, e o servidor responde a uma escrita acima dela com um erro interno.
+- Mudar a cota de um namespace (D2) com o servidor ligado, e um registro de quem a mudou.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:
@@ -223,6 +224,7 @@ Obrigatório antes de aceitar conexões de fora:
 - O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
 - **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
+- **Cota esgotada:** um `put` que precisa de mais espaço do que resta na cota do namespace (D2) recebe `QUOTA_EXCEEDED` e não tem efeito. A conexão continua, e leituras e `delete` ainda funcionam. Esse código foi acrescentado depois: um cliente anterior o mostra como desconhecido.
 - **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Depois disso, ou com `--no-login`, qualquer login é recusado como senha errada, sem ser verificado. Para trocar de usuário, o cliente abre outra conexão. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
 - **Antes do login,** toda requisição que não é login recebe `LOGIN_REQUIRED`, seja qual for o outro erro nela. O prazo de 5 s só conta o tempo de espera pelo cliente. Ele recomeça depois de uma senha errada, mas não depois de outras requisições, então ninguém fica conectado sem tentar fazer login.
 - **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.

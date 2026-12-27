@@ -83,9 +83,10 @@ The catalog, which is one more tree, maps each name to its root.
 - **At the limit:** a `put` that needs more pages than it frees fails with `QuotaExceeded`, and changes nothing. One that fits in the pages in use works, and so does `delete`. The refusal is told only when what used up the quota is durable (D5).
 - **Lowering the limit** below what is in use removes nothing: the namespace just cannot grow.
 - **Cost:** without a quota, a write only checks that there is none. With one, the operations that take or free pages also change one page of the catalog. They already go one at a time through the allocator, but now stay there a little longer.
+- **Commands:** `set-quota` sets or takes away the limit of a namespace, with the server stopped, and `list-namespaces` shows the limit and the pages in use. Without a limit, nobody counts the pages, so none are shown. The internal namespaces cannot have one, because it could prevent taking an access away. A change of quota is not in `list-changes`.
 - **Limits:**
   - `delete` may not lower the use at once, because a leaf is freed only when it is empty. Until then, the space only serves keys that go to the same leaf.
-  - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing.
+  - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing. In the program this only happens with the server stopped: the first `set-quota` of a large namespace takes long, and the server cannot start until it ends.
   - Versions from before quotas ignore them and do not count, and their `verify` reports the entry as damage. Back in this version, `verify` tells that the count is wrong. Taking the quota away and setting it again counts from the start.
   - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An old quota whose root is not in use limits nobody, but `verify` reports it until a namespace takes that root.
   - A quota entry with the wrong size is damage, and it is not ignored: the writes that take or free pages fail, **`delete` included**, and so does changing the limit. Taking the quota away and setting it again fixes it.
@@ -187,7 +188,7 @@ None from phase 1.
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
-- Quotas of namespaces (D2). Only the library can set one, and the server answers a write above it with an internal error.
+- Changing a quota of a namespace (D2) while the server runs, and a record of who changed it.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
@@ -223,6 +224,7 @@ Required before accepting connections from outside:
 - The length and the version are always in the same place, so any version can refuse another one.
 - **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
+- **Quota used up:** a `put` that needs more space than the quota of the namespace has left (D2) gets `QUOTA_EXCEEDED`, and has no effect. The connection goes on, and reads and `delete` still work. This code was added later: an older client reports it as unknown.
 - **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. After that, or with `--no-login`, any login is refused as a wrong password, without being checked. To change users, the client opens another connection. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
 - **Before the login,** every request that is not a login gets `LOGIN_REQUIRED`, whatever else is wrong with it. The deadline of 5 s only counts the time waiting for the client. It starts again after a wrong password, but not after other requests, so nobody stays connected without trying to log in.
 - **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
