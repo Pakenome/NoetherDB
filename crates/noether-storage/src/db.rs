@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use noether_wal::{Dir, Discarded, LogFile, Lsn, StdDir, Wal};
+use noether_wal::{Dir, LogFile, Lsn, StdDir, Wal};
 
 use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
@@ -66,6 +66,17 @@ impl Default for Options {
             reserve: 256 << 20,
         }
     }
+}
+
+/// Incomplete end of the log that was cut when the database was opened.
+///
+/// This is normal after a crash in the middle of a write. It can also be damage to the
+/// last acknowledged write, which looks the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Discarded {
+    /// Bytes removed.
+    pub bytes: u64,
 }
 
 /// Result of [`Db::verify`].
@@ -349,7 +360,8 @@ impl<D: Dir> Db<D> {
     /// Incomplete end of the log that was cut when it was opened, if any. It is
     /// normal after a crash, but should be reported to the operator.
     pub fn discarded(&self) -> Option<Discarded> {
-        self.core.pager.wal.discarded()
+        let cut = self.core.pager.wal.discarded()?;
+        Some(Discarded { bytes: cut.bytes })
     }
 
     /// Finds a namespace.

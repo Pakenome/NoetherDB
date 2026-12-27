@@ -29,7 +29,7 @@ mod space;
 mod tree;
 
 pub use catalog::Quota;
-pub use db::{Db, Names, Namespace, Options, Pending, Report};
+pub use db::{Db, Discarded, Names, Namespace, Options, Pending, Report};
 pub use error::{Cause, Error, Result};
 /// Where the files of a [`Db`] are. Only for the tests, which replace it to simulate
 /// failures: **this is not a stable interface**, and can change in any version.
