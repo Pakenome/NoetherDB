@@ -2314,10 +2314,7 @@ fn random_namespaces_match_a_simple_model() {
         }
     }
     // How many there are depends on the speed, so these are far below the usual.
-    assert!(
-        cut > 30 && full > 20 && halves > 5,
-        "{cut} {full} {halves}"
-    );
+    assert!(cut > 30 && full > 20 && halves > 5, "{cut} {full} {halves}");
 }
 
 /// Both removals were recorded, and the first of them did not end.
