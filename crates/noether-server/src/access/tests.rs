@@ -6,6 +6,9 @@ use noether_storage::{Error, Options};
 use proptest::prelude::*;
 
 use super::*;
+use crate::Settings;
+use crate::live::Live;
+use crate::login::Logins;
 use crate::users::{
     Users, create_user, list_namespaces, new_record, remove_user, set_password, store_new_user,
 };
@@ -2199,4 +2202,69 @@ fn namespaces_are_removed_before_and_after_the_administrator_is_finished() {
             .collect();
         assert_eq!(roles, [("ana", true), ("bob", false)]);
     });
+}
+
+/// Changes made while the server runs, with a failure at each write and sync, or with a
+/// full disk. The connections already open never have more than what is stored, and a
+/// change that worked is always seen.
+#[test]
+fn a_change_that_fails_never_leaves_an_open_connection_ahead() {
+    type Run = fn(&Db<Disk>, &str) -> Result<(), UserError>;
+    let changes: [(&str, Run); 4] = [
+        ("grant", |db, user| {
+            grant(db, user, b"other", BOTH).map(drop)
+        }),
+        ("revoke", |db, user| {
+            revoke(db, user, b"app", BOTH).map(drop)
+        }),
+        ("password", |db, user| set_password(db, user, "new")),
+        ("remove", |db, user| remove_user(db, user)),
+    ];
+    let rights = |access: &Access| {
+        [&b"app"[..], b"other"].map(|name| Rights {
+            read: access.allows(name, READ_ONLY),
+            write: access.allows(name, WRITE_ONLY),
+        })
+    };
+    let whole = with_bia();
+    let (mut failed, mut full) = (0, 0);
+    for (name, change) in changes {
+        for kind in ["write", "sync", "space"] {
+            for n in 0.. {
+                let context = format!("{name}, {kind} {n}");
+                let disks = whole.copy();
+                let db = Arc::new(disks.open());
+                let users = Users::load(&db).unwrap();
+                let logins = Arc::new(Logins::new(users, &Settings::default()));
+                let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+                let session = logins.users.log_in("bia", "old").unwrap();
+                let before = session.with_access(rights).unwrap();
+                match kind {
+                    "write" => disks.log.fail_write_after(n),
+                    "sync" => disks.log.fail_sync_after(n),
+                    _ => disks.data.set_free_space(Some(0)),
+                }
+                let done = live.change("bia", change).is_ok();
+                let now = session.with_access(rights);
+                let ends = matches!(name, "password" | "remove");
+                match done {
+                    true if ends => assert_eq!(now, None, "{context}"),
+                    true => assert_ne!(now, Some(before), "{context}"),
+                    false => failed += 1,
+                }
+                if let Some(now) = now {
+                    let stored = Permissions::load(&db).unwrap().take("bia");
+                    assert_eq!(now, rights(&stored), "{context}");
+                    full += u32::from(!done);
+                }
+                let works = |password| logins.users.log_in("bia", password).is_some();
+                assert!(!works("old") || !(done && ends), "{context}");
+                assert_eq!(works("new"), done && name == "password", "{context}");
+                if done || kind == "space" {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(failed > 10 && full > 0, "{failed} {full}");
 }
