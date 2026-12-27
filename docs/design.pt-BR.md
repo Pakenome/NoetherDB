@@ -155,6 +155,14 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - Criar um namespace por comando. Hoje `--namespace` o cria quando o servidor inicia, então dar acesso a um novo exige iniciar e parar.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
+Obrigatório antes de aceitar conexões de fora:
+
+- Da lista acima: TLS, a parte máxima da fila por usuário e remover um usuário.
+- Retirar um acesso, trocar uma senha e remover um usuário com o servidor ligado, valendo para as conexões já abertas.
+- Remover um usuário ou um namespace também remove os acessos dele, para que um novo com o mesmo nome não os herde.
+- Registrar quem criou cada usuário e quem trocou cada senha.
+- Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
+
 ### D10. Tokio na rede, threads próprias no storage
 
 - **Decisão:** Tokio cuida das conexões. O acesso ao storage roda em um conjunto fixo de threads, com fila limitada. Fila cheia devolve `BUSY`.
@@ -247,7 +255,9 @@ Permissões:
 - A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
 - A checagem fica em um só ponto, antes de a requisição chegar ao storage. Um namespace negado, interno ou que não existe recebe ali a mesma resposta.
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
-- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada ou se faltar um número, porque ela poderia ser a que retirou um acesso.
+- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada ou se faltar um número no meio, porque ela poderia ser a que retirou um acesso.
+- **Limite:** se faltarem as últimas mudanças, nada mostra isso, e um acesso retirado por último volta. Isso acontece com uma cópia antiga do banco, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`.
+- **Versões de antes das permissões as ignoram.** Elas abrem o mesmo banco, e qualquer usuário que faça login pode ler e gravar tudo. Não use uma delas em um banco que depende das permissões.
 - **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 400 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
 - Criar um usuário e trocar uma senha não ficam registrados. Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.

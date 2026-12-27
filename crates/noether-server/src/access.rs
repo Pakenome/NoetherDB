@@ -287,8 +287,9 @@ impl Permissions {
     }
 }
 
-/// Reads every change, in order. One that is damaged or missing is an error, because it
-/// could be the one that took an access away.
+/// Reads every change, in order. One that is damaged, or missing in the middle, is an
+/// error, because it could be the one that took an access away. Nothing shows that the
+/// last ones are missing.
 fn read_changes<D: Dir>(db: &Db<D>, mut each: impl FnMut(Change)) -> Result<(), UserError> {
     let mut next = 0_u64;
     for_each(db, CHANGES, |key, record| {

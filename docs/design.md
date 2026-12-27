@@ -155,6 +155,14 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Creating a namespace with a command. Today `--namespace` creates it when the server starts, so granting access to a new one takes a start and a stop.
 - Options in the program for the limits of D11. Today they are only in the library.
 
+Required before accepting connections from outside:
+
+- From the list above: TLS, the maximum share of the queue per user, and removing a user.
+- Revoking an access, changing a password, and removing a user while the server runs, with effect on connections that are already open.
+- Removing a user or a namespace also removes its accesses, so that a new one with the same name does not inherit them.
+- Recording who created each user and who changed each password.
+- A solution for the login block between users who share an IP (D13).
+
 ### D10. Tokio for the network, dedicated threads for storage
 
 - **Decision:** Tokio handles connections. Storage access runs on a fixed set of threads with a bounded queue. A full queue returns `BUSY`.
@@ -247,7 +255,9 @@ Permissions:
 - The first credential has server administration. The last server administrator cannot be removed.
 - The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
-- The changes are read once, when the server starts. It refuses to start if one is damaged or if a number is missing, because that one could have taken an access away.
+- The changes are read once, when the server starts. It refuses to start if one is damaged or if a number is missing in the middle, because that one could have taken an access away.
+- **Limit:** if the last changes are missing, nothing shows it, and an access that was revoked last comes back. This happens with an old copy of the database, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`.
+- **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 400 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
 - Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
