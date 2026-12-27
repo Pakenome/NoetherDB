@@ -1,4 +1,5 @@
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -32,6 +33,9 @@ pub struct Wal<D: Dir> {
     discarded: Option<Discarded>,
 }
 
+/// Told once whether a record became durable.
+type Waiter = Box<dyn FnOnce(Result<()>) + Send>;
+
 struct Shared<D> {
     dir: D,
     database: [u8; 16],
@@ -56,6 +60,10 @@ struct Queue {
     buf: Vec<u8>,
     records: u32,
     next_lsn: u64,
+    /// Size on disk of the batch being written, or zero.
+    writing: u64,
+    /// Who to tell about each position that is not durable yet, in no order.
+    waiters: Vec<(u64, Waiter)>,
     closing: bool,
     failed: Option<io::ErrorKind>,
 }
@@ -101,6 +109,8 @@ impl<D: Dir> Wal<D> {
                 buf: vec![0; HEADER],
                 records: 0,
                 next_lsn: recovered.next_lsn,
+                writing: 0,
+                waiters: Vec::new(),
                 closing: false,
                 failed: None,
             }),
@@ -206,6 +216,30 @@ impl<D: Dir> Wal<D> {
         }
     }
 
+    /// Calls `done` once the record at `lsn`, and all before it, are durable, or with
+    /// the error if that fails. Never waits.
+    ///
+    /// `done` is always called exactly once, even if the log is closed meanwhile. It
+    /// runs here if the answer is already known, and otherwise on the thread that
+    /// writes the log. So it must be quick, because the next batch waits for it, and
+    /// must not wait for the log or drop it.
+    pub fn on_durable(&self, lsn: Lsn, done: impl FnOnce(Result<()>) + Send + 'static) {
+        let result = {
+            let mut queue = lock(&self.shared.queue);
+            if self.is_durable(lsn) {
+                Ok(())
+            } else if lsn.0 >= queue.next_lsn {
+                Err(Error::UnknownLsn(lsn))
+            } else if let Some(kind) = queue.failed {
+                Err(Error::Failed(kind))
+            } else {
+                queue.waiters.push((lsn.0, Box::new(done)));
+                return;
+            }
+        };
+        done(result);
+    }
+
     /// Whether the record at `lsn` is durable. Never waits.
     pub fn is_durable(&self, lsn: Lsn) -> bool {
         lsn < self.durable_end()
@@ -292,6 +326,17 @@ impl<D: Dir> Wal<D> {
         self.shared.written.load(Ordering::Acquire)
     }
 
+    /// Bytes that the records already added will take on disk, but that
+    /// [`Wal::written`] may not count yet.
+    pub fn unwritten(&self) -> u64 {
+        let queue = lock(&self.shared.queue);
+        let next = match queue.records {
+            0 => 0,
+            _ => size_on_disk(&queue.buf),
+        };
+        queue.writing + next
+    }
+
     /// Bytes that can still be written on the disk of the log.
     pub fn free_space(&self) -> Result<u64> {
         Ok(self.shared.dir.free_space()?)
@@ -343,11 +388,17 @@ impl<D: Dir> Writer<D> {
                 return;
             }
             let end = first_lsn + u64::from(records);
-            {
-                let _queue = lock(&self.shared.queue);
+            let ready: Vec<_> = {
+                let mut queue = lock(&self.shared.queue);
                 self.shared.durable_end.store(end, Ordering::Release);
-            }
+                queue.writing = 0;
+                let is_ready = |(lsn, _): &mut (u64, Waiter)| *lsn < end;
+                queue.waiters.extract_if(.., is_ready).collect()
+            };
             self.shared.progress.notify_all();
+            for (_, waiter) in ready {
+                tell(waiter, Ok(()));
+            }
         }
     }
 
@@ -365,6 +416,7 @@ impl<D: Dir> Writer<D> {
         std::mem::swap(&mut queue.buf, buf);
         let records = std::mem::take(&mut queue.records);
         let first_lsn = queue.next_lsn - u64::from(records);
+        queue.writing = size_on_disk(buf);
         drop(queue);
         // There is room again.
         self.shared.progress.notify_all();
@@ -373,7 +425,7 @@ impl<D: Dir> Writer<D> {
 
     fn commit(&mut self, buf: &mut Vec<u8>, first_lsn: u64, records: u32) -> io::Result<()> {
         let mut segment = self.active();
-        let len = (buf.len() as u64).next_multiple_of(format::ALIGNMENT);
+        let len = size_on_disk(buf);
         if segment.size > 0 && segment.size + len > self.segment_size {
             segment = Segment {
                 number: segment.number + 1,
@@ -414,9 +466,26 @@ impl<D: Dir> Writer<D> {
 
 impl<D> Shared<D> {
     fn fail(&self, kind: io::ErrorKind) {
-        lock(&self.queue).failed.get_or_insert(kind);
+        let (kind, waiters) = {
+            let mut queue = lock(&self.queue);
+            let kind = *queue.failed.get_or_insert(kind);
+            (kind, std::mem::take(&mut queue.waiters))
+        };
         self.progress.notify_all();
+        for (_, waiter) in waiters {
+            tell(waiter, Err(Error::Failed(kind)));
+        }
     }
+}
+
+/// A panic in one of them must not stop the log nor keep the others waiting.
+fn tell(waiter: Waiter, result: Result<()>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| waiter(result)));
+}
+
+/// Bytes of a batch, with its header, after it is padded.
+fn size_on_disk(batch: &[u8]) -> u64 {
+    (batch.len() as u64).next_multiple_of(format::ALIGNMENT)
 }
 
 struct FailOnPanic<'a, D>(&'a Shared<D>);

@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TryLockError,
 };
 use std::time::Duration;
@@ -117,8 +117,31 @@ pub(crate) struct Pager<D: Dir> {
     /// on logs the whole page. Held for reading from this decision until the page
     /// is marked as dirty, so that a checkpoint sees all of it or nothing.
     redo: RwLock<u64>,
+    pub health: Arc<Health>,
+}
+
+/// Whether the database stopped after a failed write or sync. Apart from the rest, so
+/// that whoever waits for the log can report its failure without keeping the pager.
+#[derive(Default)]
+pub(crate) struct Health {
     failed: Mutex<Option<io::ErrorKind>>,
     has_failed: AtomicBool,
+}
+
+impl Health {
+    fn fail(&self, kind: io::ErrorKind) -> Error {
+        let first = *lock(&self.failed).get_or_insert(kind);
+        self.has_failed.store(true, Ordering::Release);
+        Error::Failed(first)
+    }
+
+    /// Makes a failure of the log stop the whole database, reads included.
+    pub fn note(&self, e: Error) -> Error {
+        match e {
+            Error::Failed(kind) => self.fail(kind),
+            e => e,
+        }
+    }
 }
 
 impl<D: Dir> Pager<D> {
@@ -150,8 +173,7 @@ impl<D: Dir> Pager<D> {
             sync_file,
             wal,
             redo: RwLock::new(redo.0),
-            failed: Mutex::new(None),
-            has_failed: AtomicBool::new(false),
+            health: Arc::default(),
         })
     }
 
@@ -186,13 +208,11 @@ impl<D: Dir> Pager<D> {
 
     /// Stops the database after a failed write or sync.
     pub fn fail(&self, kind: io::ErrorKind) -> Error {
-        let first = *lock(&self.failed).get_or_insert(kind);
-        self.has_failed.store(true, Ordering::Release);
-        Error::Failed(first)
+        self.health.fail(kind)
     }
 
     pub fn check_health(&self) -> Result<()> {
-        if self.has_failed.load(Ordering::Acquire) {
+        if self.health.has_failed.load(Ordering::Acquire) {
             return Err(self.fail(io::ErrorKind::Other));
         }
         Ok(())
@@ -204,16 +224,8 @@ impl<D: Dir> Pager<D> {
             self.check_health()?;
             match attempt() {
                 Ok(value) => return Ok(value),
-                Err(stop) => self.resolve(stop).map_err(|e| self.note(e))?,
+                Err(stop) => self.resolve(stop).map_err(|e| self.health.note(e))?,
             }
-        }
-    }
-
-    /// Makes a failure of the log stop the whole database, reads included.
-    pub fn note(&self, e: Error) -> Error {
-        match e {
-            Error::Failed(kind) => self.fail(kind),
-            e => e,
         }
     }
 

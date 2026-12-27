@@ -28,7 +28,7 @@ pub(crate) struct Space<D> {
 
 #[derive(Default)]
 struct State {
-    /// Bytes of the writes in progress. The system may not know about them yet.
+    /// Bytes of the writes that are not in the log yet, nor in the data file.
     expected: u64,
     /// Bytes that the data file grew by.
     grown: u64,
@@ -52,7 +52,8 @@ impl<D: Dir> Space<D> {
         }
     }
 
-    /// Counts a write before it is made. Drop the result only once it is on disk.
+    /// Counts a write before it is made. Drop the result only once it is in the log,
+    /// which counts it from there on, or in the file.
     pub fn expect(&self, bytes: u64) -> Expected<'_> {
         let mut state = lock(&self.state);
         state.expected += bytes;
@@ -111,9 +112,11 @@ impl<D: Dir> Space<D> {
         let free = self.data.free_space()?.min(wal.free_space()?);
         let mut state = lock(&self.state);
         // What was written meanwhile may be missing from the answer. A write leaves
-        // `expected` only after it is counted in one of the other two.
+        // `expected` only after it is counted in one of the others, and `unwritten`
+        // only after it is in `written`. So, in this order, none is missed.
+        let unwritten = wal.unwritten();
         let meanwhile = (state.grown - grown) + (wal.written() - written);
-        let left = free.saturating_sub(state.expected + meanwhile);
+        let left = free.saturating_sub(state.expected + unwritten + meanwhile);
         state.last = Some((left, now));
         Ok(left)
     }
