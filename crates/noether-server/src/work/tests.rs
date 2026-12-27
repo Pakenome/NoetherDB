@@ -658,6 +658,11 @@ fn leaving_or_stopping_with_writes_held_back() {
                 break;
             }
         }
+        // The delay is still short there. Further on, it is longer than any test.
+        for _ in 0..5 {
+            app.start_put(b"large", &[1; 40_000]).unwrap().then(drop);
+            app.get(b"large").unwrap();
+        }
     }
     for client in 0..5 {
         let first = client * 4 + 1;

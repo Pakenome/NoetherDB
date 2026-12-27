@@ -191,6 +191,25 @@ fn a_failed_log_releases_the_writes_with_their_true_result() {
     check(&open(&data, &log, HOUR), &held);
 }
 
+/// Only a write that blocks hears of the failure, and that is enough for the others.
+#[test]
+fn a_blocking_write_that_fails_releases_the_others() {
+    let Braked {
+        data,
+        log,
+        db,
+        held,
+    } = braked();
+    log.fail_sync_after(0);
+    let failed = space(&db).put(b"k", b"1");
+    let released = held
+        .iter()
+        .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
+    data.release_syncs();
+    assert!(matches!(failed, Err(Error::Failed(_))));
+    assert!(released, "a write was still held back");
+}
+
 #[test]
 fn closing_or_dropping_releases_the_writes_at_once() {
     for closes in [false, true] {
