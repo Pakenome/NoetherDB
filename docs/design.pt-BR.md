@@ -2,7 +2,7 @@
 
 [English](design.md) · **Português**
 
-Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). O servidor responde requisições (D10, D11), mas só no próprio computador e sem login: veja [o que falta](#partes-do-servidor-que-ainda-faltam).
+Status: **proposta em revisão**. O WAL e o storage (D1 a D9 e a interface de disco de D16) estão implementados, exceto as [partes listadas abaixo](#partes-do-storage-que-ainda-faltam). O servidor responde requisições (D10, D11), com login (parte de D13), mas só no próprio computador e sem permissões: veja [o que falta](#partes-do-servidor-que-ainda-faltam).
 
 O NoetherDB é um banco key-value ordenado, com foco em latência p99 baixa sob alta concorrência e segurança desde o início. O [modelo de ameaças](threat-model.pt-BR.md) complementa este documento.
 
@@ -146,10 +146,11 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 #### Partes do servidor que ainda faltam
 
-- TLS, login, permissões e tudo o mais de D12, D13 e D14 sobre credenciais. Até lá, qualquer programa do computador pode ler e gravar todos os dados. Por isso, o servidor só escuta em `127.0.0.1`, não tem opção para mudar isso e só inicia com `--no-login`.
-- A parte máxima da fila por usuário (D10), porque não há usuários.
+- TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
+- Permissões (D13). **Qualquer usuário que faça login pode ler e gravar todos os namespaces.** Com `--no-login`, qualquer programa do computador pode.
+- Mais de um usuário, e trocar ou remover uma senha. Hoje só existe o comando que cria o primeiro usuário.
+- A parte máxima da fila por usuário (D10), porque só há um usuário.
 - Administração pela rede. Os namespaces são criados com `--namespace` quando o servidor inicia.
-- O limite de 4 KiB para frames antes do login (D11). Sem login, qualquer conexão pode enviar 128 KiB.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 ### D10. Tokio na rede, threads próprias no storage
@@ -172,7 +173,8 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
 - **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
-- **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Para trocar de usuário, ele abre outra. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
+- **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Depois disso, ou com `--no-login`, qualquer login é recusado como senha errada, sem ser verificado. Para trocar de usuário, o cliente abre outra conexão. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
+- **Antes do login,** toda requisição que não é login recebe `LOGIN_REQUIRED`, seja qual for o outro erro nela. O prazo de 5 s só conta o tempo de espera pelo cliente. Ele recomeça depois de uma senha errada, mas não depois de outras requisições, então ninguém fica conectado sem tentar fazer login.
 - **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.
 - **Memória:** cada requisição reserva espaço para a maior resposta possível antes de ir para a fila, e devolve o que não usar. Sem espaço, recebe `BUSY`. O frame que cada conexão ainda está recebendo não conta: no máximo 128 KiB para cada uma.
 - **Limites por conexão:** com 32 requisições em andamento, o servidor para de ler até responder uma. Conexões acima dos limites são fechadas sem resposta. Todos os endereços do próprio computador contam como um só, então um único programa local pode ocupar as 64 conexões e deixar os outros de fora.
@@ -211,6 +213,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 - Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.
+- **Arquivo de senha:** no Linux e no macOS, o `create-user` recusa um que grupo ou outros possam ler. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
 - TLS usa rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
 
 ### D13. Autenticação e autorização
@@ -219,8 +222,14 @@ Senhas e login:
 
 - Senhas usam Argon2id, com sal por usuário. Parâmetros iniciais: 19 MiB, 2 iterações, 1 via. A comparação é a da própria crate, em tempo constante.
 - Há no máximo 4 verificações simultâneas, sendo até 2 por IP, e uma fila de 64 logins. Cada conexão tenta um login por vez.
-- Depois de 5 falhas do mesmo usuário a partir do mesmo IP, cada nova tentativa espera mais, até 30 s. Não há bloqueio permanente, para que um atacante não tranque a conta de outra pessoa.
+- Depois de 5 falhas do mesmo usuário a partir do mesmo IP, cada nova tentativa espera mais, até 30 s. Não há bloqueio permanente: a espera acaba sozinha, e as falhas de um IP não afetam os outros.
+  - As esperas são de 1, 2, 4, 8, 16 e, daí em diante, sempre 30 s. Uma senha certa, ou 15 minutos sem falhas, recomeça a contagem. Nomes que não existem também contam.
+  - De várias tentativas que esperaram ao mesmo tempo, uma é verificada e as outras recebem `BUSY`. Assim, abrir mais conexões não dá mais tentativas.
+  - **Limite:** alguém no mesmo IP que erre de propósito, sem parar, a senha de outro usuário pode **barrar o login dessa pessoa enquanto o ataque durar**, e não só atrasar. Neste computador, todos os programas têm o mesmo IP. Isso precisa ser repensado antes de o servidor aceitar conexões de fora, onde muitos usuários também podem dividir um IP.
+  - Quem desconecta durante a espera, ou fecha só o seu lado de envio, fica sem resposta, devolve a vaga da conexão na hora, e encontra a mesma espera quando volta. Se o cliente já tinha enviado algo depois do login, o servidor só percebe no fim da espera.
+  - O servidor lembra até 10.000 pares de usuário e IP, e esquece primeiro os mais antigos.
 - Usuário inexistente também passa por uma verificação, para que o tempo de resposta não revele quais nomes existem.
+- Os hashes são lidos uma vez, quando o servidor inicia. Ele se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.
 
 Permissões:
 
@@ -235,11 +244,12 @@ Permissões:
 - Um administrador pode conceder acesso a si mesmo. Impedir isso seria ilusório, porque ele poderia usar outra conta. Por isso, toda mudança de permissão é explícita e registrada: quem fez, para quem, em qual namespace e quando.
 - A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
 - A checagem fica em um só ponto, antes de a requisição chegar ao storage.
-- Credenciais ficam em uma área interna, inacessível pela API de dados.
+- Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 
 ### D14. Dados sensíveis em memória e nos logs
 
-- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap.
+- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap. O servidor zera as próprias cópias: os frames e buffers por onde passa um login, e a senha que o `create-user` lê.
+  - **Não são zeradas:** a memória de trabalho da crate `argon2`, 19 MiB derivados da senha, e a memória que a `rpassword` usa enquanto a senha é digitada. As duas voltam para o sistema ou para outros usos do programa como estão.
 - Os tipos sensíveis não implementam `Debug` com conteúdo. Logs registram operação, tamanho, duração e resultado, nunca chaves, valores ou credenciais.
 
 ### D15. `unsafe` restrito

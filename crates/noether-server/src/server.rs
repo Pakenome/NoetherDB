@@ -11,7 +11,9 @@ use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::connection::{self, Shared};
+use crate::login::Logins;
 use crate::protocol::MAX_FRAME;
+use crate::users::Users;
 use crate::work::{Workers, lock};
 
 /// Pause after the system refuses to accept a connection, which usually means that
@@ -37,6 +39,15 @@ pub struct Settings {
     /// Memory for requests in progress and answers not sent yet, in bytes. Requests
     /// that could go over it are refused as busy.
     pub memory: usize,
+    /// Passwords checked at once. Each one takes 19 MiB and a processor.
+    pub logins: usize,
+    /// Passwords checked at once for the same address.
+    pub logins_per_ip: usize,
+    /// Logins that wait to be checked. More are refused as busy.
+    pub login_queue: usize,
+    /// Time for a new connection to send its login. Starts again after a wrong
+    /// password. The time that the server takes to answer does not count.
+    pub login_deadline: Duration,
     /// Time to receive a whole frame, from its first byte.
     pub frame_deadline: Duration,
     /// Time for the client to receive each answer.
@@ -56,6 +67,10 @@ impl Default for Settings {
             threads: 64,
             queue: 1024,
             memory: 256 << 20,
+            logins: 4,
+            logins_per_ip: 2,
+            login_queue: 64,
+            login_deadline: Duration::from_secs(5),
             frame_deadline: Duration::from_secs(10),
             answer_deadline: Duration::from_secs(10),
             idle: Duration::from_secs(5 * 60),
@@ -85,8 +100,12 @@ impl Settings {
             (self.requests_per_connection, "requests_per_connection"),
             (self.threads, "threads"),
             (self.queue, "queue"),
+            (self.logins, "logins"),
+            (self.logins_per_ip, "logins_per_ip"),
+            (self.login_queue, "login_queue"),
         ];
         let times = [
+            (self.login_deadline, "login_deadline"),
             (self.frame_deadline, "frame_deadline"),
             (self.answer_deadline, "answer_deadline"),
             (self.idle, "idle"),
@@ -113,23 +132,52 @@ pub struct Server {
     listener: TcpListener,
     workers: Workers,
     settings: Settings,
+    /// Without it, there is no login.
+    logins: Option<Arc<Logins>>,
 }
 
 impl Server {
-    /// Listens on `127.0.0.1`. Port zero lets the system choose one.
+    /// Listens on `127.0.0.1`. Port zero lets the system choose one. Every connection
+    /// has to log in before anything else.
     ///
-    /// There is no login yet, so **any program on this computer can read and write
-    /// all the data**. For the same reason, there is no way to listen on another
-    /// address.
+    /// Fails if there is no user: see [`crate::create_first_user`]. There are no
+    /// permissions yet, so **every user can read and write all the data**.
+    pub async fn bind(db: Db, port: u16, settings: Settings) -> io::Result<Self> {
+        check(&settings)?;
+        let loading = spawn_blocking(move || Users::load(&db).map(|users| (db, users)));
+        let loaded = loading.await.map_err(io::Error::other)?;
+        let (db, users) = loaded.map_err(io::Error::other)?;
+        if users.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "there is no user yet; create the first one with create-user",
+            ));
+        }
+        let logins = Arc::new(Logins::new(users, &settings));
+        Server::start(db, port, settings, Some(logins)).await
+    }
+
+    /// The same, but without login, even if there are users: **any program on this
+    /// computer can read and write all the data**.
     pub async fn bind_without_login(db: Db, port: u16, settings: Settings) -> io::Result<Self> {
-        let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
-        settings.check().map_err(invalid)?;
+        Server::start(db, port, settings, None).await
+    }
+
+    /// There is no way to listen on another address, because there is no TLS yet.
+    async fn start(
+        db: Db,
+        port: u16,
+        settings: Settings,
+        logins: Option<Arc<Logins>>,
+    ) -> io::Result<Self> {
+        check(&settings)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let workers = Workers::start(db, settings.threads, settings.queue)?;
         Ok(Server {
             listener,
             workers,
             settings,
+            logins,
         })
     }
 
@@ -147,12 +195,14 @@ impl Server {
             listener,
             workers,
             settings,
+            logins,
         } = self;
         let (stopping, stopped) = watch::channel(false);
         let shared = Arc::new(Shared {
             jobs: workers.queue(),
             memory: Arc::new(Semaphore::new(settings.memory)),
             settings,
+            logins,
             stopped,
         });
         let addresses = Arc::new(Addresses::default());
@@ -179,8 +229,8 @@ impl Server {
             };
             let shared = Arc::clone(&shared);
             connections.spawn(async move {
-                let _place = place;
-                connection::serve(stream, &shared).await;
+                connection::serve(stream, place.address, &shared).await;
+                drop(place);
             });
         }
         drop(listener);
@@ -193,6 +243,11 @@ impl Server {
         let finished = spawn_blocking(move || workers.finish()).await;
         finished.expect("the threads never panic")
     }
+}
+
+fn check(settings: &Settings) -> io::Result<()> {
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    settings.check().map_err(invalid)
 }
 
 /// How many connections each address has.
