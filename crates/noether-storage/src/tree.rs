@@ -15,6 +15,10 @@ use crate::error::{Result, corrupt};
 use crate::page::{self, Identity, Kind, MAX_INTERNAL, Page, PageId, Reference, Value};
 use crate::pager::{Attempt, Change, Pager, Read, Stop, Write};
 
+/// Values outside the leaf that [`Tree::drop_part`] frees at once. The first page of
+/// each has to be in the cache at the same time.
+const DROPPED_VALUES: usize = 8;
+
 /// Result of a scan.
 #[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -358,6 +362,11 @@ impl<'a, D: Dir> Tree<'a, D> {
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<u64> {
+        self.delete_and_free(key, None)
+    }
+
+    /// Removes a key and frees a page with it. Without the key, does nothing.
+    pub fn delete_and_free(&self, key: &[u8], also: Option<PageId>) -> Result<u64> {
         let whole_path = Cell::new(false);
         self.pager.run(|| {
             let mut path = Vec::new();
@@ -385,34 +394,74 @@ impl<'a, D: Dir> Tree<'a, D> {
                 return Err(Stop::Restart);
             }
             let mut freed = self.pages_of(&slot.page, i)?;
+            freed.extend(also);
             let mut leaf = slot.page.clone();
             leaf.remove_cell(i);
             if freed.is_empty() && (leaf.count() > 0 || leaf.id() == self.root) {
                 return self.pager.commit(vec![Change { slot, page: leaf }]);
             }
 
-            let mut allocation = self.allocator.begin(self.pager);
-            // From the leaf up, removes the pages that are left with nothing.
-            let (mut slot, mut page) = (slot, leaf);
-            let mut empty = page.count() == 0;
-            let mut unused = Vec::new();
-            while empty && page.id() != self.root {
-                freed.push(page.id());
-                unused.push(slot);
-                slot = path.pop().ok_or(Stop::Restart)?;
-                page = slot.page.clone();
-                empty = page.count() == 0;
-                if !empty {
-                    page.remove_child(page.child_index(key));
-                }
+            self.prune(path, Change { slot, page: leaf }, freed, key)
+        })
+    }
+
+    /// Commits a leaf that lost cells, and frees the pages that they used. From the
+    /// leaf up, also removes the pages that are left with nothing.
+    fn prune(
+        &self,
+        mut path: Vec<Write<'a>>,
+        leaf: Change<'a>,
+        mut freed: Vec<PageId>,
+        key: &[u8],
+    ) -> Attempt<u64> {
+        let mut allocation = self.allocator.begin(self.pager);
+        let Change { mut slot, mut page } = leaf;
+        let mut empty = page.count() == 0;
+        let mut unused = Vec::new();
+        while empty && page.id() != self.root {
+            freed.push(page.id());
+            unused.push(slot);
+            slot = path.pop().ok_or(Stop::Restart)?;
+            page = slot.page.clone();
+            empty = page.count() == 0;
+            if !empty {
+                page.remove_child(page.child_index(key));
             }
-            if empty && !page.is_leaf() {
-                page = Page::new(Kind::Leaf, self.root, 0);
+        }
+        if empty && !page.is_leaf() {
+            page = Page::new(Kind::Leaf, self.root, 0);
+        }
+        for id in freed {
+            allocation.free(id)?;
+        }
+        allocation.commit(vec![Change { slot, page }])
+    }
+
+    /// Removes the first leaf, or a part of it if it has many large values. Returns
+    /// `None` if there is nothing left but an empty root.
+    ///
+    /// What is left is always a valid tree. Nobody else can be using it.
+    pub fn drop_part(&self) -> Result<Option<u64>> {
+        // Before every key, so it leads to the first leaf.
+        let key = &[];
+        self.pager.run(|| {
+            let mut path = self.path_for_write(key, |page| page.count() > 0)?;
+            let slot = path.pop().ok_or(Stop::Restart)?;
+            let mut page = slot.page.clone();
+            if page.count() == 0 {
+                return Ok(None);
             }
-            for id in freed {
-                allocation.free(id)?;
+            let mut freed = Vec::new();
+            let mut values = 0;
+            while page.count() > 0 && values < DROPPED_VALUES {
+                let last = page.count() - 1;
+                let pages = self.pages_of(&page, last)?;
+                values += usize::from(!pages.is_empty());
+                freed.extend(pages);
+                page.remove_cell(last);
             }
-            allocation.commit(vec![Change { slot, page }])
+            self.prune(path, Change { slot, page }, freed, key)
+                .map(Some)
         })
     }
 

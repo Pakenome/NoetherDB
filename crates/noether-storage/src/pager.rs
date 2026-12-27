@@ -187,11 +187,19 @@ impl<D: Dir> Pager<D> {
         self.reserve.store(bytes, Ordering::Relaxed);
     }
 
+    fn grow(&self, id: PageId) -> Result<()> {
+        self.grow_to(id, self.reserve.load(Ordering::Relaxed))
+    }
+
+    /// Makes room for a few more pages, even with less free space than the reserve.
+    pub fn grow_down_to(&self, floor: u64) -> Result<()> {
+        self.grow_to(self.size.load(Ordering::Acquire), floor)
+    }
+
     /// Makes room in the file up to a page, with real zeros: an empty region might
     /// not have space of its own.
-    fn grow(&self, id: PageId) -> Result<()> {
+    fn grow_to(&self, id: PageId, reserve: u64) -> Result<()> {
         let _growth = lock(&self.growth);
-        let reserve = self.reserve.load(Ordering::Relaxed);
         let zeros = vec![0; GROWTH as usize * PAGE_SIZE];
         loop {
             let size = self.size.load(Ordering::Acquire);
