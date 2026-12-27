@@ -58,13 +58,30 @@ Páginas de bitmap registram quais páginas estão em uso. Só operações que a
 - **Decisão:** cada namespace tem sua própria árvore. A página raiz de cada árvore não muda de lugar: quando a raiz se divide, o conteúdo desce para páginas novas.
 - **Motivo:** um scan não consegue atravessar para outro namespace, nem por erro de cálculo de prefixo. A raiz fixa dispensa um latch extra para o ponteiro da raiz.
 
+O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
+
+**A criação de um namespace** é um único registro do WAL, com a página raiz, o bitmap e o nome. Assim, uma queda deixa o namespace inteiro ou não deixa nada. O mesmo vale para toda operação que pega ou libera páginas, como divisões, raízes novas e valores grandes: as páginas e o que aponta para elas mudam no mesmo registro.
+
+- **Limite:** versões anteriores a essa regra usavam dois registros, e uma queda entre eles deixava uma página marcada como em uso para sempre. O `verify` conta essas páginas em `leaked`. Elas só desperdiçam espaço, 4 KiB cada. O banco não as recupera, porque saber que nada aponta para uma página exige ler todas as árvores, e fazer isso a cada abertura a deixaria lenta.
+
+**A remoção de um namespace** tem duas partes:
+
+1. O catálogo ganha uma entrada para a árvore removida, com uma chave maior que qualquer nome, e depois perde o nome. A remoção é confirmada quando as duas mudanças estão duráveis. Depois de uma queda entre elas, o banco encontra as duas ao abrir, descarta a entrada, e o namespace continua inteiro.
+2. Uma thread libera as páginas, uma folha por vez. Depois de cada passo, o que resta é uma árvore válida, então uma queda não perde páginas. O último passo libera a raiz e remove a entrada, em um único registro do WAL. Ao reabrir, ela continua de onde parou. Se o catálogo estiver danificado, o banco abre, mas não libera nada.
+
+- **Quem estava usando:** a remoção espera as operações em andamento no namespace. As seguintes, por uma referência antiga, recebem `NamespaceRemoved`, mas só quando a remoção está durável (D5). Uma escrita anterior à remoção ainda recebe o próprio resultado.
+- **Lista de namespaces:** em ordem de bytes, com limite e continuação, como o `range_scan`, e com a mesma consistência (D5). Ela não traz os removidos. O storage devolve todos os nomes, então esconder os internos é papel do servidor.
+- **Mesmo nome:** ele pode ser criado de novo na hora, com outra árvore, e começa vazio. Referências antigas não chegam a ele.
+- **Motivo:** a remoção não depende do tamanho do namespace, e nenhuma operação vê uma página que já é de outro. Os formatos das páginas, do WAL e do arquivo de controle não mudaram.
+- **Custo:** o espaço volta aos poucos, e só dentro do arquivo de dados, que não encolhe.
+
 ### D3. Latches por página, sempre de cima para baixo
 
 - **Decisão:** latch coupling. A leitura usa latches compartilhados. A escrita desce com latches compartilhados e pega o exclusivo só na folha. Se a folha precisar ser dividida ou removida, a descida recomeça com latches exclusivos, liberando os ancestrais assim que ficam seguros.
 - **Motivo:** quase todas as escritas afetam só a folha, então a raiz não vira gargalo. A ordem única de aquisição evita deadlock.
 - **Regra:** nenhum latch de página é mantido durante leitura de disco, `fsync` ou `.await`. Se a página não está no cache, a operação solta os latches, carrega a página e recomeça a descida.
 
-Não há lock global da árvore. Restam dois pontos compartilhados: a tabela do cache, dividida em partições, e a reserva de posição no WAL, que é uma seção crítica curta. Os dois serão medidos.
+Não há lock global da árvore. Restam três pontos compartilhados: a tabela do cache, dividida em partições; a reserva de posição no WAL, que é uma seção crítica curta; e um lock por namespace, que as operações compartilham e só a remoção dele pega com exclusividade. Eles serão medidos.
 
 ### D4. Scan sem ponteiros entre folhas
 
@@ -133,6 +150,8 @@ Limites de espaço:
   - **a reserva,** o arquivo de dados para de crescer. Um `put` que precisa de página nova devolve `DISK_FULL`, a não ser que um `delete` tenha liberado uma;
   - **metade dela,** todo `put` devolve `DISK_FULL`;
   - **um quarto dela,** o `delete` também, porque ele também escreve no WAL. O último quarto é para as escritas que já estão a caminho.
+- Remover um namespace funciona enquanto o `delete` funciona. Se o catálogo precisar de mais uma página para isso, o arquivo de dados pode crescer, até o mesmo quarto. Sem isso, um disco cheio poderia impedir a operação que mais libera espaço.
+- A liberação das páginas de um namespace removido segue os mesmos limites das escritas, espera o WAL a cada 32 passos e é desacelerada junto com elas. Assim, um namespace grande não enche o WAL de uma vez.
 - Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
 - Uma thread pergunta o espaço livre ao sistema, porque isso pode levar milissegundos. Uma escrita só pergunta quando a última resposta está velha demais ou a recusaria.
 - Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB até o registro entrar no log, e pelo tamanho real daí até ele ficar durável. Então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
@@ -145,7 +164,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 #### Partes do storage que ainda faltam
 
-- Cotas e remoção de namespaces.
+- Cotas de namespaces.
 
 #### Partes do servidor que ainda faltam
 
@@ -155,6 +174,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 - Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Listar os namespaces. `list-users` só mostra os que alguém pode acessar.
+- Remover um namespace por comando. Hoje só a biblioteca pode.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:

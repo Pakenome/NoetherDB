@@ -27,7 +27,7 @@ mod record;
 mod space;
 mod tree;
 
-pub use db::{Db, Namespace, Options, Pending, Report};
+pub use db::{Db, Names, Namespace, Options, Pending, Report};
 pub use error::{Error, Result};
 /// Where the files of a [`Db`] are. Tests replace it to simulate failures.
 pub use noether_wal::{Dir, LogFile, StdDir};
@@ -37,7 +37,7 @@ pub use tree::Scan;
 pub const MAX_KEY: usize = 512;
 /// Largest value, in bytes.
 pub const MAX_VALUE: usize = 64 << 10;
-/// Largest number of items a scan can ask for.
+/// Largest number of items that a scan or a list of namespaces can ask for.
 pub const MAX_SCAN: usize = 1000;
 /// Largest namespace name, in bytes. Names cannot be empty.
 pub const MAX_NAME: usize = 255;

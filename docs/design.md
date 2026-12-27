@@ -58,13 +58,30 @@ Bitmap pages record which pages are in use. Only operations that add or free pag
 - **Decision:** each namespace has its own tree. The root page of each tree never moves: when the root splits, its contents move down to new pages.
 - **Reason:** a scan cannot cross into another namespace, not even through a prefix calculation error. A fixed root removes the need for an extra latch on the root pointer.
 
+The catalog, which is one more tree, maps each name to its root.
+
+**Creating a namespace** is a single WAL record, with the root page, the bitmap and the name. So a crash leaves it whole or leaves nothing. The same holds for every operation that takes or frees pages, such as splits, new roots and large values: the pages and what refers to them change in the same record.
+
+- **Limit:** versions before this rule used two records, and a crash between them left one page marked as in use for good. `verify` counts such pages as `leaked`. They only waste space, 4 KiB each. The database does not recover them, because knowing that nothing refers to a page requires reading every tree, and doing so at each opening would make it slow.
+
+**Removing a namespace** has two parts:
+
+1. The catalog gets an entry for the removed tree, under a key longer than any name, and then loses the name. The removal is confirmed when both are durable. After a crash between the two, the database finds both when it opens, drops the entry, and the namespace stays whole.
+2. A thread frees the pages, one leaf at a time. After each step, what is left is a valid tree, so a crash loses no page. The last step frees the root and removes the entry, in a single WAL record. After reopening, it goes on from where it stopped. If the catalog is damaged, the database opens but frees nothing.
+
+- **Who was using it:** the removal waits for the operations in progress on the namespace. Later ones, through an old reference, get `NamespaceRemoved`, but only when the removal is durable (D5). A write from before the removal still gets its own result.
+- **List of namespaces:** in byte order, with a limit and a way to continue, like `range_scan`, and with the same consistency (D5). It leaves out the removed ones. The storage gives all the names, so hiding the internal ones is up to the server.
+- **Same name:** it can be created again at once, with another tree, and starts empty. Old references do not reach it.
+- **Reason:** the removal does not depend on the size of the namespace, and no operation ever sees a page that already belongs to another one. The formats of the pages, the WAL and the control file did not change.
+- **Cost:** the space comes back gradually, and only inside the data file, which does not shrink.
+
 ### D3. Per-page latches, always top-down
 
 - **Decision:** latch coupling. Reads use shared latches. Writes descend with shared latches and take an exclusive latch only on the leaf. If the leaf must be split or removed, the descent restarts with exclusive latches, releasing ancestors as soon as they are safe.
 - **Reason:** almost every write affects only the leaf, so the root does not become a bottleneck. A single acquisition order prevents deadlock.
 - **Rule:** no page latch is held during a disk read, an `fsync`, or an `.await`. If a page is not in the cache, the operation releases its latches, loads the page, and restarts the descent.
 
-There is no global tree lock. Two shared points remain: the cache table, which is split into partitions, and the reservation of a WAL position, which is a short critical section. Both will be measured.
+There is no global tree lock. Three shared points remain: the cache table, which is split into partitions; the reservation of a WAL position, which is a short critical section; and a lock per namespace, which operations share and only its removal takes exclusively. They will be measured.
 
 ### D4. Scans without pointers between leaves
 
@@ -133,6 +150,8 @@ Space limits:
   - **the reserve,** the data file stops growing. A `put` that needs a new page returns `DISK_FULL`, unless a `delete` freed one;
   - **half of it,** every `put` returns `DISK_FULL`;
   - **a quarter of it,** `delete` does too, because it also writes to the WAL. The last quarter is for writes already on their way.
+- Removing a namespace works for as long as `delete` does. If the catalog needs one more page for it, the data file can grow, down to the same quarter. Without this, a full disk could prevent the operation that frees the most space.
+- Freeing the pages of a removed namespace follows the same limits as the writes, waits for the WAL every 32 steps, and is slowed down with them. So a large namespace does not fill the WAL at once.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
 - A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
 - Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB until its record is in the log, and as its real size from there until it is durable. So with many of them at once, refusals can start a little earlier.
@@ -145,7 +164,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 #### Storage parts still missing
 
-- Quotas and removal of namespaces.
+- Quotas of namespaces.
 
 #### Server parts still missing
 
@@ -155,6 +174,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 - Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
 - Namespace administrators, and more than one server administrator.
 - Listing the namespaces. `list-users` only shows the ones that someone can reach.
+- Removing a namespace with a command. Today only the library can.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
