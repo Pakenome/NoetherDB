@@ -48,6 +48,9 @@ pub enum UserError {
     NoSuchUser,
     /// The server administrator cannot be removed.
     IsAdministrator,
+    /// The creation of the server administrator was recorded and never finished, and
+    /// there are other users. Only creating the administrator is possible.
+    AdministratorMissing,
     /// There is no namespace with this name.
     NoSuchNamespace,
     /// The name of the namespace starts with a zero byte, like the internal ones.
@@ -74,6 +77,10 @@ impl fmt::Display for UserError {
             UserError::AlreadyExists => f.write_str("there is already a user with this name"),
             UserError::NoSuchUser => f.write_str("there is no user with this name"),
             UserError::IsAdministrator => f.write_str("the server administrator cannot be removed"),
+            UserError::AdministratorMissing => f.write_str(
+                "the creation of the server administrator was interrupted; finish it first, \
+                 using create-user with the last administrator that list-changes shows",
+            ),
             UserError::NoSuchNamespace => f.write_str("there is no namespace with this name"),
             UserError::InternalNamespace => {
                 f.write_str("names that start with a zero byte are only for internal namespaces")
@@ -140,6 +147,11 @@ pub(crate) fn store_new_user<D: Dir>(
         [] => permissions.set_administrator(db, user)?,
         // From before permissions, when there was only one user.
         [only] if !permissions.has_administrator() => permissions.set_administrator(db, only)?,
+        // Its creation was interrupted, and then a version from before permissions, which
+        // saw no user, created another one. This tells that not every user has a record.
+        _ if permissions.administrator(&names) == Some(user) => {
+            permissions.record(db, user, Action::MakeAdministrator)?;
+        }
         _ => {}
     }
     // The old password of a removed user must not come back with the name. Reading the

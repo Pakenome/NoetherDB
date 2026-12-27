@@ -1632,3 +1632,57 @@ fn a_namespace_removed_without_a_record_gives_no_access_when_created_again() {
     assert_eq!(rights_of(&db, "bia", b"app"), NONE);
     assert_eq!(rights_of(&db, "bia", b"other"), READ_ONLY);
 }
+
+/// The creation of `ana` stops before she is stored. A version from before permissions
+/// sees no user, and creates `zed`.
+#[test]
+fn nothing_changes_while_the_administrator_is_missing() {
+    for created in [false, true] {
+        let disks = new(|db| {
+            let mut permissions = Permissions::load(db).unwrap();
+            permissions.set_administrator(db, "ana").unwrap();
+            if created {
+                permissions.record(db, "ana", Action::CreateUser).unwrap();
+            }
+            before_permissions(db, "zed");
+        });
+        let db = disks.open();
+        let before = (list_changes(&db).unwrap(), counts(&db));
+        let refused = [
+            create_user(&db, "bob", "x"),
+            remove_user(&db, "zed"),
+            set_password(&db, "zed", "y"),
+            grant(&db, "zed", b"app", BOTH).map(|_| ()),
+        ];
+        for result in refused {
+            let e = result.expect_err("it was accepted");
+            let expected = matches!(e, UserError::AdministratorMissing);
+            assert!(expected, "{e}");
+        }
+        assert!(!revoke(&db, "zed", b"app", BOTH).unwrap());
+        assert_eq!((list_changes(&db).unwrap(), counts(&db)), before);
+        assert_eq!(list_users(&db).unwrap().len(), 1);
+        db.close().unwrap();
+
+        // What it asks for works, even if it is interrupted too.
+        let finish = |db: &Db<Disk>| create_user(db, "ana", "x");
+        each_cut(&disks, finish, |crashed, _| {
+            let db = crashed.open();
+            if list_users(&db).unwrap().len() == 1 {
+                create_user(&db, "ana", "x").unwrap();
+            }
+            set_password(&db, "zed", "y").unwrap();
+            grant(&db, "zed", b"app", BOTH).unwrap();
+            create_user(&db, "bob", "x").unwrap();
+            remove_user(&db, "zed").unwrap();
+            db.close().unwrap();
+            let db = crashed.open();
+            let users = list_users(&db).unwrap();
+            let roles: Vec<_> = users
+                .iter()
+                .map(|u| (&u.name[..], u.administrator))
+                .collect();
+            assert_eq!(roles, [("ana", true), ("bob", false)]);
+        });
+    }
+}

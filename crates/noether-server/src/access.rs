@@ -275,6 +275,9 @@ pub(crate) struct Permissions {
     knows_all: bool,
     /// Namespaces whose removal was recorded and did not end. One can still be stored.
     removing: BTreeSet<Vec<u8>>,
+    /// Whether the administrator was recorded again, because there were already other
+    /// users, without a record.
+    has_others: bool,
     /// Number of the next change, which is also how many there are.
     next: u64,
     /// The stored count. `None` before the first change.
@@ -354,7 +357,7 @@ impl Permissions {
             // there was a record of who it is.
             Action::MakeAdministrator => match self.administrator {
                 None => found.all(|(name, _)| name == user),
-                Some(_) => !is_administrator && found.next().is_none(),
+                Some(_) => found.next().is_none(),
             },
             // The administrator is always the first one.
             Action::CreateUser if is_administrator => found.next().is_none(),
@@ -373,7 +376,7 @@ impl Permissions {
             && let Some(administrator) = &self.administrator
         {
             match *administrator == change.user {
-                true => self.knows_all = true,
+                true => self.knows_all = !self.has_others,
                 false => {
                     self.users.insert(administrator.clone(), Stored::Yes);
                 }
@@ -399,6 +402,7 @@ impl Permissions {
                 (namespace, after)
             }
             Action::MakeAdministrator => {
+                self.has_others = self.administrator.as_ref() == Some(&change.user);
                 self.administrator = Some(change.user);
                 return Ok(());
             }
@@ -456,6 +460,22 @@ impl Permissions {
         action: Action,
     ) -> Result<(), UserError> {
         let change = Change::local(user, action);
+        // These would prove that the administrator exists, or prevent creating it.
+        let is_about_users = matches!(
+            change.action,
+            Action::CreateUser
+                | Action::RemoveUser
+                | Action::SetPassword
+                | Action::Grant(..)
+                | Action::Revoke(..)
+        );
+        if is_about_users
+            && let Some(administrator) = &self.administrator
+            && administrator != user
+            && !is_stored(db, administrator)?
+        {
+            return Err(UserError::AdministratorMissing);
+        }
         // Or the next opening would refuse it.
         if !self.is_possible(&change) {
             return Err(UserError::UnreadableAccess);
