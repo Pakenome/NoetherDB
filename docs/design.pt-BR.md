@@ -226,7 +226,7 @@ Senhas e login:
   - As esperas são de 1, 2, 4, 8, 16 e, daí em diante, sempre 30 s. Uma senha certa, ou 15 minutos sem falhas, recomeça a contagem. Nomes que não existem também contam.
   - De várias tentativas que esperaram ao mesmo tempo, uma é verificada e as outras recebem `BUSY`. Assim, abrir mais conexões não dá mais tentativas.
   - **Limite:** alguém no mesmo IP que erre de propósito, sem parar, a senha de outro usuário pode **barrar o login dessa pessoa enquanto o ataque durar**, e não só atrasar. Neste computador, todos os programas têm o mesmo IP. Isso precisa ser repensado antes de o servidor aceitar conexões de fora, onde muitos usuários também podem dividir um IP.
-  - Quem desconecta durante a espera devolve a vaga da conexão na hora, e encontra a mesma espera quando volta. Se o cliente já tinha enviado algo depois do login, o servidor só percebe no fim da espera.
+  - Quem desconecta durante a espera, ou fecha só o seu lado de envio, fica sem resposta, devolve a vaga da conexão na hora, e encontra a mesma espera quando volta. Se o cliente já tinha enviado algo depois do login, o servidor só percebe no fim da espera.
   - O servidor lembra até 10.000 pares de usuário e IP, e esquece primeiro os mais antigos.
 - Usuário inexistente também passa por uma verificação, para que o tempo de resposta não revele quais nomes existem.
 - Os hashes são lidos uma vez, quando o servidor inicia. Ele se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.

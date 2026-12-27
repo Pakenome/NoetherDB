@@ -226,7 +226,7 @@ Passwords and login:
   - The waits are 1, 2, 4, 8, 16, and then always 30 s. A right password, or 15 minutes without a failure, starts the count again. Names that do not exist count too.
   - Of several attempts that waited at the same time, one is checked and the others get `BUSY`. So opening more connections does not give more guesses.
   - **Limit:** someone at the same IP who keeps failing on purpose with the name of another user can **block the logins of that user while the attack lasts**, and not only delay them. On this computer, all programs share one IP. This has to be rethought before the server accepts connections from outside, where many users can share an IP too.
-  - Whoever disconnects while waiting gives back the place of the connection at once, and finds the same wait when they return. If the client had already sent something after the login, the server only notices at the end of the wait.
+  - Whoever disconnects while waiting, or closes only their sending side, gets no answer, gives back the place of the connection at once, and finds the same wait when they return. If the client had already sent something after the login, the server only notices at the end of the wait.
   - The server remembers up to 10,000 pairs of user and IP, and forgets the oldest first.
 - A nonexistent user also goes through a verification, so that response time does not reveal which names exist.
 - The hashes are read once, when the server starts. It refuses to start if one is damaged or has other parameters, because those would take a different time.

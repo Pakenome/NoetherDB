@@ -302,4 +302,76 @@ mod tests {
         assert!(!failures.0.contains_key(&key("0", 1)));
         assert!(failures.0.contains_key(&key(&MAX_FAILURES.to_string(), 1)));
     }
+
+    /// Leaving gives back every place, whatever the attempt was doing. One already being
+    /// checked counts as a failure, and the others do not count nor get checked.
+    #[tokio::test]
+    async fn leaving_at_any_moment_keeps_every_count() {
+        let logins = Arc::new(Logins::new(Users::none(), &Settings::default()));
+        let address = IpAddr::from([10, 0, 0, 1]);
+        let ana = key("ana", 1);
+        let attempt = || {
+            let mut frame = Vec::new();
+            let (user, password) = ("ana", "x");
+            let login = Request::Login { user, password };
+            login.encode(1, &mut frame).unwrap();
+            let frame = Zeroizing::new(frame.split_off(crate::protocol::LEN));
+            let logins = Arc::clone(&logins);
+            tokio::spawn(async move { logins.attempt(frame, address).await })
+        };
+        let count = || lock(&logins.failures).0.get(&ana).map_or(0, |f| f.count);
+        let settings = Settings::default();
+        let pause = || sleep(Duration::from_millis(1));
+
+        // While it is checked. Nothing else can stop it from counting.
+        for expected in 1..=FREE_FAILURES {
+            let checking = attempt();
+            while logins.all.available_permits() == settings.logins && count() < expected {
+                tokio::task::yield_now().await;
+            }
+            checking.abort();
+            while count() < expected || logins.all.available_permits() < settings.logins {
+                pause().await;
+            }
+            assert_eq!(count(), expected);
+        }
+
+        // During the wait.
+        lock(&logins.failures).0.get_mut(&ana).unwrap().next = Instant::now() + MAX_WAIT;
+        let waiting: Vec<_> = (0..50).map(|_| attempt()).collect();
+        pause().await;
+        for attempt in &waiting {
+            attempt.abort();
+        }
+        for attempt in waiting {
+            assert!(attempt.await.is_err_and(|e| e.is_cancelled()));
+        }
+        assert!(lock(&logins.failures).wait(&ana, Instant::now()) > Duration::from_secs(15));
+
+        // In the queue, for the address and for all of them.
+        lock(&logins.failures).0.get_mut(&ana).unwrap().next = Instant::now();
+        let slots = logins.slots(address);
+        for limit in [&slots, &logins.all] {
+            let all = limit.available_permits();
+            let held = limit.try_acquire_many(all as u32).unwrap();
+            let waiting: Vec<_> = (0..settings.login_queue).map(|_| attempt()).collect();
+            while logins.queue.available_permits() > 0 {
+                pause().await;
+            }
+            assert!(attempt().await.unwrap().is_err_and(|e| !e.verified));
+            for attempt in &waiting {
+                attempt.abort();
+            }
+            for attempt in waiting {
+                assert!(attempt.await.is_err_and(|e| e.is_cancelled()));
+            }
+            drop(held);
+        }
+        assert_eq!(count(), FREE_FAILURES);
+        assert_eq!(logins.queue.available_permits(), settings.login_queue);
+        assert_eq!(logins.all.available_permits(), settings.logins);
+        assert_eq!(slots.available_permits(), settings.logins_per_ip);
+        // The turn was not taken by any of them.
+        assert!(attempt().await.unwrap().unwrap_err().verified);
+    }
 }

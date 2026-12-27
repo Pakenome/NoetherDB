@@ -153,6 +153,14 @@ impl Users {
         Users { hashes, nobody }
     }
 
+    #[cfg(test)]
+    pub(crate) fn one(user: &str, password: &str) -> Self {
+        let mut users = Users::none();
+        let hash = argon2().hash_password(password.as_bytes()).unwrap();
+        users.hashes.insert(user.into(), hash);
+        users
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.hashes.is_empty()
     }

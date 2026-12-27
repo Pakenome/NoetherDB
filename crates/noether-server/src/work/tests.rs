@@ -15,7 +15,9 @@ use tokio::task::JoinSet;
 use super::*;
 use crate::Settings;
 use crate::connection::{Shared, serve};
+use crate::login::Logins;
 use crate::protocol::{LEN, MAX_FRAME, MAX_VALUE_ANSWER, frame_len};
+use crate::users::Users;
 
 /// Enough for a slow machine, but a test that hangs still fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -159,12 +161,13 @@ fn start(settings: Settings) -> Running {
         space.put(b"old", b"1").unwrap();
     }
     let workers = Workers::start(db, THREADS, settings.queue).unwrap();
+    let users = Users::one("ana", "x");
     let (stopping, stopped) = watch::channel(false);
     let shared = Arc::new(Shared {
         jobs: workers.queue(),
         memory: Arc::new(Semaphore::new(settings.memory)),
         settings,
-        logins: None,
+        logins: Some(Arc::new(Logins::new(users, &settings))),
         stopped,
     });
     let runtime = Runtime::new().unwrap();
@@ -199,10 +202,15 @@ fn start(settings: Settings) -> Running {
 }
 
 impl Running {
+    /// With a login, as the server does.
     fn connect(&self) -> Client {
         let stream = TcpStream::connect(self.address).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        Client(stream)
+        let mut client = Client(stream);
+        let (user, password) = ("ana", "x");
+        client.send(1, Request::Login { user, password });
+        client.expect_all(1..=1, &Response::Done);
+        client
     }
 
     fn hold(&self) {

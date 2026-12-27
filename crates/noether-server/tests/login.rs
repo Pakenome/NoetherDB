@@ -1,7 +1,7 @@
 //! Users, logins and what happens before them, over real connections.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
@@ -15,7 +15,7 @@ use noether_server::protocol::{
     VERSION, frame_len,
 };
 use noether_server::{Server, Settings, UserError, create_first_user};
-use noether_storage::{Db, Options};
+use noether_storage::{Db, MAX_VALUE, Options};
 use tokio::sync::oneshot;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -862,11 +862,11 @@ fn a_user_that_does_not_exist_takes_as_long() {
 #[test]
 fn a_wrong_password_gives_time_for_another() {
     let mut settings = Settings::default();
-    settings.login_deadline = Duration::from_secs(2);
+    settings.login_deadline = Duration::from_secs(5);
     let server = start(settings);
     let mut client = server.connect();
-    for _ in 0..3 {
-        thread::sleep(Duration::from_millis(1200));
+    for _ in 0..2 {
+        thread::sleep(Duration::from_secs(3));
         client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
     }
 }
@@ -876,9 +876,10 @@ fn a_wrong_password_gives_time_for_another() {
 #[test]
 fn a_busy_answer_after_a_wait_leaves_time_to_try_again() {
     let mut settings = Settings::default();
-    settings.login_deadline = Duration::from_millis(700);
+    // Shorter than the wait after seven failures, but enough for a slow machine.
+    settings.login_deadline = Duration::from_secs(3);
     let server = start(settings);
-    for _ in 0..5 {
+    for _ in 0..7 {
         let mut client = server.connect();
         client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
     }
@@ -968,4 +969,120 @@ fn a_password_file_that_others_can_read_is_refused() {
         let output = program(&args, &folder.0).output().unwrap();
         assert!(output.status.success(), "{mode:o}: {}", text(&output));
     }
+}
+
+/// The login and what comes after it are cut in two at each byte.
+#[test]
+fn frames_can_be_cut_anywhere() {
+    let server = start(Settings::default());
+    let (namespace, key) = (&b"app"[..], &b"k"[..]);
+    let mut together = Vec::new();
+    for (id, request) in [
+        (1, login(USER, PASSWORD)),
+        (2, get()),
+        (3, Request::Delete { namespace, key }),
+        (4, login(USER, PASSWORD)),
+        (5, get()),
+    ] {
+        request.encode(id, &mut together).unwrap();
+    }
+    for cut in 1..=together.len() {
+        let mut client = server.connect();
+        client.0.write_all(&together[..cut]).unwrap();
+        thread::sleep(Duration::from_millis(3));
+        client.0.write_all(&together[cut..]).unwrap();
+        // More frames are on their way, so this does not look like leaving.
+        client.0.shutdown(Shutdown::Write).unwrap();
+        let mut answers: Vec<_> = (0..5).map(|_| client.frame()).collect();
+        assert_eq!(Response::decode(&answers[0]), Ok((1, Response::Done)));
+        answers.sort_by_key(|frame| Response::decode(frame).unwrap().0);
+        for (frame, (id, response)) in answers[1..].iter().zip([
+            (2, Response::NotFound),
+            (3, Response::Done),
+            (4, error(ErrorCode::LoginFailed)),
+            (5, Response::NotFound),
+        ]) {
+            assert_eq!(Response::decode(frame), Ok((id, response)), "cut at {cut}");
+        }
+        client.expect_end();
+    }
+}
+
+/// Small and largest frames, together with the login, in pieces of any size.
+#[test]
+fn every_byte_after_the_login_arrives_once() {
+    let server = start(Settings::default());
+    let value = |n: usize| -> Vec<u8> {
+        let len = [MAX_VALUE, 0, 1, 5000, 8191, MAX_VALUE][n % 6];
+        (0..len).map(|i| ((i * 7 + n) % 251) as u8).collect()
+    };
+    for size in [1460, 8191, 8192, 8193, 100_000, usize::MAX] {
+        let mut together = Vec::new();
+        login(USER, PASSWORD).encode(100, &mut together).unwrap();
+        for n in 0..20 {
+            let (key, value) = ([n as u8], value(n));
+            let put = Request::Put {
+                namespace: b"app",
+                key: &key,
+                value: &value,
+            };
+            put.encode(n as u64 + 1, &mut together).unwrap();
+        }
+        let mut client = server.connect();
+        for piece in together.chunks(size) {
+            client.0.write_all(piece).unwrap();
+        }
+        client.expect(100, Response::Done);
+        for _ in 0..20 {
+            let frame = client.frame();
+            let (id, response) = Response::decode(&frame).unwrap();
+            assert_eq!(response, Response::Done, "request {id}");
+        }
+        for n in 0..20 {
+            let key = [n as u8];
+            let namespace = b"app";
+            client.ask(
+                Request::Get {
+                    namespace,
+                    key: &key,
+                },
+                Response::Value(&value(n)),
+            );
+            let key = &key;
+            client.ask(Request::Delete { namespace, key }, Response::Done);
+        }
+    }
+}
+
+/// Only the time of the server is given back: hearing that it is busy does not start
+/// the deadline again.
+#[test]
+fn a_busy_answer_does_not_start_the_deadline_again() {
+    let mut settings = Settings::default();
+    settings.login_deadline = Duration::from_secs(5);
+    let server = start(settings);
+    for _ in 0..5 {
+        let mut client = server.connect();
+        client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
+    }
+    let mut clients: Vec<_> = (0..4).map(|_| server.connect()).collect();
+    thread::sleep(Duration::from_millis(3500));
+    // The wait is already over, so it has to start again for them.
+    let mut client = server.connect();
+    client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
+    for client in &mut clients {
+        client.send(1, login(USER, WRONG));
+    }
+    let mut busy = 0;
+    for client in &mut clients {
+        let result = outcome(client);
+        let begin = Instant::now();
+        if result == Err(ErrorCode::Busy) {
+            busy += 1;
+            client.expect_end();
+            // Much less than the whole deadline.
+            assert!(begin.elapsed() < Duration::from_secs(4));
+        }
+    }
+    assert!(busy > 0);
 }

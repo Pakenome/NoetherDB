@@ -94,4 +94,52 @@ mod tests {
         input.wipe();
         assert_eq!(**input.buffer, [0; 8]);
     }
+
+    /// Gives a few bytes at a time, and often nothing yet, like a network.
+    struct Pieces<'a> {
+        bytes: &'a [u8],
+        random: u32,
+    }
+
+    impl AsyncRead for Pieces<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.random = self.random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let random = (self.random >> 16) as usize;
+            if random.is_multiple_of(3) {
+                context.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let len = (1 + random % 40).min(out.remaining()).min(self.bytes.len());
+            out.put_slice(&self.bytes[..len]);
+            self.bytes = &self.bytes[len..];
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_lost_however_the_bytes_arrive() {
+        let bytes: Vec<u8> = (0..5000_u32).map(|n| (n % 251) as u8).collect();
+        for seed in 0..300 {
+            let mut random = seed;
+            let (bytes, size) = (&bytes[..], 1 + seed as usize % 50);
+            let mut input = Input::new(Pieces { bytes, random }, size);
+            let mut read = Vec::new();
+            while read.len() < bytes.len() {
+                random = random.wrapping_mul(1_103_515_245).wrapping_add(54321);
+                let len = (random >> 16) as usize % 90;
+                let mut part = vec![0; len.min(bytes.len() - read.len())];
+                input.read_exact(&mut part).await.unwrap();
+                read.extend(part);
+                if random & (1 << 20) == 0 {
+                    input.wipe();
+                }
+            }
+            assert!(read == bytes, "seed {seed}");
+            assert_eq!(input.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
 }
