@@ -78,6 +78,11 @@ pub struct Report {
     pub pages: u64,
     /// Pages marked as in use that nothing refers to. They only waste space.
     pub leaked: u64,
+    /// Quotas without a namespace. A version that does not know quotas leaves them when
+    /// it removes one. They limit nobody, and creating a namespace on the same page
+    /// removes them. Together with leaked pages, they can also mean that damage lost the
+    /// name of a namespace.
+    pub orphan_quotas: u64,
 }
 
 /// An open database.
@@ -467,7 +472,7 @@ impl<D: Dir> Db<D> {
                         roots.insert(root, (used.len() - before) as u64);
                     }
                     Entry::Removed(root) => removed.push(root),
-                    Entry::Quota(root, quota) => quotas.push((root, quota)),
+                    Entry::Quota(root) => quotas.push((root, Quota::decode(value))),
                     // It could refer to pages, or limit something.
                     Entry::Unknown => return Err(corrupt(CATALOG, "unknown entry")),
                 }
@@ -481,16 +486,16 @@ impl<D: Dir> Db<D> {
         for &root in removed.iter().filter(|root| !roots.contains_key(root)) {
             core.tree(root).verify(&mut used)?;
         }
+        let mut orphan_quotas = 0;
         for (root, quota) in quotas {
             match roots.get(&root) {
-                Some(&pages) if quota.used != pages => {
+                Some(&pages) if quota?.used != pages => {
                     return Err(corrupt(root, "the quota has a wrong count"));
                 }
-                // While its pages are freed, nobody uses the quota.
-                None if !removed.contains(&root) => {
-                    return Err(corrupt(CATALOG, "quota without a namespace"));
-                }
-                _ => {}
+                Some(_) => {}
+                // Nobody uses these, so what they say does not matter. The ones of
+                // removed trees go away with their pages.
+                None => orphan_quotas += u64::from(!removed.contains(&root)),
             }
         }
         used.sort_unstable();
@@ -499,6 +504,7 @@ impl<D: Dir> Db<D> {
             keys,
             pages: used.len() as u64,
             leaked,
+            orphan_quotas,
         })
     }
 
@@ -1210,8 +1216,7 @@ mod tests {
 
     use super::*;
     use crate::common::{Disk, Rng};
-    use crate::page::BITMAP_PAGES;
-    use crate::page::{Reference, Value};
+    use crate::page::{BITMAP_PAGES, Kind, Reference, Value};
 
     fn new() -> Db<Disk> {
         let options = Options {
@@ -1593,10 +1598,79 @@ mod tests {
         a.set_quota(Some(10)).unwrap();
         db.verify().unwrap();
         put_in_catalog(&db, &quota_key(999), &Quota { limit: 1, used: 1 }.encode());
-        assert_eq!(why(db.verify()), "quota without a namespace");
+        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
+        // What an orphan says does not matter, but what the others say does.
         put_in_catalog(&db, &quota_key(999), b"short");
+        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
+        put_in_catalog(&db, &key, b"short");
         assert_eq!(why(db.verify()), "bad quota");
     }
+
+    /// The orphans do not hide what comes after them.
+    #[test]
+    fn verify_goes_on_after_an_orphan_quota() {
+        let db = new();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", b"v").unwrap();
+        let root = a.live.root;
+        for root in 50..60 {
+            leave_quota(&db, root);
+        }
+        let report = db.verify().unwrap();
+        let found = (
+            report.keys,
+            report.pages,
+            report.leaked,
+            report.orphan_quotas,
+        );
+        assert_eq!(
+            found,
+            (
+                1,
+                db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap() + 1,
+                0,
+                10
+            )
+        );
+        // Loses the tree of `a`, without freeing it.
+        db.core.tree(CATALOG).delete(b"a").unwrap();
+        let report = db.verify().unwrap();
+        assert_eq!(
+            (report.keys, report.leaked, report.orphan_quotas),
+            (0, 1, 10)
+        );
+        // With a tree still to be freed, it is not an orphan.
+        put_in_catalog(&db, &removed_key(root), &root.to_le_bytes());
+        leave_quota(&db, root);
+        assert_eq!(db.verify().unwrap().orphan_quotas, 10);
+        // One page is free but still in use.
+        put_in_catalog(&db, b"b", &999_u64.to_le_bytes());
+        db.verify().unwrap_err();
+    }
+
+    /// Not even if it refers to pages that make no sense.
+    #[test]
+    fn a_damaged_orphan_quota_does_not_stop_a_creation() {
+        let db = new();
+        // The value takes pages 2 and 3, so the next root is 4.
+        put_in_catalog(&db, &quota_key(4), &[1; LARGE_QUOTA]);
+        let (pager, catalog) = (&db.core.pager, db.core.tree(CATALOG));
+        let break_value = || {
+            let slot = pager.write(2)?;
+            let page = Page::new(Kind::Leaf, 2, 0);
+            pager.commit(vec![crate::pager::Change { slot, page }])
+        };
+        pager.run(break_value).unwrap();
+        catalog.get(&quota_key(4)).unwrap_err();
+        let a = db.create_namespace(b"a").unwrap();
+        assert_eq!((a.live.root, a.quota().unwrap()), (4, None));
+        a.put(b"k", &[1; 9000]).unwrap();
+        let report = db.verify().unwrap();
+        assert_eq!((report.leaked, report.orphan_quotas), (2, 0));
+    }
+
+    /// Bytes of a damaged quota that take two pages of their own.
+    const LARGE_QUOTA: usize = 5000;
 
     /// What a version that does not know quotas leaves when it frees a root.
     fn leave_quota(db: &Db<Disk>, root: PageId) {
@@ -1617,7 +1691,7 @@ mod tests {
         catalog.delete(b"old").unwrap();
         catalog.put(b"x", &[0; 8]).unwrap();
         catalog.delete_and_free(b"x", Some(root)).unwrap();
-        assert_eq!(why(db.verify()), "quota without a namespace");
+        assert_eq!(db.verify().unwrap().orphan_quotas, 1);
         drop(old);
         db.close().unwrap();
         let db = open();
@@ -1642,12 +1716,13 @@ mod tests {
                 &[2..20, 20..40],
                 &[2..5, 30..90, 500..530],
             ] {
-                check_old_quotas(names, quotas);
+                check_old_quotas(names, quotas, false);
+                check_old_quotas(names, quotas, true);
             }
         }
     }
 
-    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>]) {
+    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>], damaged: bool) {
         let (data, log) = <(Disk, Disk)>::default();
         let options = Options {
             cache_pages: MIN_CACHE_PAGES,
@@ -1659,7 +1734,12 @@ mod tests {
             let used = db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap();
             // The catalog has the first pages, and they are not free.
             if root > used + 1 {
-                leave_quota(&db, root);
+                match root % 4 {
+                    0 if damaged => put_in_catalog(&db, &quota_key(root), b""),
+                    1 if damaged => put_in_catalog(&db, &quota_key(root), &[1; 15]),
+                    2 if damaged => put_in_catalog(&db, &quota_key(root), &[1; LARGE_QUOTA]),
+                    _ => leave_quota(&db, root),
+                }
             }
         }
         let (data, log) = (data.snapshot(), log.snapshot());
@@ -1689,7 +1769,7 @@ mod tests {
             let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
             let visit = |_: &[u8], entry| match entry {
                 Entry::Name(root) => _ = roots.insert(root),
-                Entry::Quota(root, _) => _ = quotas.insert(root),
+                Entry::Quota(root) => _ = quotas.insert(root),
                 other => panic!("{other:?}"),
             };
             db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
@@ -1706,21 +1786,18 @@ mod tests {
             }
             cut.close().unwrap();
             let db = open(data, log);
-            let context = format!("{len}, {quotas:?}, after {count}");
+            let context = format!("{len}, {quotas:?}, {damaged}, after {count}");
             let (roots, found) = quotas_of(&db);
             assert_eq!(roots.len(), count, "{context}");
             // Exactly the ones of the new roots went away.
             let expected: HashSet<_> = before.difference(&roots).copied().collect();
             assert_eq!(found, expected, "{context}");
-            // The rest is what `verify` tells, but no page is lost or used twice.
-            let mut used: Vec<_> = roots.into_iter().collect();
-            db.core.tree(CATALOG).verify(&mut used).unwrap();
-            used.sort_unstable();
-            assert_eq!(
-                alloc::compare(&db.core.pager, &used).unwrap(),
-                0,
-                "{context}"
-            );
+            // `verify` checks everything, and no page is used twice.
+            let report = db.verify().unwrap();
+            assert_eq!(report.orphan_quotas, found.len() as u64, "{context}");
+            let large = |root: &&PageId| damaged && *root % 4 == 2 && before.contains(root);
+            let leaked = 2 * roots.iter().filter(large).count() as u64;
+            assert_eq!(report.leaked, leaked, "{context}");
         }
         let (roots, _) = quotas_of(&db);
         assert!(roots.iter().any(|root| before.contains(root)));
@@ -1804,7 +1881,7 @@ mod tests {
                 let mut names = Vec::new();
                 let visit = |name: &[u8], entry| match entry {
                     Entry::Name(root) => names.push((name[0], root)),
-                    Entry::Quota(root, _) => _ = quotas.insert(root),
+                    Entry::Quota(root) => _ = quotas.insert(root),
                     _ => {}
                 };
                 db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
