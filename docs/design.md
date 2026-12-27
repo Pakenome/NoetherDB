@@ -124,7 +124,11 @@ The alignment makes it possible to find the next batch even when the length is c
 
 Space limits:
 
-- The WAL has a maximum size. Near it, the checkpoint speeds up and new writes are slowed down.
+- The WAL has a maximum size. A checkpoint starts at half of it. From three quarters on, the checkpoint speeds up and writes are slowed down. At the limit, new writes stop until the checkpoint finishes.
+- **How writes are slowed down:** the write enters the WAL as usual, but its confirmation is held back. The delay starts at zero at three quarters and grows with the square of the distance from there, up to 100 ms at the limit.
+  - **Reason:** clients that wait for confirmations write less, so the WAL grows more slowly while the checkpoint works, instead of stopping everything at once. No thread or latch is held meanwhile, and the storage does not delay reads, not even of the same key: they only wait for durability (D5).
+  - **When it ends:** at the end of the delay, or earlier if a checkpoint leaves the WAL below three quarters, if the database fails, or if it closes. A write that was already durable is confirmed even if the database failed later. The server closes the database only after it answers, so stopping it can take up to the longest delay more.
+  - **Limit:** it only slows down clients that wait. One that opens more connections or sends more requests at once can still take the WAL to its limit. In the server, a write held back also counts in the requests in flight of its connection and in the memory (D11). So reads sent after 32 of them on the same connection wait, and requests of others can get `BUSY` if the memory runs out.
 - The database keeps a reserve of free space, on the disks of the data and of the WAL. Reads never depend on it. With less free space than:
   - **the reserve,** the data file stops growing. A `put` that needs a new page returns `DISK_FULL`, unless a `delete` freed one;
   - **half of it,** every `put` returns `DISK_FULL`;
@@ -141,7 +145,6 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 
 #### Storage parts still missing
 
-- Slowing writes down near the WAL limit. Today, they only stop at the limit until the checkpoint finishes.
 - Quotas and removal of namespaces.
 
 #### Server parts still missing
@@ -199,6 +202,7 @@ A leaf is freed only when it becomes empty. This is simpler than merging pages, 
 | Idle connection | 5 min |
 | Deadline for requests in flight when stopping | 10 s (3 s in the Windows program) |
 | WAL | 1 GiB |
+| Longest delay of a write near the WAL limit | 100 ms |
 | Free space reserve | 256 MiB |
 | Page cache | 256 MiB |
 

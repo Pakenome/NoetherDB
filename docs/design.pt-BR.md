@@ -124,7 +124,11 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 
 Limites de espaço:
 
-- O WAL tem um tamanho máximo. Perto dele, o checkpoint acelera e as escritas novas são desaceleradas.
+- O WAL tem um tamanho máximo. Um checkpoint começa na metade dele. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
+- **Como as escritas são desaceleradas:** a escrita entra no WAL normalmente, mas a confirmação dela é segurada. O atraso começa em zero nos três quartos e cresce com o quadrado da distância a partir dali, até 100 ms no limite.
+  - **Motivo:** clientes que esperam confirmações escrevem menos, então o WAL cresce mais devagar enquanto o checkpoint trabalha, em vez de tudo parar de uma vez. Nenhuma thread ou latch fica presa enquanto isso, e o storage não atrasa leituras, nem da mesma chave: elas só esperam a durabilidade (D5).
+  - **Quando acaba:** no fim do atraso, ou antes, se um checkpoint deixar o WAL abaixo de três quartos, se o banco falhar ou se ele fechar. Uma escrita que já estava durável é confirmada mesmo que o banco tenha falhado depois. O servidor só fecha o banco depois de responder, então a parada dele pode demorar a mais até o atraso máximo.
+  - **Limite:** isso só desacelera clientes que esperam. Um que abre mais conexões ou envia mais requisições de uma vez ainda pode levar o WAL ao limite. No servidor, uma escrita segurada também conta nas requisições em andamento da conexão e na memória (D11). Então, leituras enviadas depois de 32 delas na mesma conexão esperam, e requisições de outros podem receber `BUSY` se a memória acabar.
 - O banco mantém uma reserva de espaço livre, nos discos dos dados e do WAL. As leituras nunca dependem dela. Com menos espaço livre que:
   - **a reserva,** o arquivo de dados para de crescer. Um `put` que precisa de página nova devolve `DISK_FULL`, a não ser que um `delete` tenha liberado uma;
   - **metade dela,** todo `put` devolve `DISK_FULL`;
@@ -141,7 +145,6 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 
 #### Partes do storage que ainda faltam
 
-- Desacelerar as escritas perto do limite do WAL. Hoje, elas só param no limite, até o checkpoint terminar.
 - Cotas e remoção de namespaces.
 
 #### Partes do servidor que ainda faltam
@@ -199,6 +202,7 @@ Uma folha é liberada só quando fica vazia. É mais simples que juntar páginas
 | Conexão ociosa | 5 min |
 | Prazo para as requisições em andamento na parada | 10 s (3 s no programa para Windows) |
 | WAL | 1 GiB |
+| Maior atraso de uma escrita perto do limite do WAL | 100 ms |
 | Reserva de espaço livre | 256 MiB |
 | Cache de páginas | 256 MiB |
 

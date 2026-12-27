@@ -860,13 +860,14 @@ fn operations_on_one_key_are_linearizable() {
             let done = AtomicBool::new(false);
             let mut events: Vec<Event> = thread::scope(|scope| {
                 scope.spawn(|| {
-                    for n in 0u8.. {
+                    // Comes back to the start, as a slow machine can need many.
+                    for n in (0..=u8::MAX).cycle() {
                         if done.load(Ordering::Relaxed) {
                             return;
                         }
                         let near = [100, round as u8, n % 8];
                         a.put(&near, &[n; 900]).unwrap();
-                        a.delete(&[100, round as u8, (n + 5) % 8]).unwrap();
+                        a.delete(&[100, round as u8, (n % 8 + 5) % 8]).unwrap();
                     }
                 });
                 let threads: Vec<_> = (0..THREADS)
