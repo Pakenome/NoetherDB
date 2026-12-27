@@ -3,15 +3,15 @@
 // Not every test file uses everything.
 #![allow(dead_code)]
 
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::ops::Bound;
+use std::ops::{Bound, Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use std::{env, fs};
 
 use noether_server::protocol::{ErrorCode, LEN, MAX_FRAME, Request, Response, frame_len};
 use noether_server::{Rights, Server, Settings, create_user, grant};
@@ -30,13 +30,20 @@ pub const WRONG: &str = "wrong horse battery";
 pub const INTERNAL: &[u8] = b"\0users";
 
 /// A directory that is removed at the end.
+///
+/// It is inside the build directory, because nothing can remove it when the whole test
+/// process is killed.
 pub struct Folder(pub PathBuf);
 
 impl Folder {
     pub fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Folder(env::temp_dir().join(format!("noether-login-{}-{n}", process::id())))
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let path = path.join(format!("server-{}-{n}", process::id()));
+        // From an older process with the same number, which was killed.
+        let _ = fs::remove_dir_all(&path);
+        Folder(path)
     }
 
     pub fn open(&self) -> Db {
@@ -230,8 +237,33 @@ pub fn text(output: &Output) -> String {
     text
 }
 
+/// A server that never outlives the test, not even one that fails. While it runs, its
+/// directory cannot be removed.
+pub struct Program(process::Child);
+
+impl Deref for Program {
+    type Target = process::Child;
+
+    fn deref(&self) -> &process::Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Program {
+    fn deref_mut(&mut self) -> &mut process::Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Starts the program and returns where it listens, or what it wrote before ending.
-pub fn run_program(args: &[&str], dir: &Path) -> Result<(process::Child, String), String> {
+pub fn run_program(args: &[&str], dir: &Path) -> Result<(Program, String), String> {
     let mut command = program(args, dir);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
@@ -243,7 +275,7 @@ pub fn run_program(args: &[&str], dir: &Path) -> Result<(process::Child, String)
     }
     let line = String::from_utf8(line).unwrap();
     match line.strip_prefix("listening on ") {
-        Some(address) => Ok((child, address.trim_end().into())),
+        Some(address) => Ok((Program(child), address.trim_end().into())),
         None => Err(text(&child.wait_with_output().unwrap())),
     }
 }
