@@ -278,22 +278,26 @@ fn bytes_that_make_no_sense_end_the_connection() {
 #[test]
 fn after_five_failures_attempts_wait() {
     let server = start(Settings::default());
+    let mut sixth = Instant::now();
     // Names that do not exist wait too, or the wait would tell which ones do.
     for user in [USER, "bia"] {
-        // Changing connection does not help.
+        // Changing connection does not help. The wait starts after the last one begins.
+        let mut begin = Instant::now();
         for _ in 0..5 {
+            begin = Instant::now();
             let mut client = server.connect();
             client.ask(login(user, WRONG), error(ErrorCode::LoginFailed));
         }
-        let begin = Instant::now();
         let mut client = server.connect();
         client.ask(login(user, WRONG), error(ErrorCode::LoginFailed));
-        assert!(begin.elapsed() >= Duration::from_millis(900));
+        assert!(begin.elapsed() >= Duration::from_secs(1));
+        if user == USER {
+            sixth = begin + Duration::from_secs(1);
+        }
     }
     // It is a wait and not a lock: the right password still works, and ends it.
-    let begin = Instant::now();
     server.connect().log_in();
-    assert!(begin.elapsed() >= Duration::from_millis(500));
+    assert!(sixth.elapsed() >= Duration::from_secs(2));
     let mut client = server.connect();
     client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
     client.log_in();
@@ -542,4 +546,314 @@ fn the_program_needs_a_user_and_never_shows_the_password() {
     let failed = error(ErrorCode::LoginFailed);
     assert_eq!(Response::decode(&refused), Ok((1, failed)));
     assert_eq!(Response::decode(&accepted), Ok((2, Response::Done)));
+}
+
+/// Reads one answer to a login: whether it was accepted, or the error.
+fn outcome(client: &mut Client) -> Result<(), ErrorCode> {
+    match Response::decode(&client.frame()).unwrap() {
+        (1, Response::Done) => Ok(()),
+        (1, Response::Error(code)) => Err(code),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What comes together with a login waits for its result. Only an accepted one lets
+/// it through, and attempts in the same connection go one at a time.
+#[test]
+fn requests_sent_together_with_a_login_wait_for_it() {
+    let server = start(Settings::default());
+    let (key, value) = (&b"k"[..], &b"v"[..]);
+    let namespace = &b"app"[..];
+    let put = Request::Put {
+        namespace,
+        key,
+        value,
+    };
+    let mut together = Vec::new();
+    for (id, request) in [
+        (1, put),
+        (2, login(USER, WRONG)),
+        (3, put),
+        (4, login("bia", PASSWORD)),
+        (5, Request::Get { namespace, key }),
+        (6, login(USER, PASSWORD)),
+        (7, Request::Get { namespace, key }),
+    ] {
+        request.encode(id, &mut together).unwrap();
+    }
+    let mut client = server.connect();
+    client.0.write_all(&together).unwrap();
+    client.expect(1, error(ErrorCode::LoginRequired));
+    client.expect(2, error(ErrorCode::LoginFailed));
+    client.expect(3, error(ErrorCode::LoginRequired));
+    client.expect(4, error(ErrorCode::LoginFailed));
+    client.expect(5, error(ErrorCode::LoginRequired));
+    client.expect(6, Response::Done);
+    // Neither write had an effect.
+    client.expect(7, Response::NotFound);
+
+    // The login of one connection says nothing about another, even at the same time.
+    let mut others: Vec<_> = (0..10).map(|_| server.connect()).collect();
+    let mut right = server.connect();
+    right.send(1, login(USER, PASSWORD));
+    for other in &mut others {
+        other.ask(put, error(ErrorCode::LoginRequired));
+    }
+    right.expect(1, Response::Done);
+    for other in &mut others {
+        other.ask(put, error(ErrorCode::LoginRequired));
+    }
+}
+
+/// Opening many connections gives no more attempts than one.
+#[test]
+fn many_connections_at_once_get_few_attempts() {
+    let server = start(Settings::default());
+    let begin = Instant::now();
+    let mut clients: Vec<_> = (0..50).map(|_| server.connect()).collect();
+    for client in &mut clients {
+        client.send(1, login(USER, WRONG));
+    }
+    let results: Vec<_> = clients.iter_mut().map(outcome).collect();
+    let checked = |code| results.iter().filter(|r| **r == Err(code)).count();
+    let failed = checked(ErrorCode::LoginFailed);
+    assert_eq!(failed + checked(ErrorCode::Busy), 50, "{results:?}");
+    // Two can start before the fifth failure, and a slow machine allows more later.
+    let later = begin.elapsed().as_secs() as usize;
+    assert!((5..=6 + later).contains(&failed), "{failed} checked");
+    // The others were not blocked by it.
+    server
+        .connect()
+        .ask(login("bia", WRONG), error(ErrorCode::LoginFailed));
+    server.connect().log_in();
+}
+
+/// Clients that leave during a login give back their places in every limit.
+#[test]
+fn clients_that_leave_during_a_login_free_their_places() {
+    let mut settings = Settings::default();
+    settings.connections_per_ip = 12;
+    settings.login_queue = 12;
+    let server = start(settings);
+    for _ in 0..4 {
+        for _ in 0..settings.connections_per_ip {
+            // Closed by the server at once if there is still no place for it.
+            let mut client = server.connect();
+            let mut out = Vec::new();
+            login(USER, PASSWORD).encode(1, &mut out).unwrap();
+            let _ = client.0.write_all(&out);
+        }
+    }
+    let begin = Instant::now();
+    loop {
+        let mut clients: Vec<_> = (0..12).map(|_| server.connect()).collect();
+        let mut accepted = 0;
+        for client in &mut clients {
+            let mut out = Vec::new();
+            login(USER, PASSWORD).encode(1, &mut out).unwrap();
+            let sent = client.0.write_all(&out);
+            let mut field = [0; LEN];
+            accepted += usize::from(sent.is_ok() && client.0.read_exact(&mut field).is_ok());
+        }
+        if accepted == clients.len() {
+            break;
+        }
+        drop(clients);
+        assert!(begin.elapsed() < PATIENCE, "only {accepted} places");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stopping does not wait for the line of logins, and loses nothing.
+#[test]
+fn stopping_with_logins_in_line_is_quick() {
+    let mut server = start(Settings::default());
+    for _ in 0..5 {
+        let mut client = server.connect();
+        client.ask(login("bia", WRONG), error(ErrorCode::LoginFailed));
+    }
+    let mut clients: Vec<_> = (0..50).map(|_| server.connect()).collect();
+    for (i, client) in clients.iter_mut().enumerate() {
+        // Some of them wait because of the failures.
+        client.send(1, login(if i % 2 == 0 { USER } else { "bia" }, PASSWORD));
+    }
+    thread::sleep(Duration::from_millis(50));
+    let begin = Instant::now();
+    drop(server.stop.take());
+    let db = server.thread.take().unwrap().join().unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    for client in &mut clients {
+        // An answer or the end, but never silence.
+        let mut rest = Vec::new();
+        if let Err(e) = client.0.read_to_end(&mut rest) {
+            assert!(!matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut
+            ));
+        }
+    }
+    let refused = create_first_user(&db, "bia", PASSWORD);
+    assert!(matches!(refused, Err(UserError::AlreadyExists)));
+    // `Running` would do this.
+    server.thread = Some(thread::spawn(move || db));
+}
+
+/// Starts the program and returns where it listens, or what it wrote before ending.
+fn run_program(args: &[&str], dir: &Path) -> Result<(process::Child, String), String> {
+    let mut command = program(args, dir);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut line = Vec::new();
+    let stdout = child.stdout.as_mut().unwrap();
+    let mut byte = [0];
+    while stdout.read(&mut byte).unwrap() > 0 && byte != *b"\n" {
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8(line).unwrap();
+    match line.strip_prefix("listening on ") {
+        Some(address) => Ok((child, address.trim_end().into())),
+        None => Err(text(&child.wait_with_output().unwrap())),
+    }
+}
+
+fn connect_to(address: &str) -> Client {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    Client(stream)
+}
+
+/// The program ends at any moment while it creates the user. Afterwards, either the
+/// user works or it can be created, and nothing else.
+#[test]
+fn a_user_is_created_completely_or_not_at_all() {
+    let files = Folder::new();
+    fs::create_dir(&files.0).unwrap();
+    let file = files.0.join("password");
+    fs::write(&file, PASSWORD).unwrap();
+    let file = file.to_str().unwrap();
+    let create = ["create-user", "--user", USER, "--password-file", file];
+    let (mut before, mut after) = (0, 0);
+    let begin = Instant::now();
+    let first = Folder::new();
+    let output = program(&create, &first.0).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let whole = begin.elapsed();
+    for step in 0..12 {
+        let folder = Folder::new();
+        let mut command = program(&create, &folder.0);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        thread::sleep(whole * step / 9);
+        let _ = child.kill();
+        child.wait().unwrap();
+        let (mut child, address) = match run_program(&["--port", "0"], &folder.0) {
+            Ok(running) => {
+                after += 1;
+                running
+            }
+            Err(shown) => {
+                assert!(shown.contains("there is no user yet"), "{shown}");
+                before += 1;
+                let output = program(&create, &folder.0).output().unwrap();
+                assert!(output.status.success(), "{}", text(&output));
+                run_program(&["--port", "0"], &folder.0).unwrap()
+            }
+        };
+        let mut client = connect_to(&address);
+        client.send(1, login(USER, PASSWORD));
+        let answer = client.frame();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(Response::decode(&answer), Ok((1, Response::Done)));
+    }
+    println!("{before} before, {after} after");
+    assert!(before > 0 && after > 0);
+}
+
+#[test]
+fn the_password_file_can_have_the_largest_password_and_must_exist() {
+    let (folder, files) = (Folder::new(), Folder::new());
+    fs::create_dir(&files.0).unwrap();
+    let file = files.0.join("password");
+    let args = ["create-user", "--user", USER, "--password-file"];
+    let args = [&args[..], &[file.to_str().unwrap()]].concat();
+    let output = program(&args, &folder.0).output().unwrap();
+    assert!(!output.status.success());
+    // The database is not even created.
+    assert!(!folder.0.exists());
+
+    let largest = "h".repeat(MAX_PASSWORD);
+    fs::write(&file, format!("{largest}h")).unwrap();
+    assert!(!program(&args, &folder.0).output().unwrap().status.success());
+    fs::write(&file, format!("{largest}\r\n")).unwrap();
+    let output = program(&args, &folder.0).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+
+    let (mut child, address) = run_program(&["--port", "0"], &folder.0).unwrap();
+    // The database is in use.
+    let output = program(&args, &folder.0).output().unwrap();
+    let mut client = connect_to(&address);
+    client.send(1, login(USER, &largest));
+    let answer = client.frame();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(text(&output).contains("another program"));
+    assert_eq!(Response::decode(&answer), Ok((1, Response::Done)));
+}
+
+/// Not even one that exists and does not hold the users.
+#[test]
+fn no_internal_namespace_is_reachable() {
+    let name = b"\0other";
+    let folder = Folder::new();
+    let db = folder.open();
+    db.create_namespace(name)
+        .unwrap()
+        .put(b"ana", b"x")
+        .unwrap();
+    db.close().unwrap();
+    let (mut child, address) = run_program(&["--port", "0", "--no-login"], &folder.0).unwrap();
+    let mut client = connect_to(&address);
+    let answers = requests(name).map(|request| {
+        client.send(1, request);
+        client.frame()
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    for answer in answers {
+        assert_eq!(
+            Response::decode(&answer),
+            Ok((1, error(ErrorCode::NoAccess)))
+        );
+    }
+}
+
+/// The answer cannot tell which users exist, and neither can its time.
+#[test]
+fn a_user_that_does_not_exist_takes_as_long() {
+    let server = start(Settings::default());
+    let fastest = |users: [&str; 4]| {
+        let times = users.map(|user| {
+            let mut client = server.connect();
+            let begin = Instant::now();
+            client.ask(login(user, WRONG), error(ErrorCode::LoginFailed));
+            begin.elapsed()
+        });
+        times.into_iter().min().unwrap()
+    };
+    let (known, unknown) = (fastest([USER; 4]), fastest(["b", "c", "d", "e"]));
+    // Without a verification, it would take a small part of it.
+    assert!(unknown > known / 3, "{unknown:?} and {known:?}");
+}
+
+#[test]
+fn a_wrong_password_gives_time_for_another() {
+    let mut settings = Settings::default();
+    settings.login_deadline = Duration::from_secs(2);
+    let server = start(settings);
+    let mut client = server.connect();
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(1200));
+        client.ask(login(USER, WRONG), error(ErrorCode::LoginFailed));
+    }
 }
