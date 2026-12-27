@@ -265,7 +265,7 @@ Permissions:
 - **Limits:** the server does not notice
   - someone who changes the files on purpose, who can also change the count;
   - a record with other rights, if the storage accepts its page: each page has a CRC32, but the record has no check of its own;
-  - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`.
+  - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
 - **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
 - Creating a user and changing a password are not recorded. A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
