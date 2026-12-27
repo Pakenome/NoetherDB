@@ -3,7 +3,8 @@
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use noether_server::{Action, Change, Rights, UserInfo};
+use noether_server::{Action, Change, NamespaceInfo, Rights, UserInfo};
+use noether_storage::PAGE_SIZE;
 
 const DAY: u64 = 24 * 60 * 60;
 
@@ -31,12 +32,24 @@ pub(crate) fn users(users: &[UserInfo]) -> String {
     text
 }
 
-pub(crate) fn namespaces(names: &[Vec<u8>]) -> String {
+pub(crate) fn namespaces(namespaces: &[NamespaceInfo]) -> String {
     let mut text = String::new();
-    for namespace in names {
-        line(&mut text, format_args!("{}", name(namespace)));
+    for namespace in namespaces {
+        let quota = match &namespace.quota {
+            Ok(None) => String::new(),
+            Ok(Some(quota)) => format!(
+                ": {} of {} pages of {} KiB in use",
+                quota.used,
+                quota.limit,
+                PAGE_SIZE >> 10
+            ),
+            Err(_) => ": the quota is damaged; use set-quota with --no-limit, and then again \
+                       with --pages"
+                .into(),
+        };
+        line(&mut text, format_args!("{}{quota}", name(&namespace.name)));
     }
-    if names.is_empty() {
+    if namespaces.is_empty() {
         line(&mut text, format_args!("no namespace yet"));
     }
     text

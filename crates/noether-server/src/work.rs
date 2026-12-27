@@ -155,6 +155,7 @@ impl Failure {
         match self {
             Failure::Refused(code) => *code,
             Failure::Storage(Error::DiskFull) => ErrorCode::DiskFull,
+            Failure::Storage(Error::QuotaExceeded) => ErrorCode::QuotaExceeded,
             Failure::Storage(Error::InvalidKey) => ErrorCode::InvalidKey,
             Failure::Storage(Error::ValueTooLarge) => ErrorCode::ValueTooLarge,
             Failure::Storage(Error::InvalidLimit) => ErrorCode::InvalidLimit,

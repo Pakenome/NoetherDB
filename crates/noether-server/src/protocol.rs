@@ -184,6 +184,9 @@ error_codes! {
     DiskFull = 12, "too little free space on the disk";
     /// The server failed. A write may or may not have taken effect.
     Internal = 13, "internal server error";
+    /// The write needs more space than the quota of the namespace has left. It had no
+    /// effect. Reading and removing still work.
+    QuotaExceeded = 14, "the quota of the namespace is used up";
 }
 
 impl std::error::Error for ErrorCode {}
