@@ -80,7 +80,8 @@ pub struct Report {
     pub leaked: u64,
     /// Quotas without a namespace. A version that does not know quotas leaves them when
     /// it removes one. They limit nobody, and creating a namespace on the same page
-    /// removes them.
+    /// removes them. Together with leaked pages, they can also mean that damage lost the
+    /// name of a namespace.
     pub orphan_quotas: u64,
 }
 
