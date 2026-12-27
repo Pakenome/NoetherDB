@@ -1050,3 +1050,190 @@ fn random_users_match_a_simple_model() {
     }
     assert!(cuts > 5 && done > 30, "{cuts} {done}");
 }
+
+/// Two crashes in a row, each at any write or sync of the log, starting without any
+/// user. The database always opens, and the access is one that the commands explain.
+#[test]
+fn two_crashes_in_a_row_never_lock_the_database() {
+    type Command = fn(&Db<Disk>) -> Result<(), UserError>;
+    let commands: [Command; 4] = [
+        |db| match create_user(db, "ana", "x") {
+            // The crash came after the end of it.
+            Err(UserError::AlreadyExists) => Ok(()),
+            result => result,
+        },
+        |db| grant(db, "ana", b"app", BOTH).map(drop),
+        |db| revoke(db, "ana", b"app", WRITE_ONLY).map(drop),
+        |db| revoke(db, "ana", b"app", READ_ONLY).map(drop),
+    ];
+    let rights = |db: &Db<Disk>| {
+        let access = Permissions::load(db).unwrap().take("ana");
+        let (read, write) = (
+            access.allows(b"app", READ_ONLY),
+            access.allows(b"app", WRITE_ONLY),
+        );
+        (read, write)
+    };
+    // After each command, from before the first one.
+    let steps = [
+        (false, false),
+        (false, false),
+        (true, true),
+        (true, false),
+        (false, false),
+    ];
+    let mut start = new(|_| ());
+    let mut rng = Rng(11);
+    let mut crashes = 0;
+    for (step, command) in commands.into_iter().enumerate() {
+        let cut = |disks: &Disks, by_sync: bool, n: usize, rng: &mut Rng| {
+            let db = disks.open();
+            match by_sync {
+                true => disks.log.fail_sync_after(n),
+                false => disks.log.fail_write_after(n),
+            }
+            let result = Permissions::load(&db).map(drop).and_then(|()| command(&db));
+            let crashed = disks.crash(rng);
+            drop(db);
+            let db = crashed.open();
+            let found = rights(&db);
+            match result {
+                Ok(()) => assert_eq!(found, steps[step + 1]),
+                Err(_) => assert!(found == steps[step] || found == steps[step + 1]),
+            }
+            drop(db);
+            (result.is_ok(), crashed)
+        };
+        // Without loading in between, which would already fix the count.
+        let raw_cut = |disks: &Disks, by_sync: bool, n: usize, rng: &mut Rng| {
+            let db = disks.open();
+            match by_sync {
+                true => disks.log.fail_sync_after(n),
+                false => disks.log.fail_write_after(n),
+            }
+            let result = command(&db);
+            let crashed = disks.crash(rng);
+            drop(db);
+            (result.is_ok(), crashed)
+        };
+        for first_by_sync in [false, true] {
+            for first in 0.. {
+                let (finished, once) = raw_cut(&start.copy(), first_by_sync, first, &mut rng);
+                for second_by_sync in [false, true] {
+                    for second in 0.. {
+                        let (done, _) = cut(&once.copy(), second_by_sync, second, &mut rng);
+                        crashes += 1;
+                        if done {
+                            break;
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+            }
+        }
+        let db = start.open();
+        command(&db).unwrap();
+        db.close().unwrap();
+        start = start.copy();
+    }
+    assert!(crashes > 100, "{crashes}");
+}
+
+/// The count can be wrong in many ways, and only one of them is a normal crash.
+#[test]
+fn a_count_that_does_not_match_is_refused() {
+    let disks = new(|db| {
+        create_user(db, "ana", "x").unwrap();
+        grant(db, "ana", b"app", BOTH).unwrap();
+        grant(db, "ana", b"other", READ_ONLY).unwrap();
+        revoke(db, "ana", b"app", BOTH).unwrap();
+    });
+    for count in [0, 1, 2, 3, 6, 7, u64::MAX] {
+        let disks = disks.copy();
+        let db = disks.open();
+        let counts = db.namespace(COUNT).unwrap().unwrap();
+        counts.put(COUNT_KEY, &count.to_le_bytes()).unwrap();
+        assert!(Users::load(&db).is_err(), "{count}");
+        assert!(list_changes(&db).is_err(), "{count}");
+        assert!(create_user(&db, "bia", "x").is_err(), "{count}");
+    }
+    let db = disks.open();
+    let counts = db.namespace(COUNT).unwrap().unwrap();
+    let changes = db.namespace(CHANGES).unwrap().unwrap();
+    for strange in [&b""[..], &[4; 7], &[0; 9]] {
+        counts.put(COUNT_KEY, strange).unwrap();
+        assert!(Users::load(&db).is_err());
+    }
+    counts.delete(COUNT_KEY).unwrap();
+    assert!(Users::load(&db).is_err());
+    // One behind is a crash. Once seen, the change cannot be lost anymore.
+    counts.put(COUNT_KEY, &4_u64.to_le_bytes()).unwrap();
+    assert!(
+        !Permissions::load(&db)
+            .unwrap()
+            .take("ana")
+            .allows(b"app", READ_ONLY)
+    );
+    let count = counts.get(COUNT_KEY).unwrap();
+    assert_eq!(count.as_deref(), Some(&5_u64.to_le_bytes()[..]));
+    changes.delete(&4_u64.to_be_bytes()).unwrap();
+    assert!(Users::load(&db).is_err());
+}
+
+/// The server starts with a disk that is too full to fix the count, and applies the
+/// change that it did not count. The next one is refused until there is space.
+#[test]
+fn a_full_disk_does_not_stop_the_start_when_the_count_is_behind() {
+    let disks = new(|db| {
+        create_user(db, "ana", "x").unwrap();
+        grant(db, "ana", b"app", BOTH).unwrap();
+        revoke(db, "ana", b"app", WRITE_ONLY).unwrap();
+        let counts = db.namespace(COUNT).unwrap().unwrap();
+        counts.put(COUNT_KEY, &3_u64.to_le_bytes()).unwrap();
+    });
+    let mut options = Options::default();
+    options.cache_pages = 256;
+    options.reserve = 1 << 60;
+    disks.data.set_free_space(Some(1 << 30));
+    let db = Db::open_in(disks.data.clone(), disks.log.clone(), options).unwrap();
+    let users = Users::load(&db).unwrap();
+    let access = users.verify("ana", "x").unwrap();
+    assert!(access.allows(b"app", READ_ONLY) && !access.allows(b"app", WRITE_ONLY));
+    for result in [
+        grant(&db, "ana", b"app", BOTH),
+        revoke(&db, "ana", b"app", READ_ONLY),
+    ] {
+        assert!(matches!(result, Err(UserError::Storage(Error::DiskFull))));
+    }
+    assert_eq!(list_changes(&db).unwrap().len(), 4);
+    drop(db);
+    disks.data.set_free_space(None);
+    let db = disks.open();
+    assert!(revoke(&db, "ana", b"app", READ_ONLY).unwrap());
+    assert_eq!(list_changes(&db).unwrap().len(), 5);
+    let access = Permissions::load(&db).unwrap().take("ana");
+    assert!(!access.allows(b"app", READ_ONLY));
+}
+
+/// Even with only one change: its count was there before it.
+#[test]
+fn a_first_change_without_any_count_is_refused() {
+    let disks = new(|db| {
+        create_user(db, "ana", "x").unwrap();
+        let counts = db.namespace(COUNT).unwrap().unwrap();
+        counts.delete(COUNT_KEY).unwrap();
+    });
+    let db = disks.open();
+    assert!(
+        db.namespace(CHANGES)
+            .unwrap()
+            .unwrap()
+            .get(&[0; 8])
+            .unwrap()
+            .is_some()
+    );
+    assert!(Users::load(&db).is_err());
+    assert!(create_user(&db, "bia", "x").is_err());
+}
