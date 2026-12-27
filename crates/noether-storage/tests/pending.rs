@@ -150,17 +150,15 @@ fn a_crash_never_loses_what_was_confirmed() {
                 confirmed.lock().unwrap().push((i, value));
             });
         }
-        // The data goes first, as it only has what is already durable in the log.
         let known = confirmed.lock().unwrap().clone();
-        let data = data.crash(&mut rng);
-        let log = log.crash(&mut rng);
+        let (data, log) = data.crash_both(&log, &mut rng);
         confirmed_in_total += known.len();
         let after = open(&data, &log);
         for (i, value) in known {
             let found = space(&after, b"a").get(&i.to_be_bytes()).unwrap();
             assert!(found == Some(value), "seed {seed}: lost {i}");
         }
-        after.verify().unwrap();
+        after.verify_shared().unwrap();
     }
     assert!(confirmed_in_total > 0, "nothing was confirmed in time");
 }

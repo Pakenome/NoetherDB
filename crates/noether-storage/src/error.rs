@@ -9,6 +9,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The operating system reported a failure. Nothing was acknowledged.
     Io(io::Error),
+    /// Another program, or this one, already has the database open.
+    InUse,
     /// A write or sync failed. The database accepts nothing until it is reopened.
     ///
     /// A write that ends with this error may or may not appear after reopening.
@@ -19,14 +21,15 @@ pub enum Error {
     /// The write needs more pages than the quota of the namespace has left, and had no
     /// effect. Reads and deletes still work.
     QuotaExceeded,
-    /// The log refused an operation.
-    Log(noether_wal::Error),
     /// Stored data is damaged or missing.
+    #[non_exhaustive]
     Corrupt {
         /// Page with the damage, if it is in one.
         page: Option<u64>,
         /// What is wrong.
         reason: &'static str,
+        /// More about it, if the damage is in the log.
+        cause: Option<Cause>,
     },
     /// The files were written in a format this version does not know.
     UnsupportedVersion,
@@ -45,24 +48,47 @@ pub enum Error {
     NamespaceRemoved,
     /// The option value is not allowed.
     InvalidOption(&'static str),
+    /// Something that should never happen: a mistake in this crate.
+    Internal(Cause),
+}
+
+/// What is behind an [`Error`]. It can only be shown, because the parts of the storage
+/// that it comes from can change.
+#[derive(Debug)]
+pub struct Cause(Box<dyn std::error::Error + Send + Sync>);
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Cause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "storage I/O error: {e}"),
+            Error::InUse => f.write_str("the database is already open"),
             Error::Failed(kind) => write!(
                 f,
                 "the database stopped after a disk failure ({kind}); reopen it"
             ),
             Error::DiskFull => f.write_str("too little free space on the disk"),
             Error::QuotaExceeded => f.write_str("the quota of the namespace is used up"),
-            Error::Log(e) => e.fmt(f),
+            Error::Corrupt {
+                cause: Some(cause), ..
+            } => write!(f, "data corrupted: {cause}"),
             Error::Corrupt {
                 page: Some(page),
                 reason,
+                ..
             } => write!(f, "data corrupted at page {page}: {reason}"),
-            Error::Corrupt { page: None, reason } => write!(f, "data corrupted: {reason}"),
+            Error::Corrupt { reason, .. } => write!(f, "data corrupted: {reason}"),
             Error::UnsupportedVersion => f.write_str("unsupported data format version"),
             Error::InvalidKey => f.write_str("the key is empty or too large"),
             Error::ValueTooLarge => f.write_str("the value is too large"),
@@ -71,6 +97,7 @@ impl fmt::Display for Error {
             Error::NamespaceExists => f.write_str("the namespace already exists"),
             Error::NamespaceRemoved => f.write_str("the namespace was removed"),
             Error::InvalidOption(what) => write!(f, "invalid option: {what}"),
+            Error::Internal(cause) => write!(f, "internal storage error: {cause}"),
         }
     }
 }
@@ -79,7 +106,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
-            Error::Log(e) => Some(e),
+            Error::Corrupt { cause, .. } => cause.as_ref().map(|cause| cause as _),
+            Error::Internal(cause) => Some(cause),
             _ => None,
         }
     }
@@ -91,13 +119,21 @@ impl From<io::Error> for Error {
     }
 }
 
-impl From<noether_wal::Error> for Error {
-    fn from(e: noether_wal::Error) -> Self {
-        match e {
-            noether_wal::Error::Failed(kind) => Error::Failed(kind),
-            noether_wal::Error::Io(e) => Error::Io(e),
-            e => Error::Log(e),
-        }
+/// Not a `From`, which would put the errors of the log in the public interface.
+pub(crate) fn from_log(e: noether_wal::Error) -> Error {
+    use noether_wal::Error as Log;
+    let reason = match e {
+        Log::Failed(kind) => return Error::Failed(kind),
+        Log::Io(e) => return Error::Io(e),
+        Log::UnsupportedVersion => return Error::UnsupportedVersion,
+        Log::Corrupt { reason, .. } => reason,
+        Log::WrongDatabase => "the log belongs to another database",
+        e => return Error::Internal(Cause(Box::new(e))),
+    };
+    Error::Corrupt {
+        page: None,
+        reason,
+        cause: Some(Cause(Box::new(e))),
     }
 }
 
@@ -105,5 +141,41 @@ pub(crate) fn corrupt(page: u64, reason: &'static str) -> Error {
     Error::Corrupt {
         page: Some(page),
         reason,
+        cause: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use noether_wal::Error as Log;
+
+    use super::*;
+
+    #[test]
+    fn errors_of_the_log_keep_their_meaning_and_cause() {
+        let full = io::ErrorKind::StorageFull;
+        assert!(matches!(from_log(Log::Failed(full)), Error::Failed(kind) if kind == full));
+        assert!(matches!(from_log(Log::Io(full.into())), Error::Io(e) if e.kind() == full));
+        let version = from_log(Log::UnsupportedVersion);
+        assert!(matches!(version, Error::UnsupportedVersion));
+        let damage = from_log(Log::Corrupt {
+            segment: 7,
+            offset: 4096,
+            reason: "segment is missing",
+        });
+        let reason = "segment is missing";
+        assert!(matches!(damage, Error::Corrupt { page: None, reason: r, .. } if r == reason));
+        // Where it is, for whoever has to look at the files.
+        for text in [damage.to_string(), damage.source().unwrap().to_string()] {
+            assert!(text.contains("segment 7, offset 4096: segment is missing"));
+        }
+        let other = from_log(Log::WrongDatabase);
+        assert!(matches!(other, Error::Corrupt { page: None, .. }));
+        let internal = from_log(Log::InvalidRecordSize(0));
+        assert!(matches!(internal, Error::Internal(_)));
+        let cause = internal.source().unwrap().to_string();
+        assert!(cause.contains("record size") && internal.to_string().contains(&cause));
     }
 }

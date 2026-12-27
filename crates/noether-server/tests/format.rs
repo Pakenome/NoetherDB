@@ -480,7 +480,7 @@ impl<'a> Data<'a> {
 
 /// Checks an example, and leaves it closed.
 fn check(folder: Folder, crashed: bool) -> Folder {
-    let db = folder.open();
+    let mut db = folder.open();
     assert_eq!(db.discarded(), None);
     db.verify().unwrap();
     let mut names = vec![
@@ -650,13 +650,7 @@ fn files_of_a_newer_version_are_refused_and_stay_the_same() {
             }
             let before = files(dir);
             let result = Db::open(dir, Options::default());
-            let is_clear = match case {
-                "log" => matches!(
-                    result,
-                    Err(Error::Log(noether_wal::Error::UnsupportedVersion))
-                ),
-                _ => matches!(result, Err(Error::UnsupportedVersion)),
-            };
+            let is_clear = matches!(result, Err(Error::UnsupportedVersion));
             assert!(is_clear, "{name}, {case}");
             for args in [&["list-users"][..], &["--port", "0"]] {
                 let output = program(args, dir).output().unwrap();

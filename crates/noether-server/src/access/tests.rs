@@ -54,10 +54,8 @@ impl Disks {
     }
 
     fn crash(&self, rng: &mut Rng) -> Self {
-        Disks {
-            data: self.data.crash(rng),
-            log: self.log.crash(rng),
-        }
+        let (data, log) = self.data.crash_both(&self.log, rng);
+        Disks { data, log }
     }
 }
 
@@ -1524,7 +1522,7 @@ fn a_removed_namespace_leaves_nothing_to_another_with_the_same_name() {
 fn wait_until_freed(db: &Db<Disk>, pages: u64) {
     let start = Instant::now();
     loop {
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0);
         if report.pages <= pages {
             return;
@@ -2357,4 +2355,16 @@ fn damaged_changes_do_not_stop_a_creation() {
     let result = remove_namespace(&db, b"new");
     assert!(matches!(result, Err(UserError::UnreadableAccess)));
     assert!(db.namespace(b"new").unwrap().is_some());
+}
+
+#[test]
+fn a_namespace_being_removed_cannot_get_a_quota() {
+    let disks = with_bia();
+    let db = disks.open();
+    forge(&db, "", Action::RemoveNamespace(b"app".into()));
+    let result = crate::set_quota(&db, b"app", Some(5));
+    assert!(matches!(result, Err(UserError::NoSuchNamespace)));
+    create_namespace(&db, b"app").unwrap();
+    let all = crate::describe_namespaces(&db).unwrap();
+    assert!(all.iter().all(|space| matches!(space.quota, Ok(None))));
 }

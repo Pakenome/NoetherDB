@@ -65,13 +65,16 @@ fn the_reserve_only_refuses_what_needs_new_pages() {
     }
     // The pages that were freed can be used again.
     space.put(b"new", &[1; 60_000]).unwrap();
-    assert_eq!(db.verify().unwrap().leaked, 0);
+    assert_eq!(db.verify_shared().unwrap().leaked, 0);
     db.close().unwrap();
 
     let db = open(&disk, MIB).unwrap();
     let space = db.namespace(b"a").unwrap().unwrap();
     assert_eq!(space.get(b"new").unwrap(), Some(vec![1; 60_000]));
-    assert_eq!(db.verify().unwrap().keys, u64::from(count - count / 2) + 1);
+    assert_eq!(
+        db.verify_shared().unwrap().keys,
+        u64::from(count - count / 2) + 1
+    );
 }
 
 /// Several threads write much more than what is left, so the log has to shrink.
@@ -100,7 +103,7 @@ fn the_log_makes_room_for_itself() {
     write(200);
     leave(&disk, RESERVE / 4 - MIB);
     write(1);
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }
 
 /// Whoever fills the disk up to the reserve cannot use the log to stop everyone's
@@ -138,7 +141,7 @@ fn a_disk_without_any_space_only_stops_writes() {
         for i in 0..200u8 {
             assert_eq!(space.get(&[i]).unwrap(), Some(vec![i; 3000]));
         }
-        assert_eq!(db.verify().unwrap().leaked, 0);
+        assert_eq!(db.verify_shared().unwrap().leaked, 0);
     };
     check(&db);
     db.checkpoint().unwrap();
@@ -182,7 +185,7 @@ fn recovery_without_space_can_be_repeated_later() {
         for i in 0..200u8 {
             assert_eq!(space.get(&[i]).unwrap(), Some(vec![i; 3000]));
         }
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         db.close().unwrap();
     }
 }
@@ -210,7 +213,7 @@ fn a_refused_namespace_leaves_nothing_behind() {
             count += 1;
         }
         assert!(count > 0);
-        assert_eq!(db.verify().unwrap().leaked, 0, "with {used} pages");
+        assert_eq!(db.verify_shared().unwrap().leaked, 0, "with {used} pages");
     }
 }
 

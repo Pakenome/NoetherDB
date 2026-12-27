@@ -91,7 +91,7 @@ fn a_quota_limits_the_pages() {
     let found = quota(&a);
     assert_eq!((found.limit, found.used), (2, 1));
     a.put(b"3", &[3; 2000]).unwrap();
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 
     db.close().unwrap();
     let db = open(&data, &log);
@@ -106,7 +106,7 @@ fn a_quota_limits_the_pages() {
     // Counts what was already there.
     a.set_quota(Some(100)).unwrap();
     assert_eq!(quota(&a).used, 2 + 15);
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn a_new_namespace_with_the_same_name_has_no_quota() {
         let new = db.create_namespace(b"a").unwrap();
         assert_eq!(new.quota().unwrap(), None);
         new.put(b"k", &[1; 20_000]).unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         assert!(db.remove_namespace(b"a").unwrap());
         if round % 5 == 4 {
             db.close().unwrap();
@@ -136,7 +136,7 @@ fn a_new_namespace_with_the_same_name_has_no_quota() {
     }
     // Neither the pages nor the entries stay.
     let start = Instant::now();
-    while db.verify().unwrap().pages > 1 {
+    while db.verify_shared().unwrap().pages > 1 {
         assert!(start.elapsed() < PATIENCE);
         thread::yield_now();
     }
@@ -213,13 +213,13 @@ fn behaves_like_maps_with_limits() {
                     db = open(&data, &log);
                 }
                 _ => {
-                    (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+                    (data, log) = data.crash_both(&log, &mut rng);
                     drop(db);
                     db = open(&data, &log);
                 }
             }
             if step % 5 == 0 {
-                assert_eq!(db.verify().unwrap().leaked, 0, "{context}");
+                assert_eq!(db.verify_shared().unwrap().leaked, 0, "{context}");
             }
         }
         for (name, (limit, keys)) in &model {
@@ -227,7 +227,7 @@ fn behaves_like_maps_with_limits() {
             assert_eq!(&contents(&space), keys, "seed {seed}");
             assert_eq!(space.quota().unwrap().map(|q| q.limit), *limit);
         }
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     };
     thread::scope(|scope| {
         for first in 0..4 {
@@ -297,7 +297,7 @@ fn writes_at_the_same_time_never_go_over_the_limit() {
     });
     assert!(accepted.into_inner() > 0 && refused.into_inner() > 0);
     assert_eq!(contents(&limited), expected);
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }
 
 /// The first count is right although others keep writing, and the namespace can be
@@ -359,7 +359,7 @@ fn a_quota_can_come_and_go_while_others_write() {
             }
         });
         // Compares the count with the pages.
-        assert_eq!(db.verify().unwrap().leaked, 0);
+        assert_eq!(db.verify_shared().unwrap().leaked, 0);
         if round % 2 == 0 {
             assert!(quota(&a).used > 1);
             assert!(db.remove_namespace(b"a").unwrap());
@@ -411,7 +411,7 @@ fn quotas_work_with_little_space() {
     assert_eq!(quota(&a).limit, 20);
     leave(1 << 40);
     a.set_quota(None).unwrap();
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }
 
 /// The power goes out while many threads write and the limit goes up and down. The count
@@ -481,11 +481,11 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
             disk.fail_write_after(0);
             disk.fail_sync_after(0);
         }
-        let (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+        let (data, log) = data.crash_both(&log, &mut rng);
         drop(db);
         let db = open(&data, &log);
         // Compares the count with the pages.
-        assert_eq!(db.verify().unwrap().leaked, 0, "seed {seed}");
+        assert_eq!(db.verify_shared().unwrap().leaked, 0, "seed {seed}");
         let a = space(&db, b"a");
         let found = quota(&a);
         assert!(LIMITS.contains(&found.limit) && found.used <= LIMITS[0]);
@@ -501,7 +501,7 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
         assert_eq!(quota(&a).used, 1);
         assert!(!fits(a.put(b"k", &[1; 2000])));
         a.put(b"k", b"small").unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
     let (cut, refused) = (cut.into_inner(), refused.into_inner());
     assert!(cut > 20 && refused > 100, "{cut} {refused}");
@@ -544,5 +544,5 @@ fn everything_but_growing_works_at_any_limit() {
         before = now;
     }
     assert_eq!(before, 1);
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
 }

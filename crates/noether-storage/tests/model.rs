@@ -158,13 +158,13 @@ fn run(steps: Vec<Step>) {
             }
             Step::Crash(seed) => {
                 let mut rng = Rng(seed);
-                let crashed = (disks.0.crash(&mut rng), disks.1.crash(&mut rng));
+                let crashed = disks.0.crash_both(&disks.1, &mut rng);
                 drop(db);
                 disks = crashed;
                 if rng.coin() {
                     // The power goes out again during recovery.
                     drop(open(&disks));
-                    disks = (disks.0.crash(&mut rng), disks.1.crash(&mut rng));
+                    disks = disks.0.crash_both(&disks.1, &mut rng);
                 }
                 db = open(&disks);
                 assert_eq!(contents(&db, 1000), model);

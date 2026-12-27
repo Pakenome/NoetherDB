@@ -29,9 +29,11 @@ mod space;
 mod tree;
 
 pub use catalog::Quota;
-pub use db::{Db, Names, Namespace, Options, Pending, Report};
-pub use error::{Error, Result};
-/// Where the files of a [`Db`] are. Tests replace it to simulate failures.
+pub use db::{Db, Discarded, Names, Namespace, Options, Pending, Report};
+pub use error::{Cause, Error, Result};
+/// Where the files of a [`Db`] are. Only for the tests, which replace it to simulate
+/// failures: **this is not a stable interface**, and can change in any version.
+#[doc(hidden)]
 pub use noether_wal::{Dir, LogFile, StdDir};
 pub use page::PAGE_SIZE;
 pub use tree::Scan;

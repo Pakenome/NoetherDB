@@ -43,7 +43,7 @@ fn contents(space: &Namespace<'_, Disk>) -> Result<Model> {
 fn wait_until_freed(db: &Db<Disk>, pages: u64, context: &str) {
     let start = Instant::now();
     loop {
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0, "{context}");
         if report.pages == pages {
             return;
@@ -80,7 +80,7 @@ fn many_crashes_in_a_row_lose_no_page_and_mix_nothing() {
             let context = format!("seed {seed}, round {round}");
             let db = open(&data, &log).unwrap();
             // Checked with the pages of the last removals still being freed.
-            assert_eq!(db.verify().unwrap().leaked, 0, "{context}");
+            assert_eq!(db.verify_shared().unwrap().leaked, 0, "{context}");
             for (name, possible) in &mut model {
                 let found = db.namespace(&[*name]).unwrap();
                 let found = found.map(|space| contents(&space).unwrap());
@@ -125,7 +125,7 @@ fn many_crashes_in_a_row_lose_no_page_and_mix_nothing() {
                 disk.fail_write_after(0);
                 disk.fail_sync_after(0);
             }
-            (data, log) = (data.crash(&mut rng), log.crash(&mut rng));
+            (data, log) = data.crash_both(&log, &mut rng);
             drop(db);
             crashes.fetch_add(1, SeqCst);
         }
@@ -346,7 +346,7 @@ fn a_disk_failure_while_freeing_stops_the_database_and_nothing_else() {
             let db = open(&data, &log).unwrap();
             let kept = db.create_namespace(b"kept").unwrap();
             kept.put(b"k", b"v").unwrap();
-            let kept_pages = db.verify().unwrap().pages;
+            let kept_pages = db.verify_shared().unwrap().pages;
             let gone = db.create_namespace(b"gone").unwrap();
             for i in 0..300u16 {
                 let key = i.to_be_bytes().repeat(200);
@@ -468,7 +468,7 @@ fn freeing_waits_for_the_log_and_for_space() {
             space.start_put(&key, &[1; 400]).unwrap().then(drop);
         }
         space.get(b"last").unwrap();
-        let pages = || db.verify().unwrap().pages;
+        let pages = || db.verify_shared().unwrap().pages;
         let all = pages();
         assert!(all > 200, "{all}");
         // Enough for it to stop, if it does.

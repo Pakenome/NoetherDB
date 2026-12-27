@@ -18,8 +18,8 @@ use std::{env, io};
 
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
-    Rights, Server, Settings, UserError, create_namespace, create_user, grant, list_changes,
-    list_namespaces, list_users, remove_namespace, remove_user, revoke, set_password,
+    Rights, Server, Settings, UserError, create_namespace, create_user, describe_namespaces, grant,
+    list_changes, list_users, remove_namespace, remove_user, revoke, set_password, set_quota,
 };
 use noether_storage::{Db, Error, Options};
 use zeroize::Zeroizing;
@@ -56,6 +56,13 @@ remove-namespace        removes a namespace with ALL THE DATA in it, and every a
   --namespace NAME      a namespace that exists
   --confirm NAME        the same name again
 
+set-quota               limits the space of a namespace, or takes the limit away. The
+                        first limit reads most of the namespace to count its pages, which
+                        can take long. A limit below what is in use removes nothing
+  --namespace NAME      a namespace that exists
+  --pages N             how many pages of 4 KiB it can use; an empty one uses one page
+  --no-limit            in place of --pages, takes the limit away
+
 grant                   lets a user do more in a namespace
 revoke                  takes that away
   --user NAME           name of the user
@@ -64,7 +71,8 @@ revoke                  takes that away
   --write               inserting, replacing and removing values
 
 list-users              shows every user and what each one can do
-list-namespaces         shows the name of every namespace
+list-namespaces         shows the name of every namespace, and the quota of the ones that
+                        have one, with the pages in use
 list-changes            shows every change of users and access, from the oldest";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -77,6 +85,7 @@ enum Command {
     RemoveUser(OneUser),
     CreateNamespace(NewNamespace),
     RemoveNamespace(NamespaceRemoval),
+    SetQuota(NewQuota),
     Grant(AccessChange),
     Revoke(AccessChange),
     ListUsers(PathBuf),
@@ -100,6 +109,14 @@ struct NewNamespace {
 struct NamespaceRemoval {
     dir: PathBuf,
     name: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct NewQuota {
+    dir: PathBuf,
+    name: String,
+    /// `None` takes the limit away.
+    pages: Option<u64>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -162,11 +179,20 @@ fn main() -> ExitCode {
             );
             Ok(())
         }
+        Command::SetQuota(new) => {
+            let db = open_existing(&new.dir)?;
+            with(db, |db| set_quota(db, new.name.as_bytes(), new.pages))?;
+            match new.pages {
+                Some(_) => println!("quota set; list-namespaces shows how much is in use"),
+                None => println!("the namespace has no quota"),
+            }
+            Ok(())
+        }
         Command::Grant(change) => change_access(change, grant),
         Command::Revoke(change) => change_access(change, revoke),
         Command::ListUsers(dir) => list(&dir, |db| Ok(admin::users(&list_users(db)?))),
         Command::ListNamespaces(dir) => {
-            list(&dir, |db| Ok(admin::namespaces(&list_namespaces(db)?)))
+            list(&dir, |db| Ok(admin::namespaces(&describe_namespaces(db)?)))
         }
         Command::ListChanges(dir) => list(&dir, |db| Ok(admin::changes(&list_changes(db)?))),
     });
@@ -195,6 +221,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
             Ok(Command::CreateNamespace(NewNamespace { dir, name }))
         }
         Some("remove-namespace") => parse_removal(args).map(Command::RemoveNamespace),
+        Some("set-quota") => parse_quota(args).map(Command::SetQuota),
         Some("grant") => parse_access_change(args).map(Command::Grant),
         Some("revoke") => parse_access_change(args).map(Command::Revoke),
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
@@ -293,6 +320,34 @@ fn parse_removal(mut args: impl Iterator<Item = String>) -> Result<NamespaceRemo
     })
 }
 
+fn parse_quota(mut args: impl Iterator<Item = String>) -> Result<NewQuota, Failure> {
+    let mut seen = Vec::new();
+    let (mut dir, mut namespace, mut pages, mut no_limit) = (None, None, None, false);
+    while let Some(name) = option(&mut args, &mut seen, &[])? {
+        if name == "--no-limit" {
+            no_limit = true;
+            continue;
+        }
+        let value = value(&name, &["--dir", "--namespace", "--pages"], &mut args)?;
+        match &name[..] {
+            "--dir" => dir = Some(value.into()),
+            "--namespace" => namespace = Some(value),
+            _ => {
+                let n = value.parse().ok().filter(|n| *n > 0);
+                pages = Some(n.ok_or("--pages needs a number above zero")?);
+            }
+        }
+    }
+    if pages.is_some() == no_limit {
+        return Err("either --pages or --no-limit is needed, and not both; see --help".into());
+    }
+    Ok(NewQuota {
+        dir: dir.ok_or("--dir is missing; see --help")?,
+        name: namespace.ok_or("--namespace is missing; see --help")?,
+        pages,
+    })
+}
+
 fn parse_access_change(mut args: impl Iterator<Item = String>) -> Result<AccessChange, Failure> {
     let mut seen = Vec::new();
     let (mut dir, mut user, mut namespace) = (None, None, None);
@@ -370,9 +425,7 @@ fn value(
 
 fn open(dir: &Path) -> Result<Db, Failure> {
     let db = Db::open(dir, Options::default()).map_err(|e| match e {
-        Error::Io(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            Failure::from("another program is using this database")
-        }
+        Error::InUse => Failure::from("another program is using this database"),
         e => e.into(),
     })?;
     if db.discarded().is_some() {
@@ -638,6 +691,17 @@ mod tests {
             "remove-namespace --dir x --confirm app",
             "remove-namespace --namespace app --confirm app",
             "remove-namespace --dir x app --confirm app",
+            "set-quota --dir x --namespace app",
+            "set-quota --dir x --namespace app --pages",
+            "set-quota --dir x --namespace app --pages 0",
+            "set-quota --dir x --namespace app --pages -1",
+            "set-quota --dir x --namespace app --pages 1.5",
+            "set-quota --dir x --namespace app --pages 4KiB",
+            "set-quota --dir x --namespace app --pages 18446744073709551616",
+            "set-quota --dir x --namespace app --pages 5 --no-limit",
+            "set-quota --dir x --namespace app --no-limit 5",
+            "set-quota --dir x --pages 5",
+            "set-quota --namespace app --pages 5",
             "remove-user --user ana",
             "remove-user --dir x --user ana --namespace app",
             "create-namespace --namespace app",
@@ -705,6 +769,14 @@ mod tests {
                 "remove-namespace --namespace n --confirm n --dir x",
                 &["--namespace m", "--confirm n", "--confirm m", "--dir y"],
             ),
+            (
+                "set-quota --namespace n --pages 5 --dir x",
+                &["--namespace m", "--pages 5", "--pages 6", "--dir y"],
+            ),
+            (
+                "set-quota --namespace n --no-limit --dir x",
+                &["--namespace m", "--no-limit", "--dir y"],
+            ),
             ("list-users --dir x", &["--dir x", "--dir y"]),
             ("list-namespaces --dir x", &["--dir x", "--dir y"]),
             ("list-changes --dir x", &["--dir x", "--dir y"]),
@@ -717,6 +789,23 @@ mod tests {
                     "{args} {option}: {e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_quota_has_a_number_or_no_limit() {
+        for (args, pages) in [
+            ("--pages 1", Some(1)),
+            ("--pages 18446744073709551615", Some(u64::MAX)),
+            ("--no-limit", None),
+        ] {
+            let quota = NewQuota {
+                dir: "x".into(),
+                name: "app".into(),
+                pages,
+            };
+            let args = format!("set-quota --dir x {args} --namespace app");
+            assert_eq!(parse_all(&args), Ok(Command::SetQuota(quota)));
         }
     }
 

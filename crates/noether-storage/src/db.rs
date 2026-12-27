@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -6,13 +7,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use noether_wal::{Dir, Discarded, LogFile, Lsn, StdDir, Wal};
+use noether_wal::{Dir, LogFile, Lsn, StdDir, Wal};
 
 use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
 use crate::catalog::{CATALOG, Entry, Quota, first_special, quota_key, removed_key, root_from};
 use crate::control::{self, State};
-use crate::error::{Error, Result, corrupt};
+use crate::error::{Error, Result, corrupt, from_log};
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::pager::{DATA, Pager, lock};
 use crate::record::{self, Change};
@@ -39,7 +40,7 @@ const PURGE_BURST: usize = 32;
 const PURGE_PAUSE: Duration = Duration::from_millis(100);
 
 /// Settings of the database.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
     /// Pages of 4 KiB kept in memory.
@@ -57,6 +58,36 @@ pub struct Options {
     pub reserve: u64,
 }
 
+impl Options {
+    /// Changes [`Options::cache_pages`].
+    #[must_use]
+    pub fn with_cache_pages(mut self, pages: usize) -> Self {
+        self.cache_pages = pages;
+        self
+    }
+
+    /// Changes [`Options::max_log_size`].
+    #[must_use]
+    pub fn with_max_log_size(mut self, bytes: u64) -> Self {
+        self.max_log_size = bytes;
+        self
+    }
+
+    /// Changes [`Options::max_write_delay`].
+    #[must_use]
+    pub fn with_max_write_delay(mut self, delay: Duration) -> Self {
+        self.max_write_delay = delay;
+        self
+    }
+
+    /// Changes [`Options::reserve`].
+    #[must_use]
+    pub fn with_reserve(mut self, bytes: u64) -> Self {
+        self.reserve = bytes;
+        self
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -66,6 +97,17 @@ impl Default for Options {
             reserve: 256 << 20,
         }
     }
+}
+
+/// Incomplete end of the log that was cut when the database was opened.
+///
+/// This is normal after a crash in the middle of a write. It can also be damage to the
+/// last acknowledged write, which looks the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Discarded {
+    /// Bytes removed.
+    pub bytes: u64,
 }
 
 /// Result of [`Db::verify`].
@@ -78,6 +120,11 @@ pub struct Report {
     pub pages: u64,
     /// Pages marked as in use that nothing refers to. They only waste space.
     pub leaked: u64,
+    /// Quotas without a namespace. A version that does not know quotas leaves them when
+    /// it removes one. They limit nobody, and creating a namespace on the same page
+    /// removes them. Together with leaked pages, they can also mean that damage lost the
+    /// name of a namespace.
+    pub orphan_quotas: u64,
 }
 
 /// An open database.
@@ -85,9 +132,19 @@ pub struct Report {
 /// Can be shared between threads. Operations block until their result is durable,
 /// except the ones that return a [`Pending`].
 /// Dropping it is safe, but [`Db::close`] makes the next opening faster.
+///
+/// The type parameter is only for the tests of this project, and can change in any
+/// version. Write just `Db`, and the same for [`Namespace`] and [`Pending`].
 pub struct Db<D: Dir = StdDir> {
     core: Arc<Core<D>>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// Without anything from the database.
+impl<D: Dir> fmt::Debug for Db<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
 }
 
 struct Core<D: Dir> {
@@ -140,14 +197,31 @@ pub struct Namespace<'a, D: Dir = StdDir> {
     live: Arc<Live>,
 }
 
+/// Without the name, which is user data.
+impl<D: Dir> fmt::Debug for Namespace<'_, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Namespace").finish_non_exhaustive()
+    }
+}
+
 /// Result of [`Db::list_namespaces`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Names {
     /// In byte order.
     pub names: Vec<Vec<u8>>,
     /// There are more. To continue, start after the last name.
     pub more: bool,
+}
+
+/// Shows only how many there are, because the names are user data.
+impl fmt::Debug for Names {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Names")
+            .field("names", &self.names.len())
+            .field("more", &self.more)
+            .finish()
+    }
 }
 
 /// Result of an operation that may depend on changes that are not durable yet.
@@ -162,6 +236,13 @@ pub struct Pending<'a, T, D: Dir = StdDir> {
     lsn: u64,
     /// Only for writes, while the log is close to its limit.
     hold: Option<Hold>,
+}
+
+/// Without the result, which can be user data and is not confirmed yet.
+impl<T, D: Dir> fmt::Debug for Pending<'_, T, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pending").finish_non_exhaustive()
+    }
 }
 
 impl<'a, T, D: Dir> Pending<'a, T, D> {
@@ -180,7 +261,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
     pub fn wait(self) -> Result<T> {
         let Core { pager, brake, .. } = self.core;
         let durable = pager.wal.wait_durable(Lsn(self.lsn));
-        durable.map_err(|e| pager.health.note(e.into()))?;
+        durable.map_err(|e| pager.health.note(from_log(e)))?;
         if let Some(hold) = self.hold {
             brake.wait(hold);
         }
@@ -205,7 +286,7 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
             (Ok(()), Some(hold)) => brake.then(hold, move || done(value)),
             (Ok(()), None) => done(value),
             // Before anyone hears of the failure, the database is already stopped.
-            (Err(e), _) => done(Err(health.note(e.into()))),
+            (Err(e), _) => done(Err(health.note(from_log(e)))),
         });
     }
 
@@ -223,9 +304,18 @@ impl<'a, T, D: Dir> Pending<'a, T, D> {
 impl Db {
     /// Opens the database in a directory, or creates it. The log goes in `wal`,
     /// inside it.
+    ///
+    /// Only one [`Db`] can have it open at a time, and the others fail with
+    /// [`Error::InUse`]. Refuses to open if acknowledged data is known to be lost.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
-        let data = StdDir::open(&path)?;
-        let log = StdDir::open(path.as_ref().join("wal"))?;
+        let lock = |path: &Path| {
+            StdDir::open(path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock => Error::InUse,
+                _ => Error::Io(e),
+            })
+        };
+        let path = path.as_ref();
+        let (data, log) = (lock(path)?, lock(&path.join("wal"))?);
         Db::open_in(data, log, options)
     }
 }
@@ -234,7 +324,8 @@ impl<D: Dir> Db<D> {
     /// Opens the database, or creates it, with the data and the log in the given
     /// directories, which must be different.
     ///
-    /// Refuses to open if acknowledged data is known to be lost.
+    /// Only for the tests: **this is not a stable interface**. See [`Db::open`].
+    #[doc(hidden)]
     pub fn open_in(data: D, log: D, options: Options) -> Result<Self> {
         if options.cache_pages < MIN_CACHE_PAGES {
             return Err(Error::InvalidOption("cache_pages is too small"));
@@ -261,7 +352,8 @@ impl<D: Dir> Db<D> {
                     return Err(lost("the log is missing"));
                 }
                 let file = data.open(DATA).map_err(|_| lost("no data file"))?;
-                let wal = Wal::open(log, state.database, Lsn(state.redo), log_options)?;
+                let wal = Wal::open(log, state.database, Lsn(state.redo), log_options);
+                let wal = wal.map_err(from_log)?;
                 (file, control_file, state, wal)
             }
             None => create(&data, log, log_options)?,
@@ -330,7 +422,8 @@ impl<D: Dir> Db<D> {
     /// Incomplete end of the log that was cut when it was opened, if any. It is
     /// normal after a crash, but should be reported to the operator.
     pub fn discarded(&self) -> Option<Discarded> {
-        self.core.pager.wal.discarded()
+        let cut = self.core.pager.wal.discarded()?;
+        Some(Discarded { bytes: cut.bytes })
     }
 
     /// Finds a namespace.
@@ -445,8 +538,15 @@ impl<D: Dir> Db<D> {
         self.core.checkpoint(false)
     }
 
-    /// Checks every page in use. Nobody else can be writing meanwhile.
-    pub fn verify(&self) -> Result<Report> {
+    /// Checks every page in use. It needs the database only for itself, because a write
+    /// meanwhile would look like damage.
+    pub fn verify(&mut self) -> Result<Report> {
+        self.verify_shared()
+    }
+
+    /// Only for the tests, which know that nobody is writing. Not a stable interface.
+    #[doc(hidden)]
+    pub fn verify_shared(&self) -> Result<Report> {
         let core = &*self.core;
         let _purging = lock(&core.purging);
         let mut used = Vec::new();
@@ -467,7 +567,7 @@ impl<D: Dir> Db<D> {
                         roots.insert(root, (used.len() - before) as u64);
                     }
                     Entry::Removed(root) => removed.push(root),
-                    Entry::Quota(root, quota) => quotas.push((root, quota)),
+                    Entry::Quota(root) => quotas.push((root, Quota::decode(value))),
                     // It could refer to pages, or limit something.
                     Entry::Unknown => return Err(corrupt(CATALOG, "unknown entry")),
                 }
@@ -481,16 +581,16 @@ impl<D: Dir> Db<D> {
         for &root in removed.iter().filter(|root| !roots.contains_key(root)) {
             core.tree(root).verify(&mut used)?;
         }
+        let mut orphan_quotas = 0;
         for (root, quota) in quotas {
             match roots.get(&root) {
-                Some(&pages) if quota.used != pages => {
+                Some(&pages) if quota?.used != pages => {
                     return Err(corrupt(root, "the quota has a wrong count"));
                 }
-                // While its pages are freed, nobody uses the quota.
-                None if !removed.contains(&root) => {
-                    return Err(corrupt(CATALOG, "quota without a namespace"));
-                }
-                _ => {}
+                Some(_) => {}
+                // Nobody uses these, so what they say does not matter. The ones of
+                // removed trees go away with their pages.
+                None => orphan_quotas += u64::from(!removed.contains(&root)),
             }
         }
         used.sort_unstable();
@@ -499,6 +599,7 @@ impl<D: Dir> Db<D> {
             keys,
             pages: used.len() as u64,
             leaked,
+            orphan_quotas,
         })
     }
 
@@ -607,7 +708,8 @@ impl<'a, D: Dir> Namespace<'a, D> {
         self.write(self.core.reserve / 2, |tree| tree.put(key, value))
     }
 
-    /// Removes a key. Does not tell whether it existed.
+    /// Removes a key. Does not tell whether it existed, because that would be reading: an
+    /// application can let someone write and not read.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         self.start_delete(key)?.wait()
     }
@@ -1033,12 +1135,12 @@ impl<D: Dir> Core<D> {
         }
         self.pager.sync()?;
         if let Some(last) = redo.0.checked_sub(1) {
-            self.pager.wal.wait_durable(Lsn(last))?;
+            self.pager.wal.wait_durable(Lsn(last)).map_err(from_log)?;
         }
         let (file, state) = &mut *control;
         let saved = state.save(file, redo.0, closing);
         saved.map_err(|e| self.pager.fail(e.kind()))?;
-        self.pager.wal.remove_before(redo)?;
+        self.pager.wal.remove_before(redo).map_err(from_log)?;
         Ok(())
     }
 }
@@ -1054,7 +1156,11 @@ impl<D: Dir> Drop for FailOnPanic<'_, D> {
 }
 
 fn lost(reason: &'static str) -> Error {
-    Error::Corrupt { page: None, reason }
+    Error::Corrupt {
+        page: None,
+        reason,
+        cause: None,
+    }
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -1116,7 +1222,7 @@ fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result
         file.write_all_at(page.bytes(), page.id() * PAGE_SIZE as u64)?;
     }
     file.sync()?;
-    let wal = Wal::open(log, state.database, Lsn::FIRST, log_options)?;
+    let wal = Wal::open(log, state.database, Lsn::FIRST, log_options).map_err(from_log)?;
     let control_file = open(CONTROL)?;
     data.sync()?;
     state.save(&control_file, Lsn::FIRST.0, false)?;
@@ -1197,7 +1303,7 @@ fn recover<D: Dir>(pager: &Pager<D>, redo: Lsn) -> Result<()> {
     });
     match failure {
         Some(e) => Err(e),
-        None => Ok(result?),
+        None => result.map_err(from_log),
     }
 }
 
@@ -1210,8 +1316,7 @@ mod tests {
 
     use super::*;
     use crate::common::{Disk, Rng};
-    use crate::page::BITMAP_PAGES;
-    use crate::page::{Reference, Value};
+    use crate::page::{BITMAP_PAGES, Kind, Reference, Value};
 
     fn new() -> Db<Disk> {
         let options = Options {
@@ -1254,10 +1359,10 @@ mod tests {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         db.create_namespace(b"kept").unwrap();
-        let kept = db.verify().unwrap();
+        let kept = db.verify_shared().unwrap();
         let space = db.create_namespace(b"gone").unwrap();
         for i in 0..150u16 {
             let len = if i % 4 == 0 { 9000 } else { 500 };
@@ -1265,18 +1370,18 @@ mod tests {
                 .put(&i.to_be_bytes().repeat(100), &vec![1; len])
                 .unwrap();
         }
-        let whole = db.verify().unwrap();
+        let whole = db.verify_shared().unwrap();
         let check = |lsn: u64, is_there: bool| {
             db.core.pager.wal.wait_durable(Lsn(lsn)).unwrap();
             let after = open(data.snapshot(), log.snapshot());
-            assert_eq!(after.verify().unwrap().leaked, 0);
+            assert_eq!(after.verify_shared().unwrap().leaked, 0);
             assert_eq!(after.namespace(b"gone").unwrap().is_some(), is_there);
             if is_there {
-                assert_eq!(after.verify().unwrap(), whole);
+                assert_eq!(after.verify_shared().unwrap(), whole);
                 assert!(after.remove_namespace(b"gone").unwrap());
             }
-            while after.verify().unwrap() != kept {
-                assert_eq!(after.verify().unwrap().leaked, 0);
+            while after.verify_shared().unwrap() != kept {
+                assert_eq!(after.verify_shared().unwrap().leaked, 0);
                 thread::yield_now();
             }
         };
@@ -1292,7 +1397,7 @@ mod tests {
         }
         assert!(parts > 10, "{parts}");
         check(catalog.delete_and_free(&key, Some(root)).unwrap(), false);
-        assert_eq!(db.verify().unwrap(), kept);
+        assert_eq!(db.verify_shared().unwrap(), kept);
     }
 
     /// The limit and the keys of each namespace.
@@ -1328,10 +1433,10 @@ mod tests {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         let (data, log) = (data.snapshot(), log.snapshot());
-        let leaked = db.verify().unwrap().leaked;
+        let leaked = db.verify_shared().unwrap().leaked;
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
         // What there is after each step, and where the log was by then.
@@ -1393,7 +1498,7 @@ mod tests {
             cut.close().unwrap();
             let db = open(data, log);
             let context = format!("after {count} of {} records", records.len());
-            assert_eq!(db.verify().unwrap().leaked, leaked, "{context}");
+            assert_eq!(db.verify_shared().unwrap().leaked, leaked, "{context}");
             let end = start.0 + count as u64;
             // The last step that is whole, and the next one if it has just a part.
             let last = states.partition_point(|(after, _)| after.0 <= end) - 1;
@@ -1552,7 +1657,7 @@ mod tests {
         for key in &keys {
             put_in_catalog(&db, key, &root);
         }
-        assert_eq!(why(db.verify()), "unknown entry");
+        assert_eq!(why(db.verify_shared()), "unknown entry");
         db.close().unwrap();
         let db = open();
         // The one that is known is freed anyway.
@@ -1560,7 +1665,7 @@ mod tests {
         while catalog.get(&removed_key(removed)).unwrap().0.is_some() {
             thread::yield_now();
         }
-        assert_eq!(why(db.verify()), "unknown entry");
+        assert_eq!(why(db.verify_shared()), "unknown entry");
         assert_eq!(
             db.namespace(b"a").unwrap().unwrap().get(b"k").unwrap(),
             Some(b"v".into())
@@ -1571,7 +1676,7 @@ mod tests {
             assert_eq!(catalog.get(key).unwrap().0.as_deref(), Some(&root[..]));
             catalog.delete(key).unwrap();
         }
-        assert_eq!(db.verify().unwrap().pages, 2);
+        assert_eq!(db.verify_shared().unwrap().pages, 2);
     }
 
     #[test]
@@ -1582,7 +1687,7 @@ mod tests {
         let key = quota_key(a.live.root);
         for used in [0, 2] {
             put_in_catalog(&db, &key, &Quota { limit: 10, used }.encode());
-            assert_eq!(why(db.verify()), "the quota has a wrong count");
+            assert_eq!(why(db.verify_shared()), "the quota has a wrong count");
         }
         // As after a version that does not count. Removing keys works, and the first
         // limit counts again.
@@ -1591,12 +1696,81 @@ mod tests {
         a.delete(b"k").unwrap();
         a.set_quota(None).unwrap();
         a.set_quota(Some(10)).unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         put_in_catalog(&db, &quota_key(999), &Quota { limit: 1, used: 1 }.encode());
-        assert_eq!(why(db.verify()), "quota without a namespace");
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
+        // What an orphan says does not matter, but what the others say does.
         put_in_catalog(&db, &quota_key(999), b"short");
-        assert_eq!(why(db.verify()), "bad quota");
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
+        put_in_catalog(&db, &key, b"short");
+        assert_eq!(why(db.verify_shared()), "bad quota");
     }
+
+    /// The orphans do not hide what comes after them.
+    #[test]
+    fn verify_goes_on_after_an_orphan_quota() {
+        let db = new();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", b"v").unwrap();
+        let root = a.live.root;
+        for root in 50..60 {
+            leave_quota(&db, root);
+        }
+        let report = db.verify_shared().unwrap();
+        let found = (
+            report.keys,
+            report.pages,
+            report.leaked,
+            report.orphan_quotas,
+        );
+        assert_eq!(
+            found,
+            (
+                1,
+                db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap() + 1,
+                0,
+                10
+            )
+        );
+        // Loses the tree of `a`, without freeing it.
+        db.core.tree(CATALOG).delete(b"a").unwrap();
+        let report = db.verify_shared().unwrap();
+        assert_eq!(
+            (report.keys, report.leaked, report.orphan_quotas),
+            (0, 1, 10)
+        );
+        // With a tree still to be freed, it is not an orphan.
+        put_in_catalog(&db, &removed_key(root), &root.to_le_bytes());
+        leave_quota(&db, root);
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 10);
+        // One page is free but still in use.
+        put_in_catalog(&db, b"b", &999_u64.to_le_bytes());
+        db.verify_shared().unwrap_err();
+    }
+
+    /// Not even if it refers to pages that make no sense.
+    #[test]
+    fn a_damaged_orphan_quota_does_not_stop_a_creation() {
+        let db = new();
+        // The value takes pages 2 and 3, so the next root is 4.
+        put_in_catalog(&db, &quota_key(4), &[1; LARGE_QUOTA]);
+        let (pager, catalog) = (&db.core.pager, db.core.tree(CATALOG));
+        let break_value = || {
+            let slot = pager.write(2)?;
+            let page = Page::new(Kind::Leaf, 2, 0);
+            pager.commit(vec![crate::pager::Change { slot, page }])
+        };
+        pager.run(break_value).unwrap();
+        catalog.get(&quota_key(4)).unwrap_err();
+        let a = db.create_namespace(b"a").unwrap();
+        assert_eq!((a.live.root, a.quota().unwrap()), (4, None));
+        a.put(b"k", &[1; 9000]).unwrap();
+        let report = db.verify_shared().unwrap();
+        assert_eq!((report.leaked, report.orphan_quotas), (2, 0));
+    }
+
+    /// Bytes of a damaged quota that take two pages of their own.
+    const LARGE_QUOTA: usize = 5000;
 
     /// What a version that does not know quotas leaves when it frees a root.
     fn leave_quota(db: &Db<Disk>, root: PageId) {
@@ -1617,7 +1791,7 @@ mod tests {
         catalog.delete(b"old").unwrap();
         catalog.put(b"x", &[0; 8]).unwrap();
         catalog.delete_and_free(b"x", Some(root)).unwrap();
-        assert_eq!(why(db.verify()), "quota without a namespace");
+        assert_eq!(db.verify_shared().unwrap().orphan_quotas, 1);
         drop(old);
         db.close().unwrap();
         let db = open();
@@ -1625,11 +1799,11 @@ mod tests {
         assert_eq!(new.live.root, root);
         assert_eq!(new.quota().unwrap(), None);
         new.put(b"k", &[1; 60_000]).unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
         new.set_quota(Some(100)).unwrap();
         assert_eq!(new.quota().unwrap().unwrap().used, 1 + 15);
         db.close().unwrap();
-        open().verify().unwrap();
+        open().verify_shared().unwrap();
     }
 
     /// The old quota goes in the record of the creation, whatever that does to the
@@ -1642,24 +1816,30 @@ mod tests {
                 &[2..20, 20..40],
                 &[2..5, 30..90, 500..530],
             ] {
-                check_old_quotas(names, quotas);
+                check_old_quotas(names, quotas, false);
+                check_old_quotas(names, quotas, true);
             }
         }
     }
 
-    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>]) {
+    fn check_old_quotas(len: usize, quotas: &[std::ops::Range<PageId>], damaged: bool) {
         let (data, log) = <(Disk, Disk)>::default();
         let options = Options {
             cache_pages: MIN_CACHE_PAGES,
             ..Options::default()
         };
-        let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
+        let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
         for root in quotas.iter().cloned().flatten() {
             let used = db.core.tree(CATALOG).count_pages(|| Ok(())).unwrap();
             // The catalog has the first pages, and they are not free.
             if root > used + 1 {
-                leave_quota(&db, root);
+                match root % 4 {
+                    0 if damaged => put_in_catalog(&db, &quota_key(root), b""),
+                    1 if damaged => put_in_catalog(&db, &quota_key(root), &[1; 15]),
+                    2 if damaged => put_in_catalog(&db, &quota_key(root), &[1; LARGE_QUOTA]),
+                    _ => leave_quota(&db, root),
+                }
             }
         }
         let (data, log) = (data.snapshot(), log.snapshot());
@@ -1689,7 +1869,7 @@ mod tests {
             let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
             let visit = |_: &[u8], entry| match entry {
                 Entry::Name(root) => _ = roots.insert(root),
-                Entry::Quota(root, _) => _ = quotas.insert(root),
+                Entry::Quota(root) => _ = quotas.insert(root),
                 other => panic!("{other:?}"),
             };
             db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
@@ -1706,21 +1886,18 @@ mod tests {
             }
             cut.close().unwrap();
             let db = open(data, log);
-            let context = format!("{len}, {quotas:?}, after {count}");
+            let context = format!("{len}, {quotas:?}, {damaged}, after {count}");
             let (roots, found) = quotas_of(&db);
             assert_eq!(roots.len(), count, "{context}");
             // Exactly the ones of the new roots went away.
             let expected: HashSet<_> = before.difference(&roots).copied().collect();
             assert_eq!(found, expected, "{context}");
-            // The rest is what `verify` tells, but no page is lost or used twice.
-            let mut used: Vec<_> = roots.into_iter().collect();
-            db.core.tree(CATALOG).verify(&mut used).unwrap();
-            used.sort_unstable();
-            assert_eq!(
-                alloc::compare(&db.core.pager, &used).unwrap(),
-                0,
-                "{context}"
-            );
+            // `verify` checks everything, and no page is used twice.
+            let report = db.verify_shared().unwrap();
+            assert_eq!(report.orphan_quotas, found.len() as u64, "{context}");
+            let large = |root: &&PageId| damaged && *root % 4 == 2 && before.contains(root);
+            let leaked = 2 * roots.iter().filter(large).count() as u64;
+            assert_eq!(report.leaked, leaked, "{context}");
         }
         let (roots, _) = quotas_of(&db);
         assert!(roots.iter().any(|root| before.contains(root)));
@@ -1743,7 +1920,7 @@ mod tests {
             let mut model: BTreeMap<u8, Option<u64>> = BTreeMap::new();
             for step in 0..60 {
                 let context = format!("seed {seed}, step {step}");
-                let db = Db::open_in(data.clone(), log.clone(), options).unwrap();
+                let db = Db::open_in(data.clone(), log.clone(), options.clone()).unwrap();
                 let catalog = db.core.tree(CATALOG);
                 let quota_of = |root| catalog.get(&quota_key(root)).unwrap().0;
                 if rng.below(3) == 0 {
@@ -1793,18 +1970,18 @@ mod tests {
                     disk.fail_write_after(0);
                     disk.fail_sync_after(0);
                 }
-                let crashed = (data.crash(&mut rng), log.crash(&mut rng));
+                let crashed = data.crash_both(&log, &mut rng);
                 drop(db);
                 (data, log) = crashed;
                 cut += u32::from(result.is_err());
 
-                let db = Db::open_in(data.snapshot(), log.snapshot(), options).unwrap();
+                let db = Db::open_in(data.snapshot(), log.snapshot(), options.clone()).unwrap();
                 let mut found = BTreeMap::new();
                 let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
                 let mut names = Vec::new();
                 let visit = |name: &[u8], entry| match entry {
                     Entry::Name(root) => names.push((name[0], root)),
-                    Entry::Quota(root, _) => _ = quotas.insert(root),
+                    Entry::Quota(root) => _ = quotas.insert(root),
                     _ => {}
                 };
                 db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
@@ -1834,7 +2011,7 @@ mod tests {
         catalog.put_new_tree_after(b"a", 512..1024).unwrap();
         let a = db.namespace(b"a").unwrap().unwrap();
         assert_eq!((a.live.root, a.quota().unwrap()), (2, None));
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 
     /// Others take and free pages, so the root can change between the attempts.
@@ -1885,12 +2062,12 @@ mod tests {
         assert!(matches!(a.set_quota(Some(20)), Err(Error::Corrupt { .. })));
         // It changes no pages, so the count is not read.
         a.put(b"small", b"value").unwrap();
-        assert_eq!(why(db.verify()), "bad quota");
+        assert_eq!(why(db.verify_shared()), "bad quota");
         a.set_quota(None).unwrap();
         a.set_quota(Some(10)).unwrap();
         a.delete(b"k").unwrap();
         assert_eq!(a.quota().unwrap().unwrap().used, 1);
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 
     #[test]
