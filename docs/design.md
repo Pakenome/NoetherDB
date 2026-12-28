@@ -125,7 +125,9 @@ There is no global tree lock. Three shared points remain: the cache table, which
 - **Decision:** the client receives "ok" only after the record is durable. Writes that arrive during an `fsync` join the next batch together. Only one batch is written at a time, with no artificial wait to fill it.
 - **Reason:** it shares the cost of `fsync` between clients without adding delay under low load.
 - **WAL write or `fsync` failure:** the database stops accepting operations and requires a restart. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
-- **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. If only the connection dropped, it can also still be made later. So repeating an identical `put` or `delete` is safe only if the key does not change again while the first one can still arrive, not even by the same client: a late one undoes a newer change, even a confirmed one. The client does not know when that ends.
+- **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. The same goes for a client that gives up waiting.
+  - **It can still be made later,** unless the database stopped. A busy server is enough for that, with nothing wrong in the network. So repeating an identical `put` or `delete` is safe only if the key does not change again while the first one can still be made, not even by the same client: a late one undoes a newer change, even a confirmed one, without any warning.
+  - **There is no known limit** for how long that takes. Closing the connection does not cancel what the server already accepted, and reading the key first does not help, because the write can still be made after the read. A program that cannot accept this should use a new key for each change, and never reuse it.
 
 ### D8. Recovery that does not hide corruption
 

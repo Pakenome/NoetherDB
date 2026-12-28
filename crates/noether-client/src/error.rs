@@ -32,8 +32,9 @@ pub enum Error {
     /// The write may or may not have been made, or may still be made. The reason is inside.
     ///
     /// Repeating the same write is safe only if the key does not change again while the first
-    /// one can still arrive, and the client does not know when that ends. A late one undoes a
-    /// newer change, even a confirmed one.
+    /// one can still be made. A late one undoes a newer change, even a confirmed one, without
+    /// any warning. A busy server is enough for that, and there is no known limit for how
+    /// long it takes. Neither closing the connection nor reading the key first avoids it.
     UnknownOutcome(Box<Error>),
 }
 

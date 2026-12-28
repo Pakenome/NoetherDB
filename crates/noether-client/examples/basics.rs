@@ -126,8 +126,10 @@ pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Re
 /// If the answer does not come, the write may have been made, or not, or may still be made.
 /// The client never repeats it, because only the application knows whether that is right.
 /// Making the same change twice is the same as making it once, but **only if the key does
-/// not change again while the first one can still arrive**. If it does, the late one undoes
-/// the newer change, even a confirmed one, and the client does not know when that ends.
+/// not change again while the first one can still be made**. If it does, the late one undoes
+/// the newer change, even a confirmed one, without any warning. A busy server is enough for
+/// that, and there is no known limit for how long it takes. Neither connecting again nor
+/// reading the key first avoids it.
 ///
 /// This example does change them again: it writes keys and then removes them. So after a
 /// write in doubt, a key can come back even though its removal was confirmed. Here that does

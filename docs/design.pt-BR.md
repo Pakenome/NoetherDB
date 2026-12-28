@@ -125,7 +125,9 @@ Não há lock global da árvore. Restam três pontos compartilhados: a tabela do
 - **Decisão:** o cliente recebe "ok" somente depois que o registro está durável. As escritas que chegam durante um `fsync` entram juntas no próximo lote. Há um só lote em gravação por vez, sem espera artificial para enchê-lo.
 - **Motivo:** divide o custo do `fsync` entre clientes sem somar atraso quando a carga é baixa.
 - **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações e exige reinício. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
-- **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. Se só a conexão caiu, ela também ainda pode ser feita mais tarde. Então repetir um `put` ou `delete` idêntico só é seguro se a chave não mudar de novo enquanto a primeira escrita ainda puder chegar, nem pelo mesmo cliente: uma que chega atrasada desfaz uma mudança mais nova, mesmo confirmada. O cliente não sabe quando isso acaba.
+- **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. O mesmo vale para um cliente que desiste de esperar.
+  - **Ela ainda pode ser feita mais tarde,** a não ser que o banco tenha parado. Basta o servidor estar ocupado, sem nada errado na rede. Então repetir um `put` ou `delete` idêntico só é seguro se a chave não mudar de novo enquanto a primeira escrita ainda puder ser feita, nem pelo mesmo cliente: uma escrita atrasada desfaz uma mudança mais nova, mesmo confirmada, sem nenhum aviso.
+  - **Não há um limite conhecido** para essa demora. Fechar a conexão não cancela o que o servidor já aceitou, e ler a chave antes não resolve, porque a escrita ainda pode ser feita depois da leitura. Um programa que não pode aceitar isso deve usar uma chave nova para cada mudança e nunca reutilizá-la.
 
 ### D8. Recuperação que não esconde corrupção
 
