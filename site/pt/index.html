@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'">
-<meta name="theme-color" content="#0b302a">
+<meta name="theme-color" content="#06110f">
+<meta name="color-scheme" content="dark">
 <title>NoetherDB</title>
 <meta name="description" content="Banco key-value ordenado em Rust, focado em latência p99 baixa e segurança desde o início.">
 <link rel="icon" href="../logo.svg">
@@ -19,64 +20,25 @@
   <a href="../" lang="en">English</a>
 </nav>
 <main>
-  <div class="story">
-    <div class="track">
-      <div class="stage">
-        <canvas role="img" aria-label="Uma árvore na frente de um disco. As folhas laranja são escritas esperando o disco, e ficam verdes quando ele confirma."></canvas>
-        <button class="pause" type="button" hidden data-pause="Pausar a animação" data-play="Continuar a animação">Pausar a animação</button>
-      </div>
-    </div>
-    <section class="scene"><div class="text">
+  <section class="hero">
+    <canvas role="img" aria-label="Uma árvore na frente de um disco. As folhas laranja são escritas esperando o disco, e ficam verdes quando ele confirma."></canvas>
+    <div class="text">
       <h1>Sem disco, sem ok.</h1>
-      <p>O NoetherDB é um banco key-value ordenado em Rust, feito para latência p99 baixa e segurança desde o início.</p>
+      <p>Um banco key-value ordenado em Rust, feito para latência p99 baixa e segurança desde o início.</p>
       <p class="warn">Em desenvolvimento, não usar em produção.</p>
-    </div></section>
-    <section class="scene"><div class="text">
-      <h2>Chega uma escrita.</h2>
-      <p>Ela já tem o seu lugar na ordem. Fica laranja porque ninguém recebeu um ok por ela ainda.</p>
-    </div></section>
-    <section class="scene"><div class="text">
-      <h2>O disco confirma.</h2>
-      <p>Só agora o <code>put</code> retorna. Uma ida ao disco pode confirmar várias escritas.</p>
-    </div></section>
-    <section class="scene"><div class="text">
-      <h2>A luz cai.</h2>
-      <p>O que não tinha ok pode se perder. O que ficou verde está no disco.</p>
-    </div></section>
-    <section class="scene"><div class="text">
-      <h2>Ele volta.</h2>
-      <p>O banco lê o log e recupera o que foi confirmado. Se percebe que esses dados foram danificados, ele se recusa a abrir em vez de esconder a perda.</p>
-    </div></section>
-    <section class="scene"><div class="text">
-      <h2>Sempre em ordem.</h2>
-      <p>Uma busca por intervalo percorre as chaves de uma ponta à outra, até o limite que você definir.</p>
-    </div></section>
-  </div>
-  <section class="works">
-    <h2 class="reveal">O que já funciona</h2>
-    <ul>
-      <li class="reveal"><code>get</code>, <code>put</code>, <code>delete</code> e buscas por intervalo, em namespaces separados.</li>
-      <li class="reveal">As leituras só devolvem dados que já estão duráveis.</li>
-      <li class="reveal">Com pouco espaço livre no disco, as escritas são recusadas e as leituras continuam.</li>
-      <li class="reveal">Nenhum <code>unsafe</code> no código do próprio projeto.</li>
-    </ul>
+      <p><a class="start" href="#try">Experimentar o storage</a></p>
+    </div>
+    <div class="play" hidden>
+      <p role="status" data-calm="Laranja espera o disco. Verde já está nele." data-dark="A luz caiu. O que não tinha ok cai." data-back="Voltou. Tudo o que era verde continua aqui.">Laranja espera o disco. Verde já está nele.</p>
+      <button class="cut" type="button">Cortar a energia</button>
+      <button class="pause" type="button" data-pause="Pausar" data-play="Continuar">Pausar</button>
+    </div>
   </section>
-  <section class="missing">
-    <h2 class="reveal">O que falta</h2>
+  <section class="try" id="try">
     <div>
-      <p class="reveal"><strong>O servidor</strong>Hoje ele só responde no próprio computador, com login e permissões por namespace, mas sem TLS.</p>
-      <p class="reveal"><strong>Queda de energia real</strong>Até agora, os testes só simulam as quedas.</p>
-      <p class="reveal"><strong>Números</strong>p99 baixo é o objetivo. Ainda não há medições publicadas, e o formato em disco pode mudar.</p>
-    </div>
-  </section>
-  <section class="try">
-    <div class="reveal">
       <h2>Experimente o storage</h2>
-      <p>Ele não está no crates.io, então adicione a partir do repositório.</p>
-      <p><a href="https://github.com/Pakenome/NoetherDB/blob/main/README.pt-BR.md#como-experimentar-o-storage">Ver o exemplo completo</a></p>
-    </div>
-    <div class="reveal">
-<pre tabindex="0">[dependencies]
+<pre tabindex="0"><i># Cargo.toml</i>
+[dependencies]
 noether-storage = { git = "https://github.com/Pakenome/NoetherDB" }</pre>
 <pre tabindex="0">let db = Db::open("my-data", Options::default())?;
 let users = db.create_namespace(b"users")?;
@@ -86,11 +48,23 @@ users.put(b"ana", b"1")?;
 
 <i>// Até 100 itens e 1 MiB, na ordem das chaves.</i>
 let page = users.range_scan(
-    Bound::Included(b"a"),
-    Bound::Unbounded,
-    100,
-    1 &lt;&lt; 20,
+    Bound::Included(b"a"), Bound::Unbounded, 100, 1 &lt;&lt; 20,
 )?;</pre>
+      <p><a href="https://github.com/Pakenome/NoetherDB/blob/main/README.pt-BR.md#como-experimentar-o-storage">Ver o exemplo completo</a></p>
+    </div>
+    <div class="state">
+      <h3>Já funciona</h3>
+      <ul>
+        <li>Leituras, escritas e buscas por intervalo, em namespaces separados.</li>
+        <li>Um servidor local, com login e permissões.</li>
+        <li>Recusa abrir em vez de esconder um dano que encontra.</li>
+      </ul>
+      <h3 class="wait">Ainda não</h3>
+      <ul>
+        <li>TLS. O servidor só responde no próprio computador.</li>
+        <li>Medições publicadas. O p99 baixo é o objetivo.</li>
+        <li>Testes com queda de energia real, ou um formato em disco fixo.</li>
+      </ul>
     </div>
   </section>
 </main>
