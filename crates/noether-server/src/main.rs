@@ -11,6 +11,7 @@ mod admin;
 
 use std::fs::{self, File};
 use std::io::Read;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -19,12 +20,15 @@ use std::{env, io};
 use noether_server::protocol::MAX_PASSWORD;
 use noether_server::{
     Rights, Server, Settings, UserError, create_namespace, create_user, describe_namespaces, grant,
-    list_changes, list_users, remove_namespace, remove_user, revoke, set_password, set_quota,
+    list_changes, list_namespaces, list_users, remove_namespace, remove_user, revoke, set_password,
+    set_quota,
 };
-use noether_storage::{Db, Error, Options};
+use noether_storage::{Db, Error, MAX_SCAN, Options};
 use zeroize::Zeroizing;
 
 const DEFAULT_PORT: u16 = 18820;
+/// Exit code of `verify` when the pages are right, but the end of the log was cut.
+const CUT_LOG: u8 = 2;
 
 const HELP: &str = "\
 NoetherDB server. It only accepts connections from this computer.
@@ -73,7 +77,16 @@ revoke                  takes that away
 list-users              shows every user and what each one can do
 list-namespaces         shows the name of every namespace, and the quota of the ones that
                         have one, with the pages in use
-list-changes            shows every change of users and access, from the oldest";
+list-changes            shows every change of users and access, from the oldest
+
+verify                  checks every page of a database, such as a copy, and shows its
+                        namespaces and how many keys each one has. It never creates a
+                        database, but opening one recovers its log, which changes the
+                        files. It cannot tell whether a copy is recent. The exit code
+                        is 0 if all is right, 2 if the end of the log was incomplete
+                        and was cut, and 1 for anything else";
+
+const NO_DATABASE: &str = "there is no database in this directory, or part of it is missing";
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -91,6 +104,7 @@ enum Command {
     ListUsers(PathBuf),
     ListNamespaces(PathBuf),
     ListChanges(PathBuf),
+    Verify(PathBuf),
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,6 +161,7 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    let mut success = ExitCode::SUCCESS;
     let result = parse(env::args().skip(1)).and_then(|command| match command {
         Command::Start(arguments) => start(arguments),
         Command::CreateUser(new) => {
@@ -195,9 +210,15 @@ fn main() -> ExitCode {
             list(&dir, |db| Ok(admin::namespaces(&describe_namespaces(db)?)))
         }
         Command::ListChanges(dir) => list(&dir, |db| Ok(admin::changes(&list_changes(db)?))),
+        Command::Verify(dir) => {
+            if verify(&dir)? {
+                success = ExitCode::from(CUT_LOG);
+            }
+            Ok(())
+        }
     });
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => success,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -227,6 +248,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Command, Failure> {
         Some("list-users") => parse_dir(args).map(Command::ListUsers),
         Some("list-namespaces") => parse_dir(args).map(Command::ListNamespaces),
         Some("list-changes") => parse_dir(args).map(Command::ListChanges),
+        Some("verify") => parse_dir(args).map(Command::Verify),
         // Not repeated, as in `value`.
         Some(_) => Err("unknown command; see --help".into()),
     }
@@ -440,13 +462,18 @@ fn open(dir: &Path) -> Result<Db, Failure> {
 /// Opens a database for a command that makes no sense in a new one, which would be
 /// created by mistake.
 fn open_existing(dir: &Path) -> Result<Db, Failure> {
+    match is_there(dir) {
+        true => open(dir),
+        false => Err(NO_DATABASE.into()),
+    }
+}
+
+/// Whether the files of a database are there. It only looks.
+fn is_there(dir: &Path) -> bool {
     // An interrupted creation can leave an empty control file.
     let control = fs::metadata(dir.join("control"));
     let started = control.is_ok_and(|file| file.is_file() && file.len() > 0);
-    if !started || !dir.join("data").is_file() || !dir.join("wal").is_dir() {
-        return Err("there is no database in this directory, or part of it is missing".into());
-    }
-    open(dir)
+    started && dir.join("data").is_file() && dir.join("wal").is_dir()
 }
 
 /// Closes the database whether `run` works or not, so that the next opening is fast.
@@ -495,6 +522,56 @@ fn change_access(
 fn list(dir: &Path, text: fn(&Db) -> Result<String, UserError>) -> Result<(), Failure> {
     print!("{}", with(open_existing(dir)?, text)?);
     Ok(())
+}
+
+/// Checks a whole database. Returns whether the end of the log was cut.
+fn verify(dir: &Path) -> Result<bool, Failure> {
+    // With an unusable control file and nothing in the log, the storage takes the
+    // directory for one where the creation of a database was interrupted, and would start
+    // it again.
+    if !is_there(dir) || !has_log(dir) {
+        return Err(NO_DATABASE.into());
+    }
+    println!("opening it recovers the log, if needed, and changes the files");
+    let mut db = open(dir)?;
+    // After an error, the database is not closed as if it were right: the log stays.
+    let report = db.verify()?;
+    let mut keys = Vec::new();
+    for name in list_namespaces(&db)? {
+        let count = count_keys(&db, &name)?;
+        keys.push((name, count));
+    }
+    // They have records of their own, with versions that the storage does not know.
+    let (users, changes) = (list_users(&db)?.len(), list_changes(&db)?.len());
+    let cut = db.discarded().map(|cut| cut.bytes);
+    db.close()?;
+    print!("{}", admin::verified(&report, &keys, users, changes, cut));
+    Ok(cut.is_some())
+}
+
+/// Whether there is anything in the log. It only looks.
+fn has_log(dir: &Path) -> bool {
+    let entries = fs::read_dir(dir.join("wal")).into_iter().flatten();
+    entries.flatten().any(|entry| {
+        let is_log = entry.path().extension().is_some_and(|end| end == "wal");
+        is_log && entry.metadata().is_ok_and(|file| file.len() > 0)
+    })
+}
+
+fn count_keys(db: &Db, name: &[u8]) -> Result<u64, Failure> {
+    let namespace = db.namespace(name)?.ok_or(Error::NamespaceRemoved)?;
+    let (mut count, mut last) = (0, None);
+    loop {
+        let start = last
+            .as_ref()
+            .map_or(Bound::Unbounded, |key: &Vec<u8>| Bound::Excluded(&key[..]));
+        let scan = namespace.range_scan(start, Bound::Unbounded, MAX_SCAN, 1 << 20)?;
+        count += scan.items.len() as u64;
+        match scan.items.into_iter().next_back() {
+            Some((key, _)) if scan.more => last = Some(key),
+            _ => return Ok(count),
+        }
+    }
 }
 
 fn password_from_terminal() -> Result<Zeroizing<String>, Failure> {
@@ -682,6 +759,8 @@ mod tests {
             "list-users",
             "list-users --dir x --user ana",
             "list-changes --dir x extra",
+            "verify",
+            "verify --dir x --user ana",
             "list-namespaces",
             "list-namespaces --dir x --namespace app",
             "set-password --dir x",

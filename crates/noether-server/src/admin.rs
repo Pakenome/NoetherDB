@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use noether_server::{Action, Change, NamespaceInfo, Rights, UserInfo};
-use noether_storage::PAGE_SIZE;
+use noether_storage::{PAGE_SIZE, Report};
 
 const DAY: u64 = 24 * 60 * 60;
 const OUTDATED: &str = "the stored password is not from the last change of it; use set-password";
@@ -107,6 +107,67 @@ pub(crate) fn changes(changes: &[Change]) -> String {
         };
         line(&mut text, format_args!("{} {by}: {what}", utc(change.when)));
     }
+    text
+}
+
+/// What `verify` found in a database without damage. `keys` has the name of each namespace,
+/// and `cut` how many bytes the log lost.
+pub(crate) fn verified(
+    report: &Report,
+    keys: &[(Vec<u8>, u64)],
+    users: usize,
+    changes: usize,
+    cut: Option<u64>,
+) -> String {
+    let mut text = String::new();
+    for (namespace, keys) in keys {
+        line(
+            &mut text,
+            format_args!("namespace {}: keys: {keys}", name(namespace)),
+        );
+    }
+    if keys.is_empty() {
+        line(&mut text, format_args!("no namespace yet"));
+    }
+    line(
+        &mut text,
+        format_args!("users: {users}; changes of users and access: {changes}"),
+    );
+    let size = PAGE_SIZE >> 10;
+    line(
+        &mut text,
+        format_args!("pages of {size} KiB in use: {}", report.pages),
+    );
+    if report.leaked > 0 {
+        line(
+            &mut text,
+            format_args!("pages that nothing uses: {}", report.leaked),
+        );
+    }
+    if report.orphan_quotas > 0 {
+        line(
+            &mut text,
+            format_args!("quotas without a namespace: {}", report.orphan_quotas),
+        );
+    }
+    if report.leaked > 0 || report.orphan_quotas > 0 {
+        text += "warning: these only waste space, but can also mean that damage lost the name \
+                 of a namespace: see if one is missing above\n";
+    }
+    match cut {
+        None => text += "every page in use is right\n",
+        Some(bytes) => line(
+            &mut text,
+            format_args!(
+                "warning: every page in use is right, but the end of the log was incomplete, \
+                 and {bytes} bytes were cut. After a crash, that is a write that was never \
+                 confirmed. It can also be damage to the last confirmed one. It is cut now, \
+                 so another verify will not show it"
+            ),
+        ),
+    }
+    text += "this does not tell whether a copy is recent, nor whether it is of the right \
+             database\n";
     text
 }
 

@@ -1,0 +1,415 @@
+//! The command that checks a database.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::*;
+use noether_server::protocol::{Request, Response};
+use noether_server::{create_namespace, create_user, grant, set_quota};
+use noether_storage::{Db, PAGE_SIZE};
+
+const NO_DATABASE: &str = "there is no database in this directory";
+
+/// Its exit code, and all that it wrote.
+fn verify(dir: &Path) -> (i32, String) {
+    let output = program(&["verify"], dir).output().unwrap();
+    let shown = text(&output);
+    assert!(!shown.contains("panicked"), "{shown}");
+    // Keys and values are of the users.
+    assert!(!shown.contains("private"), "{shown}");
+    (output.status.code().unwrap(), shown)
+}
+
+/// Every file and directory, with the contents. The locks cannot be read while they are
+/// taken, and have nothing.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+            all.insert(path, None);
+        } else {
+            let is_lock = path.file_name().unwrap() == "lock";
+            let contents = (!is_lock).then(|| fs::read(&path).unwrap());
+            all.insert(path, contents);
+        }
+    }
+    all
+}
+
+/// Copies what the documentation says: everything but the locks.
+fn copy(from: &Path) -> Folder {
+    let to = Folder::new();
+    for dir in [to.0.clone(), to.0.join("wal")] {
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        set_mode(&dir, 0o700);
+    }
+    for (path, contents) in files(from) {
+        if let Some(contents) = contents {
+            let path = to.0.join(path.strip_prefix(from).unwrap());
+            fs::write(path, contents).unwrap();
+        }
+    }
+    to
+}
+
+/// `app` has 1200 keys, some with pages of their own, and `two` has a quota and 3 keys.
+fn fill(db: &Db) {
+    create_user(db, USER, PASSWORD).unwrap();
+    for name in [&b"app"[..], b"two", b"empty"] {
+        create_namespace(db, name).unwrap();
+    }
+    grant(db, USER, b"app", BOTH).unwrap();
+    set_quota(db, b"two", Some(20)).unwrap();
+    let (app, two) = (db.namespace(b"app"), db.namespace(b"two"));
+    let (app, two) = (app.unwrap().unwrap(), two.unwrap().unwrap());
+    let mut last = None;
+    for n in 0..1200 {
+        let len = if n % 100 == 0 { 9000 } else { 20 };
+        let value = "private".repeat(len / 7);
+        let key = format!("private-{n:04}");
+        last = Some(app.start_put(key.as_bytes(), value.as_bytes()).unwrap());
+    }
+    last.unwrap().wait().unwrap();
+    for key in [b"private-a", b"private-b", b"private-c"] {
+        two.put(key, b"private").unwrap();
+    }
+}
+
+fn closed() -> Folder {
+    let folder = Folder::new();
+    let db = folder.open();
+    fill(&db);
+    db.close().unwrap();
+    folder
+}
+
+/// As a crash leaves it: everything is still in the log.
+fn crashed() -> Folder {
+    let folder = Folder::new();
+    let db = folder.open();
+    fill(&db);
+    drop(db);
+    folder
+}
+
+fn last_segment(dir: &Path) -> PathBuf {
+    let all = files(&dir.join("wal")).into_iter();
+    let mut logs = all.filter(|(_, contents)| contents.as_ref().is_some_and(|c| !c.is_empty()));
+    logs.next_back().unwrap().0
+}
+
+const CONTENTS: &str = "\
+namespace \"app\": keys: 1200
+namespace \"empty\": keys: 0
+namespace \"two\": keys: 3
+users: 1; changes of users and access: 3
+";
+
+#[test]
+fn a_right_database_and_its_copy_are_accepted() {
+    let folder = closed();
+    let copied = copy(&folder.0);
+    for dir in [&folder.0, &copied.0, &copied.0] {
+        let (code, shown) = verify(dir);
+        assert_eq!(code, 0, "{shown}");
+        assert!(shown.contains(CONTENTS), "{shown}");
+        assert!(shown.contains("every page in use is right\n"), "{shown}");
+        for note in ["changes the files", "whether a copy is recent"] {
+            assert!(shown.contains(note), "{shown}");
+        }
+        assert!(!shown.contains("were cut") && !shown.contains("nothing uses"));
+    }
+    // It is closed again, so nothing is left for the next opening to do.
+    let control = fs::read(copied.0.join("control")).unwrap();
+    let slots = [0, PAGE_SIZE].map(|start| &control[start..start + 48]);
+    let newest = slots
+        .iter()
+        .max_by_key(|slot| slot[32..40].iter().rev().collect::<Vec<_>>());
+    assert_eq!(newest.unwrap()[40], 1);
+    let db = copied.open();
+    assert!(db.discarded().is_none());
+    let app = db.namespace(b"app").unwrap().unwrap();
+    assert!(app.get(b"private-1199").unwrap().is_some());
+}
+
+#[test]
+fn a_directory_without_a_database_stays_as_it_is() {
+    let folder = Folder::new();
+    let (code, shown) = verify(&folder.0);
+    assert!(code == 1 && shown.contains(NO_DATABASE), "{shown}");
+    assert!(!folder.0.exists(), "it was created");
+
+    let parts = |parts: &[&str]| {
+        let folder = Folder::new();
+        let all = closed();
+        fs::create_dir(&folder.0).unwrap();
+        #[cfg(unix)]
+        set_mode(&folder.0, 0o700);
+        for part in parts {
+            match *part {
+                "wal" => {
+                    let copied = copy(&all.0);
+                    fs::rename(copied.0.join("wal"), folder.0.join("wal")).unwrap();
+                }
+                "empty wal" => fs::create_dir(folder.0.join("wal")).unwrap(),
+                "empty log" => fs::write(folder.0.join("wal/00.wal"), b"").unwrap(),
+                "empty control" => fs::write(folder.0.join("control"), b"").unwrap(),
+                "empty data" => fs::write(folder.0.join("data"), b"").unwrap(),
+                "other control" => fs::write(folder.0.join("control"), [7; 5000]).unwrap(),
+                "other file" => fs::write(folder.0.join("notes"), b"x").unwrap(),
+                part => drop(fs::copy(all.0.join(part), folder.0.join(part)).unwrap()),
+            }
+        }
+        folder
+    };
+    for all in [
+        &[][..],
+        &["other file"],
+        // Copies that were interrupted, or that forgot something.
+        &["data", "wal"],
+        &["control", "data"],
+        &["control", "wal"],
+        &["control", "data", "empty wal"],
+        &["control", "data", "empty wal", "empty log"],
+        &["empty control", "data", "wal"],
+        // These would be taken for a creation that was interrupted, and start over.
+        &["other control", "empty data", "empty wal"],
+        &["other control", "empty data", "empty wal", "empty log"],
+    ] {
+        let folder = parts(all);
+        let before = files(&folder.0);
+        let (code, shown) = verify(&folder.0);
+        assert!(code == 1 && shown.contains(NO_DATABASE), "{all:?}: {shown}");
+        assert!(!shown.contains("changes the files"), "{all:?}: {shown}");
+        assert!(files(&folder.0) == before, "{all:?} was changed");
+    }
+    // Neither does a file.
+    let file = parts(&["other file"]);
+    assert_eq!(verify(&file.0.join("notes")).0, 1);
+    assert_eq!(files(&file.0).len(), 1);
+}
+
+/// An empty database is one too.
+#[test]
+fn a_database_without_users_or_namespaces_is_accepted() {
+    let folder = Folder::new();
+    let db = folder.open();
+    create_namespace(&db, b"app").unwrap();
+    noether_server::remove_namespace(&db, b"app").unwrap();
+    db.close().unwrap();
+    let (code, shown) = verify(&folder.0);
+    assert!(
+        code == 0 && shown.contains("no namespace yet\nusers: 0;"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn what_a_crash_left_is_recovered() {
+    let folder = crashed();
+    let copied = copy(&folder.0);
+    for dir in [&folder.0, &copied.0] {
+        let (code, shown) = verify(dir);
+        assert!(code == 0 && shown.contains(CONTENTS), "{shown}");
+    }
+}
+
+#[test]
+fn a_program_that_was_killed_leaves_a_right_database() {
+    let folder = closed();
+    let (mut child, address) = run_program(&["--port", "0"], &folder.0).unwrap();
+    let mut client = connect_to(&address);
+    client.log_in();
+    for n in 0..50 {
+        let key = format!("private-new-{n}");
+        let put = Request::Put {
+            namespace: b"app",
+            key: key.as_bytes(),
+            value: b"private",
+        };
+        client.ask(put, Response::Done);
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let (code, shown) = verify(&folder.0);
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("\"app\": keys: 1250\n"), "{shown}");
+}
+
+#[test]
+fn an_incomplete_end_of_the_log_has_its_own_code() {
+    let folder = crashed();
+    let log = last_segment(&folder.0);
+    let bytes = fs::read(&log).unwrap();
+    // The last write is lost.
+    fs::write(&log, &bytes[..bytes.len() - PAGE_SIZE / 2]).unwrap();
+    let (code, shown) = verify(&folder.0);
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("bytes were cut"), "{shown}");
+    assert!(
+        shown.contains("damage to the last confirmed one"),
+        "{shown}"
+    );
+    assert!(shown.contains("\"two\": keys: 2\n"), "{shown}");
+    assert!(!shown.contains("is right\n"), "{shown}");
+    // As it said, only once.
+    assert_eq!(verify(&folder.0).0, 0);
+
+    // In a database that was closed, that is never what a crash left.
+    let folder = closed();
+    let log = last_segment(&folder.0);
+    let bytes = fs::read(&log).unwrap();
+    fs::write(&log, &bytes[..bytes.len() - PAGE_SIZE / 2]).unwrap();
+    let (code, shown) = verify(&folder.0);
+    assert!(code == 1 && shown.contains("data corrupted"), "{shown}");
+}
+
+/// Damage in any page in use, also where no other command looks.
+#[test]
+fn damage_is_found_and_nothing_else_is_said() {
+    let folder = closed();
+    let data = fs::read(folder.0.join("data")).unwrap();
+    let pages = data.len() / PAGE_SIZE;
+    let used = |page: &usize| {
+        data[page * PAGE_SIZE..][..PAGE_SIZE]
+            .iter()
+            .any(|b| *b != 0)
+    };
+    let mut found = 0;
+    // Nothing else reads the first ones, which say which pages are in use.
+    let others = (3..pages).filter(used).step_by(7);
+    for page in (0..3).chain(others) {
+        let copied = copy(&folder.0);
+        let mut bytes = data.clone();
+        bytes[page * PAGE_SIZE + 2000] ^= 1;
+        fs::write(copied.0.join("data"), &bytes).unwrap();
+        let (code, shown) = verify(&copied.0);
+        // A page that was used once and is free now can have anything.
+        if code == 0 && page >= 3 {
+            continue;
+        }
+        found += 1;
+        assert!(
+            code == 1 && shown.contains("data corrupted at page"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("is right") && !shown.contains("keys:"),
+            "{shown}"
+        );
+        // Seeing it does not hide it.
+        assert_eq!(verify(&copied.0).0, 1);
+    }
+    assert!(found > 3);
+    // A copy that ended early.
+    let copied = copy(&folder.0);
+    fs::write(copied.0.join("data"), &data[..data.len() / 2]).unwrap();
+    let (code, shown) = verify(&copied.0);
+    assert_eq!(code, 1, "{shown}");
+}
+
+/// Files of two moments do not go together. Not all of these mixtures can be noticed: the
+/// older data file with the rest from a database that was closed later is accepted, without
+/// what is newer. The documentation says so.
+#[test]
+fn an_older_control_file_or_log_is_refused() {
+    let folder = closed();
+    let old = copy(&folder.0);
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for n in 0..500_u32 {
+        app.put(&n.to_be_bytes(), &[7; 500]).unwrap();
+    }
+    drop(app);
+    db.close().unwrap();
+    for part in ["control", "wal"] {
+        let mixed = copy(&folder.0);
+        if part == "wal" {
+            fs::remove_dir_all(mixed.0.join("wal")).unwrap();
+            fs::rename(copy(&old.0).0.join("wal"), mixed.0.join("wal")).unwrap();
+        } else {
+            fs::copy(old.0.join(part), mixed.0.join(part)).unwrap();
+        }
+        let (code, shown) = verify(&mixed.0);
+        assert_eq!(code, 1, "{part}: {shown}");
+    }
+}
+
+#[test]
+fn a_database_in_use_is_refused() {
+    let folder = Folder::new();
+    let db = folder.open();
+    fill(&db);
+    let before = files(&folder.0);
+    let (code, shown) = verify(&folder.0);
+    assert!(
+        code == 1 && shown.contains("another program is using"),
+        "{shown}"
+    );
+    assert!(files(&folder.0) == before);
+    db.close().unwrap();
+    assert_eq!(verify(&folder.0).0, 0);
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+        })
+    })
+}
+
+#[test]
+fn a_newer_version_is_refused_and_stays_the_same() {
+    let folder = closed();
+    let control = folder.0.join("control");
+    let mut bytes = fs::read(&control).unwrap();
+    for start in [0, PAGE_SIZE] {
+        let copy = &mut bytes[start..start + 48];
+        copy[6] += 1;
+        let crc = crc32(&copy[..44]);
+        copy[44..].copy_from_slice(&crc.to_le_bytes());
+    }
+    fs::write(&control, &bytes).unwrap();
+    let before = files(&folder.0);
+    let (code, shown) = verify(&folder.0);
+    assert!(
+        code == 1 && shown.contains("unsupported data format version"),
+        "{shown}"
+    );
+    assert!(files(&folder.0) == before);
+
+    // Only the server knows the versions of its records.
+    let folder = closed();
+    let db = folder.open();
+    let changes = db.namespace(b"\0access").unwrap().unwrap();
+    let all = changes.range_scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 1, 9);
+    let (key, mut value) = all.unwrap().items.remove(0);
+    value[0] = 99;
+    changes.put(&key, &value).unwrap();
+    drop(changes);
+    db.close().unwrap();
+    let (code, shown) = verify(&folder.0);
+    assert!(code == 1 && !shown.contains("is right"), "{shown}");
+}
+
+/// The interrupted removal of a namespace is not damage.
+#[test]
+fn pages_that_are_still_being_freed_are_not_damage() {
+    let folder = closed();
+    let db = folder.open();
+    noether_server::remove_namespace(&db, b"app").unwrap();
+    drop(db);
+    let (code, shown) = verify(&folder.0);
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        !shown.contains("\"app\"") && !shown.contains("nothing uses"),
+        "{shown}"
+    );
+}
