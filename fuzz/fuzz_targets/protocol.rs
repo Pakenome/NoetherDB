@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use noether_server::protocol::{LEN, MAX_FRAME, Request, Response, frame_len};
+use noether_protocol::{LEN, MAX_FRAME, Request, Response, frame_len};
 
 fuzz_target!(|bytes: &[u8]| {
     let mut out = Vec::new();

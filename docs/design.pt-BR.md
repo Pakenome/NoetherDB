@@ -227,7 +227,7 @@ Obrigatório antes de aceitar conexões de fora:
 - **Decisão:** cada frame traz tamanho, versão, operação, identificador da requisição e, nas operações de dados, o namespace.
 - O tamanho do frame é validado antes de reservar memória para ele. Os tamanhos de chave e valor são validados dentro do frame, antes de qualquer cópia.
 - Namespace inexistente e namespace sem permissão devolvem o mesmo erro.
-- **Uma única codificação válida por mensagem.** Bytes a mais, tamanho errado ou valor desconhecido são erros, então dois programas não conseguem ler os mesmos bytes de formas diferentes. O layout exato está em `crates/noether-server/src/protocol.rs`.
+- **Uma única codificação válida por mensagem.** Bytes a mais, tamanho errado ou valor desconhecido são erros, então dois programas não conseguem ler os mesmos bytes de formas diferentes. O layout exato está em `crates/noether-protocol/src/lib.rs`.
 - O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
 - **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.

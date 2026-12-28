@@ -227,7 +227,7 @@ Required before accepting connections from outside:
 - **Decision:** each frame carries its length, version, operation, request identifier and, for data operations, the namespace.
 - The frame length is validated before memory is reserved for it. Key and value lengths are validated inside the frame, before any copy.
 - A nonexistent namespace and a namespace without permission return the same error.
-- **One valid encoding per message.** Extra bytes, a wrong length, or an unknown value are errors, so two programs cannot read the same bytes differently. The exact layout is in `crates/noether-server/src/protocol.rs`.
+- **One valid encoding per message.** Extra bytes, a wrong length, or an unknown value are errors, so two programs cannot read the same bytes differently. The exact layout is in `crates/noether-protocol/src/lib.rs`.
 - The length and the version are always in the same place, so any version can refuse another one.
 - **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.

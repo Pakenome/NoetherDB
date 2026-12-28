@@ -170,8 +170,13 @@ fn every_public_type_was_looked_at() {
         "UserInfo",
     ];
     let mut found = BTreeSet::new();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(source).unwrap() {
+    let server = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The server shows the messages as its own.
+    let sources = [server.join("src"), server.join("../noether-protocol/src")];
+    for entry in sources
+        .iter()
+        .flat_map(|source| fs::read_dir(source).unwrap())
+    {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|extension| extension != "rs") {
             continue;

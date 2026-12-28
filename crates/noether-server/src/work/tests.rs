@@ -15,9 +15,10 @@ use tokio::task::JoinSet;
 use super::*;
 use crate::Settings;
 use crate::access::{Access, Rights};
+use crate::connection::MAX_VALUE_ANSWER;
 use crate::connection::{Shared, serve};
 use crate::login::Logins;
-use crate::protocol::{LEN, MAX_FRAME, MAX_VALUE_ANSWER, frame_len};
+use crate::protocol::{LEN, MAX_FRAME, MAX_VALUE, frame_len};
 use crate::users::Users;
 
 mod share;
@@ -804,4 +805,12 @@ fn a_user_who_is_gone_is_closed_without_waiting() {
     for id in 1..=WRITES {
         assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
     }
+}
+
+#[test]
+fn the_largest_answer_with_a_value_has_the_expected_size() {
+    let mut frame = Vec::new();
+    let value = vec![0; MAX_VALUE];
+    Response::Value(&value).encode(1, &mut frame).unwrap();
+    assert_eq!(frame.len(), MAX_VALUE_ANSWER);
 }
