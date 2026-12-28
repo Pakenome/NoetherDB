@@ -387,7 +387,7 @@ Os testes abrem uma cópia de cada exemplo e comparam o conteúdo. Um leitor sep
 
 Limites:
 
-- **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não leem as senhas guardadas, e o `set-password` substitui até uma mais nova, e um programa que usa o storage direto não lê nenhum dos dois.
+- **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não recusam um usuário por causa da versão da senha guardada, e um programa que usa o storage direto não lê nenhum dos dois. Se só essa versão for mais nova, o `set-password` substitui a senha por uma no próprio formato.
 - **Versões antigas de desenvolvimento:** as de antes da checagem de versões posteriores recusam um arquivo `control` mais novo, mas podem confundir um lote mais novo no meio do log com uma escrita interrompida, e cortá-lo. Por isso, a regra 2 não depende só da versão do log. Versões de antes das permissões ou das cotas as ignoram (D2, D13).
 - **Bancos antigos:** os de antes das marcas atuais dos arquivos, `NTRCTL` e `NTRWAL`, não abrem. Os que têm essas marcas, mas são de antes dos exemplos, usam os mesmos números de versão, mas nenhum exemplo os cobre.
 - **Exemplos:** eles são pequenos e não têm todos os casos. Por exemplo, nenhum tem um arquivo de dados grande o bastante para uma segunda página de bitmap.

@@ -387,7 +387,7 @@ The tests open a copy of each example and compare its contents. A separate reade
 
 Limits:
 
-- **Records of the server:** the storage opens before the server reads them, so its files can change, as in any opening, before the refusal. The users, accesses and changes stay the same. Only who reads a record refuses it: `--no-login` ignores users and accesses, the local commands do not read the stored passwords, and `set-password` replaces even a newer one, and a program that uses the storage directly reads neither.
+- **Records of the server:** the storage opens before the server reads them, so its files can change, as in any opening, before the refusal. The users, accesses and changes stay the same. Only who reads a record refuses it: `--no-login` ignores users and accesses, the local commands do not refuse a user because of the version of the stored password, and a program that uses the storage directly reads neither. If only that version is newer, `set-password` replaces the password with one in its own format.
 - **Older development versions:** the ones from before the check of later versions refuse a newer `control` file, but can take a newer batch in the middle of the log for an interrupted write, and cut it. This is why rule 2 does not depend on the version of the log alone. Versions from before permissions or quotas ignore them (D2, D13).
 - **Older databases:** the ones from before the current markers of the files, `NTRCTL` and `NTRWAL`, do not open. The ones with these markers but from before the examples use the same version numbers, but no example covers them.
 - **Examples:** they are small and do not have every case. For instance, none has a data file large enough for a second bitmap page.
