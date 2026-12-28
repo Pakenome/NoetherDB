@@ -365,6 +365,7 @@ impl<D: Dir> Db<D> {
         check_tag(&file, &state)?;
         let was_clean = state.clean;
         if !was_clean {
+            check_versions(&wal, Lsn(state.redo))?;
             check_log_covers(&file, end)?;
         }
         state.start(&control_file)?;
@@ -1260,6 +1261,16 @@ fn check_log_covers(file: &impl LogFile, end: Lsn) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuses records of a later version before anything is changed because of the ones
+/// that come before them.
+fn check_versions<D: Dir>(wal: &Wal<D>, redo: Lsn) -> Result<()> {
+    let checked = wal.replay(redo, |_, bytes| match record::is_known(bytes) {
+        true => Ok(()),
+        false => Err(noether_wal::Error::UnsupportedVersion),
+    });
+    checked.map_err(from_log)
 }
 
 /// Applies the log from `redo` on.
