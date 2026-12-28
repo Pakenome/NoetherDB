@@ -240,3 +240,48 @@ fn a_path_that_cannot_be_used_is_not_told_as_in_use() {
     let e = Db::open(&path, Options::default()).unwrap_err();
     assert!(matches!(e, Error::Io(_)), "{e:?}");
 }
+
+/// An intact page with a change that the log never had is damage, and not a mistake of
+/// this crate.
+#[test]
+fn a_page_from_after_the_end_of_the_log_is_damage() {
+    let folder = Folder::new("impossible");
+    let open = || Db::open(&folder.0, Options::default()).unwrap();
+    let db = open();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    let data = file(&folder.0, "data");
+    let good = fs::read(&data).unwrap();
+    // Where the log ended, in the newest slot.
+    let control = fs::read(file(&folder.0, "control")).unwrap();
+    let number = |at: usize| u64::from_le_bytes(control[at..at + 8].try_into().unwrap());
+    let newest = [0, 4096].into_iter().max_by_key(|slot| number(slot + 32));
+    let end = number(newest.unwrap() + 24);
+
+    let leaf = good.chunks(4096).rposition(|page| page[4] == 1).unwrap();
+    for (lsn, is_possible) in [(end - 1, true), (end, false), (u64::MAX, false)] {
+        let mut bytes = good.clone();
+        let page = &mut bytes[leaf * 4096..][..4096];
+        page[16..24].copy_from_slice(&lsn.to_le_bytes());
+        let sum = crc32(&page[4..]);
+        page[..4].copy_from_slice(&sum.to_le_bytes());
+        fs::write(&data, bytes).unwrap();
+        let db = open();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        if is_possible {
+            assert_eq!(space.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+            db.close().unwrap();
+            continue;
+        }
+        let is_damage =
+            |e: Error| matches!(e, Error::Corrupt { page, .. } if page == Some(leaf as u64));
+        assert!(is_damage(space.get(b"k").unwrap_err()));
+        assert!(is_damage(space.put(b"k", b"new").unwrap_err()));
+        assert!(is_damage(db.verify_shared().unwrap_err()));
+        // The rest of the database goes on.
+        db.create_namespace(b"b").unwrap();
+        db.remove_namespace(b"b").unwrap();
+        db.close().unwrap();
+    }
+}
