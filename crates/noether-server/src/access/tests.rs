@@ -10,7 +10,7 @@ use crate::Settings;
 use crate::live::Live;
 use crate::login::Logins;
 use crate::users::{
-    Session, Users, create_user, list_namespaces, new_record, remove_user, set_password,
+    Session, Users, create_user, encode, list_namespaces, new_hash, remove_user, set_password,
     store_new_user,
 };
 
@@ -244,6 +244,11 @@ fn set_count(db: &Db<Disk>, count: u64) {
     counts.put(COUNT_KEY, &count.to_le_bytes()).unwrap();
 }
 
+fn set_numbered(db: &Db<Disk>, value: &[u8]) {
+    let counts = db.namespace(COUNT).unwrap().unwrap();
+    counts.put(NUMBERED_KEY, value).unwrap();
+}
+
 /// How many changes there are, and the stored count, without repairing anything.
 fn counts(db: &Db<Disk>) -> (u64, Option<u64>) {
     let mut changes = 0;
@@ -262,7 +267,30 @@ fn before_permissions(db: &Db<Disk>, user: &str) {
     let users = other.namespace(b"\0users").unwrap().unwrap();
     let record = users.get(user.as_bytes()).unwrap().unwrap();
     let users = create_internal(db, b"\0users").unwrap();
-    users.put(user.as_bytes(), &record).unwrap();
+    users
+        .put(user.as_bytes(), &without_number(&record))
+        .unwrap();
+}
+
+/// The same password in the first version of the record.
+fn without_number(record: &[u8]) -> Vec<u8> {
+    assert_eq!(record[0], 2);
+    [&[1], &record[9..]].concat()
+}
+
+/// As the version before the numbers left it: the changes are there, and nothing tells
+/// which one made each password.
+fn before_numbers(db: &Db<Disk>) {
+    for name in user_names(db, &Permissions::load(db).unwrap()).unwrap() {
+        store(db, &name, &without_number(&stored(db, &name)));
+    }
+    let counts = db.namespace(COUNT).unwrap().unwrap();
+    counts.delete(NUMBERED_KEY).unwrap();
+}
+
+/// See [`NUMBERED_KEY`].
+fn numbered(db: &Db<Disk>) -> Option<u64> {
+    read_number(db, NUMBERED_KEY).unwrap()
 }
 
 /// Each page of the data goes back to what it was before the last change, one at a time.
@@ -331,7 +359,7 @@ fn a_change_without_its_count_is_kept_and_counted() {
 #[test]
 fn a_missing_or_strange_change_stops_everything() {
     type Damage = fn(&Db<Disk>);
-    let damages: [Damage; 13] = [
+    let damages: [Damage; 18] = [
         // The one that took the access away, in the middle and at the end.
         |db| delete(db, 3),
         |db| delete(db, 5),
@@ -362,6 +390,16 @@ fn a_missing_or_strange_change_stops_everything() {
         },
         |db| set_count(db, 7),
         |db| set_count(db, 4),
+        // From where the passwords have numbers: missing although one has it, with
+        // another size, and after the next change.
+        |db| {
+            let count = db.namespace(COUNT).unwrap().unwrap();
+            count.delete(NUMBERED_KEY).unwrap();
+        },
+        |db| set_numbered(db, &[]),
+        |db| set_numbered(db, &[0; 7]),
+        |db| set_numbered(db, &[0; 9]),
+        |db| set_numbered(db, &7_u64.to_le_bytes()),
     ];
     for damage in damages {
         let disks = new(|db| {
@@ -490,10 +528,11 @@ fn a_crash_leaves_a_change_and_its_record_or_neither() {
     let take = |db: &Db<Disk>| revoke(db, "ana", b"app", WRITE_ONLY).map(drop);
     assert!(cut_everywhere(&disks, take, |_| false) > 0);
     let replace = |db: &Db<Disk>| set_password(db, "ana", "y");
-    // Recorded, and not done yet.
-    let users = state(&disks).0;
+    // Recorded, and not done yet: neither password works, and the listing says so.
+    let mut users = state(&disks).0;
+    users[0].has_current_password = false;
     let recorded = |(now, changes, old_password): &State| {
-        *now == users && changes.last() == Some(&Action::SetPassword) && *old_password
+        *now == users && changes.last() == Some(&Action::SetPassword) && !*old_password
     };
     assert!(cut_everywhere(&disks, replace, recorded) > 0);
 }
@@ -993,22 +1032,30 @@ fn a_removal_that_cannot_be_finished_still_holds() {
 }
 
 /// Random commands over users, some cut by a failure of the disk and a crash. Each one
-/// happened entirely or not at all.
+/// happened entirely or not at all, except a new password: it can also leave the user
+/// out, and then the listing says so.
 #[test]
 fn random_users_match_a_simple_model() {
     const USERS: [&str; 2] = ["bia", "eva"];
     const PASSWORDS: [&str; 2] = ["one", "two"];
-    /// Password, and rights in `app`.
-    type Model = [Option<(usize, Rights)>; 2];
+    /// Password, if one works, and rights in `app`.
+    type Model = [Option<(Option<usize>, Rights)>; 2];
     let matches = |db: &Db<Disk>, model: &Model| {
         let users = Users::load(db).unwrap();
+        let listed = list_users(db).unwrap();
         USERS.iter().zip(model).all(|(user, expected)| {
+            let listed = listed.iter().find(|listed| listed.name == *user);
             let mut tries = PASSWORDS.iter().enumerate();
             let found = tries.find_map(|(n, p)| Some((n, users.verify(user, p)?)));
             match (expected, found) {
-                (None, None) => true,
-                (Some((password, rights)), Some((found, access))) => {
-                    *password == found
+                (None, None) => listed.is_none(),
+                (Some((None, rights)), None) => listed.is_some_and(|user| {
+                    let found = user.access.get(&b"app"[..]).copied();
+                    !user.has_current_password && found.unwrap_or_default() == *rights
+                }),
+                (Some((Some(password), rights)), Some((found, access))) => {
+                    listed.is_some_and(|user| user.has_current_password)
+                        && *password == found
                         && access.allows(b"app", READ_ONLY) == rights.read
                         && access.allows(b"app", WRITE_ONLY) == rights.write
                 }
@@ -1016,7 +1063,7 @@ fn random_users_match_a_simple_model() {
             }
         })
     };
-    let (mut cuts, mut done) = (0, 0);
+    let (mut cuts, mut done, mut halves) = (0, 0, 0);
     for seed in 0..2 {
         let mut rng = Rng(seed + 100);
         let mut disks = new(|db| create_user(db, "ana", "x").unwrap());
@@ -1033,9 +1080,10 @@ fn random_users_match_a_simple_model() {
                 }
             }
             let name = USERS[user];
+            let mut half = None;
             let result = match rng.below(5) {
                 0 | 1 if had.is_none() => {
-                    next[user] = Some((password, NONE));
+                    next[user] = Some((Some(password), NONE));
                     create_user(&db, name, PASSWORDS[password])
                 }
                 0 => {
@@ -1043,7 +1091,8 @@ fn random_users_match_a_simple_model() {
                     remove_user(&db, name)
                 }
                 1 | 2 => {
-                    next[user] = had.map(|(_, rights)| (password, rights));
+                    next[user] = had.map(|(_, rights)| (Some(password), rights));
+                    half = had.map(|(_, rights)| (None, rights));
                     set_password(&db, name, PASSWORDS[password])
                 }
                 _ => {
@@ -1055,6 +1104,7 @@ fn random_users_match_a_simple_model() {
                 Ok(()) => {
                     done += 1;
                     model = next;
+                    half = None;
                 }
                 Err(UserError::NoSuchUser) => assert!(had.is_none()),
                 Err(_) => cuts += 1,
@@ -1064,13 +1114,20 @@ fn random_users_match_a_simple_model() {
             drop(db);
             disks = crashed;
             db = disks.open();
+            if !matches(&db, &model) && half.is_some() && !matches(&db, &next) {
+                next[user] = half;
+                halves += 1;
+            }
             if !matches(&db, &model) {
                 assert!(matches(&db, &next), "seed {seed}, step {step}");
                 model = next;
             }
         }
     }
-    assert!(cuts > 5 && done > 30, "{cuts} {done}");
+    assert!(
+        cuts > 5 && done > 30 && halves > 0,
+        "{cuts} {done} {halves}"
+    );
 }
 
 /// Two crashes in a row, each at any write or sync of the log, starting without any
@@ -1417,7 +1474,7 @@ fn space_that_comes_back_does_not_bring_an_old_password() {
     let mut permissions = Permissions::load(&db).unwrap();
     permissions.record(&db, "bia", Action::RemoveUser).unwrap();
     db.close().unwrap();
-    let record = new_record("new").unwrap();
+    let hash = new_hash("new").unwrap();
     let mut rng = Rng(5);
     let mut interrupted = 0;
     for n in 0.. {
@@ -1434,7 +1491,7 @@ fn space_that_comes_back_does_not_bring_an_old_password() {
         );
         disks.data.set_free_space(None);
         disks.log.fail_write_after(n);
-        let done = store_new_user(&db, permissions, "bia", &record).is_ok();
+        let done = store_new_user(&db, permissions, "bia", &hash).is_ok();
         let crashed = disks.crash(&mut rng);
         drop(db);
         let db = crashed.open();
@@ -1699,19 +1756,14 @@ enum Version {
     Now,
 }
 
-fn create_with(
-    version: Version,
-    db: &Db<Disk>,
-    user: &str,
-    record: &[u8],
-) -> Result<(), UserError> {
+fn create_with(version: Version, db: &Db<Disk>, user: &str, hash: &str) -> Result<(), UserError> {
     let permissions = Permissions::load(db)?;
     let names = user_names(db, &permissions)?;
     if names.iter().any(|name| name == user) {
         return Err(UserError::AlreadyExists);
     }
     match (version, &names[..]) {
-        (Version::Now, _) => return store_new_user(db, permissions, user, record),
+        (Version::Now, _) => return store_new_user(db, permissions, user, hash),
         (Version::Login, []) => {}
         (Version::Login, _) => return Err(UserError::AlreadyExists),
         (Version::FirstPermissions, names) => {
@@ -1726,7 +1778,8 @@ fn create_with(
             }
         }
     }
-    Ok(create_internal(db, b"\0users")?.put(user.as_bytes(), record)?)
+    let record = [&[1], hash.as_bytes()].concat();
+    Ok(create_internal(db, b"\0users")?.put(user.as_bytes(), &record)?)
 }
 
 /// Databases made by every version that had users, moved to the next version at some
@@ -1738,7 +1791,7 @@ fn no_database_of_any_version_is_refused() {
     const SPACES: [&[u8]; 2] = [b"app", b"other"];
     /// Number of the password, and what was granted.
     type Model = BTreeMap<&'static str, (u64, [Rights; 2])>;
-    let password = |n: u64| [&b"password "[..], &n.to_le_bytes()].concat();
+    let password = |n: u64| format!("password {n:08}");
     let found = |db: &Db<Disk>, context: &str| -> Model {
         let users = list_users(db).unwrap_or_else(|e| panic!("{context}: {e}"));
         let stored = db.namespace(b"\0users").unwrap();
@@ -1747,13 +1800,19 @@ fn no_database_of_any_version_is_refused() {
         let model = users.iter().map(|user| {
             let name = USERS.into_iter().find(|name| *name == user.name).unwrap();
             let stored = stored.as_ref().unwrap().get(name.as_bytes()).unwrap();
-            let number = stored.unwrap()[9..].try_into().unwrap();
+            let stored = String::from_utf8(stored.unwrap()).unwrap();
+            let number = stored[stored.len() - 8..].parse().unwrap();
             let rights = SPACES.map(|space| user.access.get(space).copied().unwrap_or_default());
-            (name, (u64::from_le_bytes(number), rights))
+            (name, (number, rights))
         });
         model.collect()
     };
-    let (mut cut, mut full, mut removed) = (0, 0, 0);
+    let left_out = |db: &Db<Disk>| -> Vec<String> {
+        let users = list_users(db).unwrap().into_iter();
+        let users = users.filter(|user| !user.has_current_password);
+        users.map(|user| user.name).collect()
+    };
+    let (mut cut, mut full, mut removed, mut halves) = (0, 0, 0, 0);
     for seed in 0..80 {
         let mut rng = Rng(seed);
         let mut disks = new(|_| ());
@@ -1780,8 +1839,10 @@ fn no_database_of_any_version_is_refused() {
                 }
             }
             let had = model.get(user).copied();
+            let were_out = left_out(&db);
             let mut next = model.clone();
-            let result = match (version, rng.below(9)) {
+            let kind = rng.below(9);
+            let result = match (version, kind) {
                 (_, 0..3) => {
                     next.entry(user).or_insert((step, [NONE; 2]));
                     create_with(version, &db, user, &password(step))
@@ -1804,11 +1865,16 @@ fn no_database_of_any_version_is_refused() {
                             return Err(UserError::NoSuchUser);
                         }
                         // The first version replaced it without a record.
-                        if version == Version::Now {
-                            permissions.record(&db, user, Action::SetPassword)?;
-                        }
+                        let record = match version {
+                            Version::Now => {
+                                permissions.number_passwords(&db)?;
+                                let number = permissions.record(&db, user, Action::SetPassword)?;
+                                encode(number, &password(step))
+                            }
+                            _ => [&[1], password(step).as_bytes()].concat(),
+                        };
                         let users = create_internal(&db, b"\0users")?;
-                        Ok(users.put(user.as_bytes(), &password(step))?)
+                        Ok(users.put(user.as_bytes(), &record)?)
                     })
                 }
                 (Version::FirstPermissions, _) => continue,
@@ -1840,14 +1906,26 @@ fn no_database_of_any_version_is_refused() {
             let crashed = disks.crash(&mut rng);
             drop(db);
             disks = crashed;
-            let now = found(&disks.open(), &context);
+            let db = disks.open();
+            let now = found(&db, &context);
             assert!(now == model || now == next, "{context}: {now:?}");
+            // Only a change of the password that did not end leaves its user out.
+            let is_half = version == Version::Now && kind == 6 && result.is_err();
+            for name in left_out(&db) {
+                if name == user && kind == 6 {
+                    assert!(is_half, "{context}");
+                }
+                if !were_out.contains(&name) {
+                    assert!(is_half && name == user, "{context}, {name}");
+                    halves += 1;
+                }
+            }
             model = now;
         }
     }
     assert!(
-        cut > 100 && full > 20 && removed > 50,
-        "{cut} {full} {removed}"
+        cut > 100 && full > 20 && removed > 50 && halves > 5,
+        "{cut} {full} {removed} {halves}"
     );
 }
 
@@ -1910,7 +1988,7 @@ fn a_removed_user_is_deleted_at_once_or_not_found() {
 #[test]
 fn going_back_to_an_older_version_never_locks_a_database() {
     const USERS: [&str; 3] = ["ana", "bia", "eva"];
-    let record = [&b"password "[..], &[0; 8]].concat();
+    let record = "password";
     // On a copy, so that it changes nothing for the next steps.
     let can_change_all = |disks: &Disks, context: &str| -> bool {
         let db = disks.copy().open();
@@ -1924,7 +2002,7 @@ fn going_back_to_an_older_version_never_locks_a_database() {
         if let Some(name) = &missing {
             for other in names.iter().chain([&"leo".into()]) {
                 let result = match other == "leo" {
-                    true => create_with(Version::Now, &db, other, &record),
+                    true => create_with(Version::Now, &db, other, record),
                     false => remove_user(&db, other),
                 };
                 let is_told = matches!(result, Err(UserError::AdministratorMissing));
@@ -1932,10 +2010,10 @@ fn going_back_to_an_older_version_never_locks_a_database() {
             }
             works(
                 "administrator",
-                create_with(Version::Now, &db, name, &record),
+                create_with(Version::Now, &db, name, record),
             );
         }
-        works("create", create_with(Version::Now, &db, "leo", &record));
+        works("create", create_with(Version::Now, &db, "leo", record));
         for user in list_users(&db).unwrap() {
             let name = &user.name;
             works("grant", grant(&db, name, b"other", BOTH).map(drop));
@@ -1943,11 +2021,11 @@ fn going_back_to_an_older_version_never_locks_a_database() {
             let mut permissions = Permissions::load(&db).unwrap();
             works(
                 "password",
-                permissions.record(&db, name, Action::SetPassword),
+                permissions.record(&db, name, Action::SetPassword).map(drop),
             );
             if !user.administrator {
                 works("remove", remove_user(&db, name));
-                works("again", create_with(Version::Now, &db, name, &record));
+                works("again", create_with(Version::Now, &db, name, record));
             }
         }
         works(
@@ -1972,7 +2050,7 @@ fn going_back_to_an_older_version_never_locks_a_database() {
             if rng.below(4) == 0 && permissions.has_administrator() {
                 permissions.record(db, "ana", Action::CreateUser).unwrap();
             }
-            create_with(Version::Login, db, USERS[rng.below(3)], &record).unwrap();
+            create_with(Version::Login, db, USERS[rng.below(3)], record).unwrap();
         });
         let mut said = Vec::new();
         for _ in 0..4 {
@@ -1993,7 +2071,7 @@ fn going_back_to_an_older_version_never_locks_a_database() {
             }
             let kind = rng.below(3);
             let result = match (version, kind) {
-                (_, 0 | 1) | (Version::Login, _) => create_with(version, &db, user, &record),
+                (_, 0 | 1) | (Version::Login, _) => create_with(version, &db, user, record),
                 (Version::Now, _) => grant(&db, user, b"app", BOTH).map(drop),
                 (Version::FirstPermissions, _) => {
                     disks.log.heal();
@@ -2469,8 +2547,9 @@ fn a_panic_while_reading_a_user_again_leaves_no_access() {
 /// with or without each one that failed.
 #[test]
 fn live_changes_agree_with_the_disk_after_a_crash() {
-    /// The password, and the rights in `app` and `other`. `None` without the user.
-    type State = Option<(String, [Rights; 2])>;
+    /// The password, and the rights in `app` and `other`. `None` without the user. No
+    /// password works if a change of it was recorded and did not end.
+    type State = Option<(Option<String>, [Rights; 2])>;
     const SPACES: [&[u8]; 2] = [b"app", b"other"];
     let rights_in = |access: &Access| {
         SPACES.map(|name| Rights {
@@ -2479,7 +2558,7 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
         })
     };
     let whole = with_bia();
-    let (mut worked, mut failed, mut out) = (0, 0, 0);
+    let (mut worked, mut failed, mut out, mut halves) = (0, 0, 0, 0);
     for seed in 0..40 {
         let mut rng = Rng(seed + 1);
         let disks = whole.copy();
@@ -2489,7 +2568,7 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
         let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
         let first = logins.users.log_in("ana", "x").unwrap();
         let mut session = logins.users.log_in("bia", "old");
-        let mut possible: Vec<State> = vec![Some(("old".into(), [BOTH, READ_ONLY]))];
+        let mut possible: Vec<State> = vec![Some((Some("old".into()), [BOTH, READ_ONLY]))];
         match rng.below(5) {
             0 => {}
             1 | 2 => disks.log.fail_sync_after(rng.below(12)),
@@ -2515,7 +2594,7 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
                 match kind {
                     0..5 => had[space] = had[space].with(rights),
                     5..9 => had[space] = had[space].without(rights),
-                    9 | 10 => *password = new.clone(),
+                    9 | 10 => *password = Some(new.clone()),
                     _ => *state = None,
                 }
             }
@@ -2532,6 +2611,9 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
                 Err(UserError::NoSuchUser) => assert!(possible.contains(&None), "{context}"),
                 Err(UserError::Storage(_)) => {
                     failed += 1;
+                    if let 9 | 10 = kind {
+                        possible.extend(next.iter().flatten().map(|had| Some((None, had.1))));
+                    }
                     possible.extend(next);
                 }
                 Err(e) => panic!("{context}: {e}"),
@@ -2541,7 +2623,10 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
             let is_open = |open: &Session| open.with_access(|_| ()).is_some();
             if !session.as_ref().is_some_and(is_open) {
                 // Nobody gets in with a password that no state has.
-                let mut passwords = possible.iter().flatten().map(|state| &state.0);
+                let mut passwords = possible
+                    .iter()
+                    .flatten()
+                    .filter_map(|state| state.0.as_ref());
                 session = passwords.find_map(|password| logins.users.log_in("bia", password));
                 out += u32::from(session.is_none());
             }
@@ -2564,22 +2649,28 @@ fn live_changes_agree_with_the_disk_after_a_crash() {
         crashed.log.heal();
         crashed.data.heal();
         let db = crashed.open();
-        let exists = list_users(&db).unwrap().iter().any(|u| u.name == "bia");
+        let listed = list_users(&db).unwrap();
+        let listed = listed.iter().find(|user| user.name == "bia");
         let users = Users::load(&db).unwrap();
         let found = possible.iter().any(|state| match state {
-            None => !exists,
-            Some((password, rights)) => {
+            None => listed.is_none(),
+            Some((None, rights)) => listed.is_some_and(|user| {
+                let found = SPACES.map(|name| user.access.get(name).copied().unwrap_or_default());
+                !user.has_current_password && found == *rights
+            }),
+            Some((Some(password), rights)) => {
                 let session = users.log_in("bia", password);
                 session.and_then(|open| open.with_access(rights_in)) == Some(*rights)
             }
         });
         assert!(found, "seed {seed}: none of {possible:?}");
+        halves += u32::from(listed.is_some_and(|user| !user.has_current_password));
         assert!(users.log_in("ana", "x").is_some());
     }
     // Far below the usual.
     assert!(
-        worked > 10 && failed > 5 && out > 0,
-        "{worked} {failed} {out}"
+        worked > 10 && failed > 5 && out > 0 && halves > 0,
+        "{worked} {failed} {out} {halves}"
     );
 }
 
@@ -2703,4 +2794,324 @@ fn a_live_change_that_ends_badly_is_still_applied() {
     assert!(logins.users.log_in("bia", "old").is_none());
     // The other user stays, with the same access as before: none.
     assert_eq!(reads(&other), Some(false));
+}
+
+fn stored(db: &Db<Disk>, user: &str) -> Vec<u8> {
+    let users = db.namespace(b"\0users").unwrap().unwrap();
+    users.get(user.as_bytes()).unwrap().unwrap()
+}
+
+fn store(db: &Db<Disk>, user: &str, record: &[u8]) {
+    let users = db.namespace(b"\0users").unwrap().unwrap();
+    users.put(user.as_bytes(), record).unwrap();
+}
+
+/// Whether the old and the new password work, and what the listing says.
+fn passwords(db: &Db<Disk>, user: &str) -> (bool, bool, bool) {
+    let users = Users::load(db).unwrap();
+    let listed = list_users(db).unwrap();
+    let listed = listed.iter().find(|listed| listed.name == user).unwrap();
+    let works = |password| users.verify(user, password).is_some();
+    (works("old"), works("new"), listed.has_current_password)
+}
+
+/// For the administrator and for another user. The change can be cut again when it is
+/// repeated, and the other user never notices.
+#[test]
+fn a_password_change_cut_anywhere_is_finished_by_repeating_it() {
+    const OLD: (bool, bool, bool) = (true, false, true);
+    const NEW: (bool, bool, bool) = (false, true, true);
+    const OUT: (bool, bool, bool) = (false, false, false);
+    for (user, other, is_old) in [
+        ("ana", "bia", false),
+        ("bia", "ana", false),
+        ("ana", "bia", true),
+        ("bia", "ana", true),
+    ] {
+        let disks = new(|db| {
+            for name in ["ana", "bia"] {
+                create_user(db, name, "old").unwrap();
+                grant(db, name, b"app", READ_ONLY).unwrap();
+            }
+            if is_old {
+                before_numbers(db);
+            }
+        });
+        let change = |db: &Db<Disk>| set_password(db, user, "new");
+        let check = |db: &Db<Disk>, before: u64, was: (bool, bool, bool), done: bool| {
+            let found = passwords(db, user);
+            assert_eq!(passwords(db, other), OLD);
+            assert_eq!(rights_of(db, user, b"app"), READ_ONLY);
+            match counts(db).0 - before {
+                0 => assert!(!done && found == was, "{found:?}"),
+                1 => assert!(found == NEW || (!done && found == OUT), "{found:?}"),
+                n => panic!("{n} changes"),
+            }
+            found
+        };
+        let before = counts(&disks.copy().open()).0;
+        let (mut half, mut again, mut only_numbered) = (0, 0, 0);
+        each_cut(&disks, change, |crashed, done| {
+            let db = crashed.open();
+            let found = check(&db, before, OLD, done);
+            if is_old {
+                // Written before the change, or not at all.
+                let is_recorded = counts(&db).0 > before;
+                assert!(matches!(numbered(&db), Some(n) if n == before) || !is_recorded);
+                only_numbered += u32::from(numbered(&db).is_some() && !is_recorded);
+            }
+            db.close().unwrap();
+            if found != OUT {
+                return;
+            }
+            half += 1;
+            each_cut(&crashed, change, |crashed, done| {
+                let db = crashed.open();
+                if check(&db, before + 1, OUT, done) == OUT {
+                    again += 1;
+                    change(&db).unwrap();
+                    assert_eq!(passwords(&db, user), NEW);
+                }
+            });
+        });
+        assert!(half > 0 && again > 0, "{user}: {half} {again}");
+        assert_eq!(only_numbered > 0, is_old, "{user}");
+    }
+}
+
+/// The first user, who is the administrator, another one, and the name of a removed one.
+#[test]
+fn a_user_whose_creation_was_cut_is_created_by_repeating_it() {
+    let empty = new(|_| ());
+    let one = new(|db| create_user(db, "ana", "old").unwrap());
+    let removed = new(|db| {
+        create_user(db, "ana", "old").unwrap();
+        create_user(db, "bia", "old").unwrap();
+        remove_user(db, "bia").unwrap();
+    });
+    let [old_one, old_removed] = [&one, &removed].map(|disks| {
+        let disks = disks.copy();
+        let db = disks.open();
+        before_numbers(&db);
+        db.close().unwrap();
+        disks
+    });
+    for (disks, user) in [
+        (empty, "ana"),
+        (one, "bia"),
+        (removed, "bia"),
+        (old_one, "bia"),
+        (old_removed, "bia"),
+    ] {
+        let create = |db: &Db<Disk>| create_user(db, user, "new");
+        let has_recorded = |db: &Db<Disk>| {
+            let last = list_changes(db).unwrap().pop();
+            last.is_some_and(|last| last.user == user && last.action == Action::CreateUser)
+        };
+        let mut half = 0;
+        each_cut(&disks, create, |crashed, done| {
+            let db = crashed.open();
+            if list_users(&db).unwrap().iter().all(|had| had.name != user) {
+                assert!(!done);
+                half += u32::from(has_recorded(&db));
+                create(&db).unwrap();
+            }
+            assert_eq!(passwords(&db, user), (false, true, true));
+            assert!(user == "ana" || passwords(&db, "ana") == (true, false, true));
+            let users = list_users(&db).unwrap();
+            assert!(
+                users
+                    .iter()
+                    .all(|had| had.administrator == (had.name == "ana"))
+            );
+        });
+        assert!(half > 0, "{user}");
+    }
+}
+
+/// As when only the page with the users goes back, or the records are swapped.
+#[test]
+fn a_password_from_another_change_leaves_only_its_user_out() {
+    let disks = new(|db| {
+        create_user(db, "ana", "old").unwrap();
+        create_user(db, "bia", "old").unwrap();
+    });
+    let db = disks.open();
+    let (before, ana) = (stored(&db, "bia"), stored(&db, "ana"));
+    set_password(&db, "bia", "new").unwrap();
+    let after = stored(&db, "bia");
+    let hash = str::from_utf8(&after[9..]).unwrap();
+    // MakeAdministrator, two CreateUser, and SetPassword.
+    assert_eq!(after, encode(3, hash));
+    let others = [0, 1, 2, 4, u64::MAX].map(|number| encode(number, hash));
+    for record in others.iter().chain([&before, &ana]) {
+        store(&db, "bia", record);
+        assert_eq!(passwords(&db, "bia"), (false, false, false));
+        assert_eq!(passwords(&db, "ana"), (true, false, true));
+        // Every other command still works for the user.
+        assert!(grant(&db, "bia", b"app", BOTH).unwrap());
+        assert!(revoke(&db, "bia", b"app", BOTH).unwrap());
+        assert_eq!(passwords(&db, "bia"), (false, false, false));
+    }
+    store(&db, "bia", &after);
+    assert_eq!(passwords(&db, "bia"), (false, true, true));
+    store(&db, "bia", &before);
+    set_password(&db, "bia", "new").unwrap();
+    assert_eq!(passwords(&db, "bia"), (false, true, true));
+    store(&db, "bia", &before);
+    remove_user(&db, "bia").unwrap();
+    assert_eq!(list_users(&db).unwrap().len(), 1);
+
+    // Without any change that made a password, no number is right.
+    new(|db| {
+        before_permissions(db, "ana");
+        Permissions::load(db).unwrap().number_passwords(db).unwrap();
+        assert_eq!(passwords(db, "ana"), (false, false, true));
+        for number in [0, 1, u64::MAX] {
+            store(db, "ana", &encode(number, hash));
+            assert_eq!(passwords(db, "ana"), (false, false, false));
+        }
+    });
+}
+
+/// It works as before until its password changes, and never again after that. Only a new
+/// password writes from where there are numbers, and only once.
+#[test]
+fn a_record_without_a_number_works_until_the_password_changes() {
+    let disks = new(|db| {
+        create_user(db, "ana", "old").unwrap();
+        create_user(db, "bia", "old").unwrap();
+        before_numbers(db);
+    });
+    let db = disks.open();
+    let old = [stored(&db, "ana"), stored(&db, "bia")];
+    // None of these is about a password.
+    assert_eq!(passwords(&db, "ana"), (true, false, true));
+    grant(&db, "ana", b"app", BOTH).unwrap();
+    list_changes(&db).unwrap();
+    finish_removals(&db).unwrap();
+    assert!(matches!(
+        set_password(&db, "eva", "x"),
+        Err(UserError::NoSuchUser)
+    ));
+    assert!(matches!(
+        create_user(&db, "bia", "x"),
+        Err(UserError::AlreadyExists)
+    ));
+    assert_eq!(numbered(&db), None);
+
+    let next = counts(&db).0;
+    set_password(&db, "ana", "new").unwrap();
+    assert_eq!((stored(&db, "ana")[0], numbered(&db)), (2, Some(next)));
+    assert_eq!(passwords(&db, "ana"), (false, true, true));
+    assert_eq!(passwords(&db, "bia"), (true, false, true));
+    store(&db, "ana", &old[0]);
+    assert_eq!(passwords(&db, "ana"), (false, false, false));
+    set_password(&db, "ana", "new").unwrap();
+    assert_eq!(passwords(&db, "ana"), (false, true, true));
+
+    // An older version records the change, and stores the password without a number.
+    let mut permissions = Permissions::load(&db).unwrap();
+    permissions.record(&db, "bia", Action::SetPassword).unwrap();
+    store(&db, "bia", &old[1]);
+    assert_eq!(passwords(&db, "bia"), (false, false, false));
+    set_password(&db, "bia", "new").unwrap();
+    assert_eq!(passwords(&db, "bia"), (false, true, true));
+    create_user(&db, "eva", "new").unwrap();
+    remove_user(&db, "eva").unwrap();
+    assert_eq!(numbered(&db), Some(next));
+}
+
+/// A failure in the middle of a change made by a running server.
+#[test]
+fn a_password_change_that_fails_while_running_ends_only_that_user() {
+    let old = with_bia();
+    let db = old.open();
+    before_numbers(&db);
+    db.close().unwrap();
+    for disks in [with_bia(), old] {
+        for (user, password, other) in [("bia", "old", ("ana", "x")), ("ana", "x", ("bia", "old"))]
+        {
+            fail_while_running(&disks, user, password, other);
+        }
+    }
+}
+
+fn fail_while_running(disks: &Disks, user: &str, password: &str, other: (&str, &str)) {
+    let mut half = 0;
+    for n in 0.. {
+        let disks = disks.copy();
+        let db = Arc::new(disks.open());
+        let logins = Logins::new(Users::load(&db).unwrap(), &Settings::default());
+        let logins = Arc::new(logins);
+        let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+        let users = &logins.users;
+        let (stays, changes) = (users.log_in(other.0, other.1), users.log_in(user, password));
+        let is_open =
+            |session: &Option<Session>| session.as_ref().unwrap().with_access(|_| ()).is_some();
+        disks.log.fail_write_after(n);
+        let result = live.change(user, |db, user| set_password(db, user, "new"));
+        assert!(is_open(&stays) && users.verify(other.0, other.1).is_some());
+        let works = [password, "new"].map(|password| users.verify(user, password).is_some());
+        if result.is_ok() {
+            assert!(works == [false, true] && !is_open(&changes));
+            break;
+        }
+        // Either nothing was recorded, or the user is out.
+        assert!(
+            !works[1] && works[0] == is_open(&changes),
+            "after {n} writes"
+        );
+        half += u32::from(!works[0]);
+        // The next server finds the same, and repeating the command solves it.
+        disks.log.fail_write_after(0);
+        let crashed = disks.crash(&mut Rng(n as u64));
+        drop((live, db));
+        let db = crashed.open();
+        let users = Users::load(&db).unwrap();
+        assert!(users.verify(user, "new").is_none());
+        assert!(users.verify(other.0, other.1).is_some());
+        set_password(&db, user, "new").unwrap();
+        let users = Users::load(&db).unwrap();
+        assert!(users.verify(user, "new").is_some() && users.verify(user, password).is_none());
+    }
+    assert!(half > 0);
+}
+
+/// As when the disk fills up between the record of a new password and the password. The
+/// database still works then, so the server can read the old one.
+#[test]
+fn a_half_done_password_change_ends_the_user_even_if_the_database_still_works() {
+    let old = with_bia();
+    let db = old.open();
+    before_numbers(&db);
+    db.close().unwrap();
+    for disks in [with_bia(), old] {
+        for (user, password, other) in [("bia", "old", ("ana", "x")), ("ana", "x", ("bia", "old"))]
+        {
+            let db = Arc::new(disks.copy().open());
+            let logins = Logins::new(Users::load(&db).unwrap(), &Settings::default());
+            let logins = Arc::new(logins);
+            let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+            let users = &logins.users;
+            let open = users.log_in(user, password).unwrap();
+            let stays = users.log_in(other.0, other.1).unwrap();
+            let result = live.change(user, |db, user| {
+                let mut permissions = Permissions::load(db)?;
+                permissions.number_passwords(db)?;
+                permissions.record(db, user, Action::SetPassword)?;
+                Err::<(), _>(UserError::Storage(Error::DiskFull))
+            });
+            assert!(matches!(result, Err(UserError::Storage(Error::DiskFull))));
+            assert!(open.with_access(|_| ()).is_none(), "{user}");
+            assert!(users.verify(user, password).is_none(), "{user}");
+            assert!(stays.with_access(|_| ()).is_some());
+            assert!(users.verify(other.0, other.1).is_some());
+            // Repeating it solves it, without starting the server again.
+            live.change(user, |db, user| set_password(db, user, "new"))
+                .unwrap();
+            assert!(users.verify(user, "new").is_some());
+            assert!(users.verify(user, password).is_none());
+        }
+    }
 }

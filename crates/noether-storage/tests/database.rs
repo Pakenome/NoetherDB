@@ -3,12 +3,14 @@
 #[path = "../../noether-wal/tests/common/mod.rs"]
 mod common;
 
+use std::io;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-use common::{Disk, Rng};
+use common::{Disk, Rng, SimFile};
 use noether_storage::{Db, Error, MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE, Options};
+use noether_wal::Dir;
 
 type Disks = (Disk, Disk);
 const ALL: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
@@ -406,6 +408,87 @@ fn creation_can_be_interrupted() {
     }
 }
 
+/// It could make someone restore a backup of a database that is fine.
+#[test]
+fn a_failed_read_during_opening_is_not_told_as_damage() {
+    for closed in [false, true] {
+        let (disks, db) = new();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        space.put(b"k", b"v").unwrap();
+        let running = snapshot(&disks);
+        db.close().unwrap();
+        let disks = if closed { disks } else { running };
+        for which in 0..2 {
+            let mut failures = 0;
+            for reads in 0.. {
+                let disks = snapshot(&disks);
+                let disk = [&disks.0, &disks.1][which];
+                disk.fail_read_after(reads);
+                let result = open(&disks);
+                if disk.failures() == 0 {
+                    result.unwrap();
+                    break;
+                }
+                failures += 1;
+                assert!(!is_corrupt(result), "{closed} {which} {reads}");
+                disk.heal();
+                let db = open(&disks).unwrap();
+                let space = db.namespace(b"a").unwrap().unwrap();
+                assert_eq!(space.get(b"k").unwrap().unwrap(), b"v");
+            }
+            assert!(failures > 2, "{failures}");
+        }
+    }
+}
+
+/// Fails to open the data file, for this reason.
+struct Closed(Disk, io::ErrorKind);
+
+impl Dir for Closed {
+    type File = SimFile;
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn create(&self, name: &str) -> io::Result<SimFile> {
+        self.0.create(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<SimFile> {
+        match name {
+            "data" => Err(self.1.into()),
+            _ => self.0.open(name),
+        }
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Dir::sync(&self.0)
+    }
+
+    fn free_space(&self) -> io::Result<u64> {
+        self.0.free_space()
+    }
+}
+
+#[test]
+fn a_data_file_that_cannot_be_opened_is_not_told_as_missing() {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+    let (disks, db) = new();
+    db.close().unwrap();
+    let error = |kind| {
+        let dir = |disk: &Disk| Closed(disk.snapshot(), kind);
+        // The log has no file with that name.
+        Db::open_in(dir(&disks.0), dir(&disks.1), options()).err()
+    };
+    assert!(matches!(error(PermissionDenied), Some(Error::Io(e)) if e.kind() == PermissionDenied));
+    assert!(matches!(error(NotFound), Some(Error::Corrupt { .. })));
+}
+
 #[test]
 fn lost_files_are_noticed() {
     let (disks, db) = new();
@@ -504,4 +587,80 @@ fn works_on_the_real_file_system() {
         }
     }
     std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// Files on a real disk, whose errors are not the ones of the simulated one.
+#[test]
+fn a_damaged_data_file_is_still_told_as_damage() {
+    let folder = std::env::temp_dir().join(format!("noether-damage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let open = || Db::open(&folder, options());
+    let db = open().unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    let path = folder.join("data");
+    let good = std::fs::read(&path).unwrap();
+    let read = || match open() {
+        Ok(db) => {
+            let found = db
+                .namespace(b"a")
+                .and_then(|space| space.unwrap().get(b"k"));
+            db.close().unwrap();
+            found
+        }
+        Err(e) => Err(e),
+    };
+    for len in [0, 1, PAGE - 1, PAGE, PAGE + 1, 2 * PAGE, 2 * PAGE + 1] {
+        std::fs::write(&path, &good[..len]).unwrap();
+        assert!(is_corrupt(read()), "{len}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(is_corrupt(read()));
+    let used = good
+        .chunks(PAGE)
+        .take_while(|page| page.iter().any(|b| *b != 0));
+    for at in 1..used.count() {
+        let mut bytes = good.clone();
+        bytes[at * PAGE + 100] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(is_corrupt(read()), "page {at}");
+    }
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(read().unwrap().unwrap(), b"v");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Another program holds the file, which says nothing about what is in it.
+#[cfg(windows)]
+#[test]
+fn a_data_file_in_use_by_another_program_is_not_told_as_damage() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = std::env::temp_dir().join(format!("noether-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let open = || Db::open(&folder, options());
+    let db = open().unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    // It cannot be opened, and then it can be opened but not read.
+    for is_shared in [false, true] {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true);
+        if !is_shared {
+            how.share_mode(0);
+        }
+        let held = how.open(folder.join("data")).unwrap();
+        if is_shared {
+            held.lock().unwrap();
+        }
+        assert!(matches!(open(), Err(Error::Io(_))), "{is_shared}");
+        drop(held);
+        let db = open().unwrap();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        assert_eq!(space.get(b"k").unwrap().unwrap(), b"v");
+        db.close().unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }

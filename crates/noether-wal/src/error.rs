@@ -24,7 +24,8 @@ pub enum Error {
     },
     /// The log belongs to another database. Nothing was changed on disk.
     WrongDatabase,
-    /// The log was written in a format this version does not know.
+    /// The log has a batch in a format this version does not know. Nothing was changed
+    /// on disk.
     UnsupportedVersion,
     /// The record is empty or larger than [`crate::MAX_RECORD`].
     InvalidRecordSize(usize),

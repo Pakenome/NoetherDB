@@ -15,17 +15,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use noether_storage::{Db, Dir, Error, MAX_NAME};
 
 use crate::users::{
-    UserError, create_internal, delete_user, for_each, is_internal, is_stored, is_valid_name,
-    user_exists, user_names,
+    UserError, create_internal, delete_user, for_each, has_numbers, is_internal, is_stored,
+    is_valid_name, left_out, user_exists, user_names,
 };
 
 /// Key: number of the change, from zero, in big-endian order. Value: see
 /// [`Change::encode`].
 pub(crate) const CHANGES: &[u8] = b"\0access";
-/// Has only [`COUNT_KEY`], with how many changes there are (8 bytes, little-endian). It
-/// starts at zero, before the first change, and is updated after each one.
+/// Has [`COUNT_KEY`], with how many changes there are (8 bytes, little-endian). It
+/// starts at zero, before the first change, and is updated after each one. It can also
+/// have [`NUMBERED_KEY`].
 pub(crate) const COUNT: &[u8] = b"\0access-count";
 pub(crate) const COUNT_KEY: &[u8] = b"changes";
+/// Number of the first change (8 bytes, little-endian) from which every new password is
+/// stored with the number of its change. It is written once, before that change, and
+/// never again. So it is also known which passwords without a number are too old.
+pub(crate) const NUMBERED_KEY: &[u8] = b"numbered-passwords";
 /// Version of the format of each change.
 const RECORD: u8 = 1;
 
@@ -309,6 +314,10 @@ pub(crate) struct Permissions {
     /// Whether the administrator was recorded again, because there were already other
     /// users, without a record.
     has_others: bool,
+    /// Number of the change that made the password of each user.
+    passwords: HashMap<String, u64>,
+    /// See [`NUMBERED_KEY`]. `None` if no password has a number yet.
+    numbered: Option<u64>,
     /// Number of the next change, which is also how many there are.
     next: u64,
     /// The stored count. `None` before the first change.
@@ -319,6 +328,16 @@ impl Permissions {
     pub(crate) fn load<D: Dir>(db: &Db<D>) -> Result<Self, UserError> {
         let mut permissions = Permissions::default();
         permissions.counted = read_changes(db, |change| permissions.apply(change))?;
+        permissions.numbered = read_number(db, NUMBERED_KEY)?;
+        let is_possible = match permissions.numbered {
+            // It can be the next change, if a crash came right after it was written.
+            Some(numbered) => numbered <= permissions.next,
+            // Losing it would accept old passwords again.
+            None => !has_numbers(db)?,
+        };
+        if !is_possible {
+            return Err(UserError::UnreadableAccess);
+        }
         // Nothing was written until here, where every change was accepted.
         for (user, stored) in &permissions.users {
             if *stored == Stored::Yes && !is_stored(db, user)? {
@@ -405,6 +424,13 @@ impl Permissions {
         if !self.is_possible(&change) {
             return Err(UserError::UnreadableAccess);
         }
+        match change.action {
+            Action::CreateUser | Action::SetPassword => {
+                self.passwords.insert(change.user.clone(), self.next);
+            }
+            Action::RemoveUser => drop(self.passwords.remove(&change.user)),
+            _ => {}
+        }
         self.next += 1;
         // Any other user is only created or removed after the administrator is found.
         if let Action::CreateUser | Action::RemoveUser = change.action
@@ -487,13 +513,35 @@ impl Permissions {
         self.users.get(user) == Some(&Stored::No)
     }
 
-    /// Makes a change by whoever is running this program, now.
+    /// Whether a stored password is from the last change of it. One without a number is
+    /// from an older version, which did not tell. So it is only accepted if that change
+    /// is from before the numbers.
+    pub(crate) fn is_current(&self, user: &str, number: Option<u64>) -> bool {
+        let last = self.passwords.get(user);
+        match (number, last, &self.numbered) {
+            (Some(number), last, _) => last == Some(&number),
+            (None, Some(last), Some(numbered)) => last < numbered,
+            (None, _, _) => true,
+        }
+    }
+
+    /// Has to come before anything else that a new password writes. See
+    /// [`NUMBERED_KEY`].
+    pub(crate) fn number_passwords<D: Dir>(&mut self, db: &Db<D>) -> Result<(), UserError> {
+        if self.numbered.is_none() {
+            create_internal(db, COUNT)?.put(NUMBERED_KEY, &self.next.to_le_bytes())?;
+            self.numbered = Some(self.next);
+        }
+        Ok(())
+    }
+
+    /// Makes a change by whoever is running this program, now. Returns its number.
     pub(crate) fn record<D: Dir>(
         &mut self,
         db: &Db<D>,
         user: &str,
         action: Action,
-    ) -> Result<(), UserError> {
+    ) -> Result<u64, UserError> {
         let change = Change::local(user, action);
         // These would prove that the administrator exists, or prevent creating it.
         let is_about_users = matches!(
@@ -517,10 +565,12 @@ impl Permissions {
         }
         // The count is never more than one change behind, even after many crashes.
         self.count(db)?;
+        let number = self.next;
         let changes = create_internal(db, CHANGES)?;
-        changes.put(&self.next.to_be_bytes(), &change.encode(self.next))?;
+        changes.put(&number.to_be_bytes(), &change.encode(number))?;
         self.apply(change)?;
-        self.count(db)
+        self.count(db)?;
+        Ok(number)
     }
 
     /// Remembers who is the server administrator, before there are other users and
@@ -533,7 +583,7 @@ impl Permissions {
         if self.administrator.as_deref() == Some(only) {
             return Ok(());
         }
-        self.record(db, only, Action::MakeAdministrator)
+        self.record(db, only, Action::MakeAdministrator).map(drop)
     }
 
     /// Whether there is a record of who it is.
@@ -552,6 +602,16 @@ impl Permissions {
     }
 }
 
+/// Reads one of the numbers in [`COUNT`].
+fn read_number<D: Dir>(db: &Db<D>, key: &[u8]) -> Result<Option<u64>, UserError> {
+    let number = match db.namespace(COUNT)? {
+        Some(numbers) => numbers.get(key)?,
+        None => None,
+    };
+    let number = number.map(|number| <[u8; 8]>::try_from(number).map(u64::from_le_bytes));
+    number.transpose().map_err(|_| UserError::UnreadableAccess)
+}
+
 /// Reads every change, in order, and stops if `each` fails. One that is damaged, or missing in the middle, is an
 /// error, because it could be the one that took an access away. So is a count that does
 /// not match. Returns the count, or `None` if there was never a change.
@@ -566,17 +626,7 @@ fn read_changes<D: Dir>(
         next += 1;
         Ok(())
     })?;
-    let count = match db.namespace(COUNT)? {
-        Some(count) => count.get(COUNT_KEY)?,
-        None => None,
-    };
-    let counted = match count {
-        Some(count) => {
-            let count = count.try_into().map_err(|_| UserError::UnreadableAccess)?;
-            Some(u64::from_le_bytes(count))
-        }
-        None => None,
-    };
+    let counted = read_number(db, COUNT_KEY)?;
     let matches = match counted {
         // One more is a crash between the change and its count. More than that is not.
         Some(counted) => matches!(next.checked_sub(counted), Some(0 | 1)),
@@ -712,6 +762,10 @@ pub struct UserInfo {
     pub administrator: bool,
     /// Every namespace that the user can read or write.
     pub access: BTreeMap<Vec<u8>, Rights>,
+    /// Whether the stored password is from the last change of it. If not, a crash, an
+    /// error or damage came in the middle, and the user cannot log in until
+    /// [`crate::set_password`].
+    pub has_current_password: bool,
 }
 
 /// Without the name, and only with how many namespaces the user can reach.
@@ -729,7 +783,9 @@ pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
     let mut permissions = Permissions::load(db)?;
     let names = user_names(db, &permissions)?;
     let administrator = permissions.administrator(&names).map(String::from);
+    let left_out = left_out(db, &permissions)?;
     let users = names.into_iter().map(|name| UserInfo {
+        has_current_password: !left_out.contains(name.as_bytes()),
         administrator: administrator.as_deref() == Some(&name),
         access: permissions.grants.remove(&name).unwrap_or_default(),
         name,

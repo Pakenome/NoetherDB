@@ -580,11 +580,13 @@ fn start(arguments: Arguments) -> Result<(), Failure> {
             Server::bind_without_login(db, arguments.port, settings).await?
         } else {
             // Databases from before permissions start like this.
-            if let Ok(users) = list_users(&db)
-                && !users.is_empty()
-                && users.iter().all(|user| user.access.is_empty())
-            {
-                eprintln!("warning: no user can read or write anything yet; see grant in --help");
+            if let Ok(users) = list_users(&db) {
+                eprint!("{}", admin::left_out(&users));
+                if !users.is_empty() && users.iter().all(|user| user.access.is_empty()) {
+                    eprintln!(
+                        "warning: no user can read or write anything yet; see grant in --help"
+                    );
+                }
             }
             Server::bind(db, arguments.port, settings).await?
         };

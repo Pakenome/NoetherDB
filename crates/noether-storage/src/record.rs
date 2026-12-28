@@ -84,6 +84,12 @@ fn next_difference(old: &[u8; PAGE_SIZE], new: &[u8; PAGE_SIZE], from: usize) ->
     None
 }
 
+/// Whether this code knows the format of the record. The version is the first byte in
+/// every one of them.
+pub(crate) fn is_known(record: &[u8]) -> bool {
+    record.first() == Some(&VERSION)
+}
+
 /// Calls `visit` with each change. Returns `None` if the record is malformed.
 pub(crate) fn read<E>(
     record: &[u8],
