@@ -371,22 +371,26 @@ Os dois papéis de administração ainda não existem, como [listado acima](#par
 
 ### D17. Formato em disco congelado
 
-- **Decisão:** o formato em disco está congelado: os nomes e o conteúdo do arquivo de dados, do arquivo `control` e do log, e os registros que o servidor guarda de usuários, acessos e mudanças. O protocolo de rede e as interfaces das bibliotecas não fazem parte disso.
+- **Decisão:** o formato em disco está congelado: os nomes e o conteúdo do arquivo de dados, do arquivo `control` e do log, e os registros que o servidor guarda de usuários, acessos e mudanças. Também vale para os arquivos `lock`. O protocolo de rede e as interfaces das bibliotecas não fazem parte disso, nem as escolhas que toda versão lê do mesmo jeito: o tamanho dos segmentos do log, quanto o arquivo de dados cresce por vez, qual página livre é usada primeiro e quando um checkpoint acontece.
 - **Motivo:** quem guarda dados precisa conseguir abri-los com uma versão posterior.
 
 Regras para mudá-lo:
 
 1. **Uma versão nova abre os bancos deste formato,** com o mesmo conteúdo, tenham sido fechados ou precisem ser recuperados pelo log.
 2. **O que uma versão antiga não pode ignorar ganha um número de versão novo.** Ela só pode ignorar algo se continua lendo e gravando todo o resto corretamente, e se a versão nova sabe lidar com o que ela deixa para trás.
-   - **No storage,** a versão do arquivo `control` aumenta, e é gravada antes de qualquer outra coisa no formato novo. A versão antiga então se recusa a abrir o banco, com `UnsupportedVersion`, e não muda nenhum arquivo. Páginas e entradas do catálogo não têm versão própria, então esse é o único jeito de protegê-las. Se o log mudar, a versão dele também aumenta (D8).
+   - **No storage,** a versão do arquivo `control` aumenta. A versão antiga então se recusa a abrir o banco, com `UnsupportedVersion`, e não muda nenhum arquivo. Páginas e entradas do catálogo não têm versão própria, então esse é o único jeito de protegê-las. Se o log mudar, a versão do lote ou a do registro, a que mudou, também aumenta (D8).
+   - **Em um banco que já existe,** as duas cópias no arquivo `control` recebem a versão nova antes de qualquer outra coisa ser gravada no formato novo. A ordem importa, porque a cópia atual pode ser a única boa: primeiro ela é gravada de novo com os mesmos bytes, depois a versão nova vai para a outra cópia, e só então por cima da atual, com um `fsync` depois de cada escrita. Assim, uma queda deixa ou o banco antigo inteiro, ou um que a versão antiga recusa, e um dano em uma cópia não faz com que ela aceite a outra. Em um banco novo, o arquivo `control` continua sendo o último a ser gravado.
    - **No servidor,** a versão do registro aumenta.
-3. **O que torna a recusa possível nunca muda de lugar:** em cada uma das duas cópias no arquivo `control`, a marca e a versão (bytes 0 a 7) e o CRC32 dos bytes 0 a 43 (bytes 44 a 47); no log, o que D8 lista; em cada registro de usuário ou de mudança, a versão no primeiro byte.
-4. **Todo formato novo ganha bancos de exemplo,** em `crates/noether-server/tests/format/`. Os que já estão lá nunca são gravados de novo.
+   - **Aumentar um limite também é mudar o formato,** mesmo que nenhum byte mude de lugar: o tamanho de um lote (4 MiB), de um registro do log (1 MiB), do nome de um namespace (255 bytes), de uma chave (512 bytes), de um valor (64 KiB) ou do nome de um usuário (64 bytes). Uma versão antiga pode confundir o que for maior com dano.
+3. **O que torna a recusa possível nunca muda de lugar:** o nome `control`, direto na pasta do banco, e as duas cópias dele, nos bytes 0 e 4096; em cada cópia, a marca e a versão (bytes 0 a 7) e o CRC32 dos bytes 0 a 43 (bytes 44 a 47); no log, o que D8 lista; em cada registro de usuário ou de mudança, a versão no primeiro byte.
+4. **As travas continuam iguais:** os arquivos chamados `lock`, na pasta do banco e em `wal`, e o tipo de trava usado neles. Só eles impedem uma versão antiga e uma nova de usar o banco ao mesmo tempo, porque o arquivo `control` só é lido na abertura.
+5. **Todo formato novo ganha bancos de exemplo,** em `crates/noether-server/tests/format/`. Os que já estão lá nunca são gravados de novo.
 
 Os testes abrem uma cópia de cada exemplo e comparam o conteúdo. Um leitor separado, que não divide código com o banco, também confere que bancos novos continuam sendo gravados neste formato. Outros testes aumentam cada versão e conferem a recusa. Que ninguém troque um exemplo antigo, nem esqueça de aumentar uma versão, depende da revisão de cada mudança.
 
 Limites:
 
+- **Sem volta:** depois que uma versão com formato mais novo muda o arquivo `control`, a antiga não abre mais o banco. Para voltar, é preciso uma cópia de antes.
 - **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não recusam um usuário por causa da versão da senha guardada, e um programa que usa o storage direto não lê nenhum dos dois. Se só essa versão for mais nova, o `set-password` substitui a senha por uma no próprio formato.
 - **Versões antigas de desenvolvimento:** as de antes da checagem de versões posteriores recusam um arquivo `control` mais novo, mas podem confundir um lote mais novo no meio do log com uma escrita interrompida, e cortá-lo. Por isso, a regra 2 não depende só da versão do log. Versões de antes das permissões ou das cotas as ignoram (D2, D13).
 - **Bancos antigos:** os de antes das marcas atuais dos arquivos, `NTRCTL` e `NTRWAL`, não abrem. Os que têm essas marcas, mas são de antes dos exemplos, usam os mesmos números de versão, mas nenhum exemplo os cobre.

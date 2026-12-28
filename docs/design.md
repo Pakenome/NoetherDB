@@ -371,22 +371,26 @@ The two administration roles do not exist yet, as [listed above](#server-parts-s
 
 ### D17. Frozen disk format
 
-- **Decision:** the disk format is frozen: the names and contents of the data file, the `control` file and the log, and the records that the server stores for users, accesses and changes. The network protocol and the interfaces of the libraries are not part of this.
+- **Decision:** the disk format is frozen: the names and contents of the data file, the `control` file and the log, and the records that the server stores for users, accesses and changes. It also covers the `lock` files. The network protocol and the interfaces of the libraries are not part of this, nor are choices that every version reads the same way: the size of the log segments, how much the data file grows at a time, which free page is used first, and when a checkpoint runs.
 - **Reason:** whoever stores data has to be able to open it with a later version.
 
 Rules for changing it:
 
 1. **A new version opens the databases of this format,** with the same contents, whether they were closed or have to be recovered from the log.
 2. **What an older version cannot ignore gets a new version number.** It can ignore something only if it still reads and writes everything else correctly, and the new version can handle what it leaves behind.
-   - **In the storage,** the version of the `control` file goes up, and is written before anything else in the new format. The older version then refuses to open the database, with `UnsupportedVersion`, and changes no file. Pages and entries of the catalog have no version of their own, so this is the only way to protect them. If the log changes, its own version goes up too (D8).
+   - **In the storage,** the version of the `control` file goes up. The older version then refuses to open the database, with `UnsupportedVersion`, and changes no file. Pages and entries of the catalog have no version of their own, so this is the only way to protect them. If the log changes, the version of the batch or of the record, whichever changed, goes up too (D8).
+   - **In a database that already exists,** both copies in the `control` file get the new version before anything else is written in the new format. The order matters, because the current copy can be the only good one: first it is written again with the same bytes, then the new version goes to the other copy, and only then over the current one, with an `fsync` after each write. So a crash leaves either the old database whole or one that the older version refuses, and damage to one copy does not make it accept the other. In a new database, the `control` file is still the last one written.
    - **In the server,** the version of the record goes up.
-3. **What makes the refusal possible never changes place:** in each of the two copies in the `control` file, the marker and the version (bytes 0 to 7) and the CRC32 of bytes 0 to 43 (bytes 44 to 47); in the log, what D8 lists; in each record of a user or of a change, the version in the first byte.
-4. **Every new format gets example databases,** in `crates/noether-server/tests/format/`. The ones already there are never written again.
+   - **Raising a limit is also a change of format,** even if no byte changes place: the sizes of a batch (4 MiB), a record of the log (1 MiB), a namespace name (255 bytes), a key (512 bytes), a value (64 KiB) or a user name (64 bytes). An older version can take what is larger for damage.
+3. **What makes the refusal possible never changes place:** the name `control`, directly in the directory of the database, and its two copies, at bytes 0 and 4096; in each copy, the marker and the version (bytes 0 to 7) and the CRC32 of bytes 0 to 43 (bytes 44 to 47); in the log, what D8 lists; in each record of a user or of a change, the version in the first byte.
+4. **The locks stay the same:** the files named `lock`, in the directory of the database and in `wal`, and the kind of lock taken on them. Only they keep an older and a newer version from using the database at the same time, because the `control` file is read only when it opens.
+5. **Every new format gets example databases,** in `crates/noether-server/tests/format/`. The ones already there are never written again.
 
 The tests open a copy of each example and compare its contents. A separate reader, which shares no code with the database, also checks that new databases are still written in this format. Other tests raise each version and check the refusal. That nobody replaces an old example, or forgets to raise a version, depends on the review of each change.
 
 Limits:
 
+- **No way back:** once a version with a newer format changes the `control` file, the older one does not open the database any more. Going back needs a copy from before.
 - **Records of the server:** the storage opens before the server reads them, so its files can change, as in any opening, before the refusal. The users, accesses and changes stay the same. Only who reads a record refuses it: `--no-login` ignores users and accesses, the local commands do not refuse a user because of the version of the stored password, and a program that uses the storage directly reads neither. If only that version is newer, `set-password` replaces the password with one in its own format.
 - **Older development versions:** the ones from before the check of later versions refuse a newer `control` file, but can take a newer batch in the middle of the log for an interrupted write, and cut it. This is why rule 2 does not depend on the version of the log alone. Versions from before permissions or quotas ignore them (D2, D13).
 - **Older databases:** the ones from before the current markers of the files, `NTRCTL` and `NTRWAL`, do not open. The ones with these markers but from before the examples use the same version numbers, but no example covers them.
