@@ -126,8 +126,9 @@ Não há lock global da árvore. Restam três pontos compartilhados: a tabela do
 - **Motivo:** divide o custo do `fsync` entre clientes sem somar atraso quando a carga é baixa.
 - **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações e exige reinício. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
 - **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. O mesmo vale para um cliente que desiste de esperar.
-  - **Ela ainda pode ser feita mais tarde,** a não ser que o banco tenha parado. Basta o servidor estar ocupado, sem nada errado na rede. Então repetir um `put` ou `delete` idêntico só é seguro se a chave não mudar de novo enquanto a primeira escrita ainda puder ser feita, nem pelo mesmo cliente: uma escrita atrasada desfaz uma mudança mais nova, mesmo confirmada, sem nenhum aviso.
-  - **Não há um limite conhecido** para essa demora. Fechar a conexão não cancela o que o servidor já aceitou, e ler a chave antes não resolve, porque a escrita ainda pode ser feita depois da leitura. Um programa que não pode aceitar isso deve usar uma chave nova para cada mudança e nunca reutilizá-la.
+  - **Ela ainda pode ser feita mais tarde,** a não ser que o banco tenha parado, e desfazer uma mudança mais nova da mesma chave, mesmo confirmada, sem nenhum aviso. Basta o servidor estar ocupado, sem nada errado na rede. Não há um limite conhecido para essa demora.
+  - **Não há ordem entre conexões.** Fechar uma não cancela o que o servidor já aceitou dela, e uma escrita feita em outra pode passar na frente. Ler a chave antes não resolve, porque a escrita atrasada ainda pode ser feita depois da leitura.
+  - Repetir um `put` ou `delete` idêntico só é seguro se a chave não mudar de novo, nem pelo mesmo cliente.
 
 ### D8. Recuperação que não esconde corrupção
 

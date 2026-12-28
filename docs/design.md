@@ -126,8 +126,9 @@ There is no global tree lock. Three shared points remain: the cache table, which
 - **Reason:** it shares the cost of `fsync` between clients without adding delay under low load.
 - **WAL write or `fsync` failure:** the database stops accepting operations and requires a restart. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
 - **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. The same goes for a client that gives up waiting.
-  - **It can still be made later,** unless the database stopped. A busy server is enough for that, with nothing wrong in the network. So repeating an identical `put` or `delete` is safe only if the key does not change again while the first one can still be made, not even by the same client: a late one undoes a newer change, even a confirmed one, without any warning.
-  - **There is no known limit** for how long that takes. Closing the connection does not cancel what the server already accepted, and reading the key first does not help, because the write can still be made after the read. A program that cannot accept this should use a new key for each change, and never reuse it.
+  - **It can still be made later,** unless the database stopped, and undo a newer change of the same key, even a confirmed one, without any warning. A busy server is enough for that, with nothing wrong in the network. There is no known limit for how long it takes.
+  - **There is no order between connections.** Closing one does not cancel what the server already accepted from it, and a write made on another can come before. Reading the key first does not help, because the late write can still be made after the read.
+  - Repeating an identical `put` or `delete` is safe only if the key does not change again, not even by the same client.
 
 ### D8. Recovery that does not hide corruption
 
