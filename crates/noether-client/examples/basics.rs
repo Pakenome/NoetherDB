@@ -156,7 +156,8 @@ async fn change(
     };
     Ok(again.await.map_err(|error| match error {
         Error::UnknownOutcome(_) => error,
-        // This one was not made, but the first one may have been.
+        // This one was not made, even if it was refused, but the first one may have been. Only
+        // a confirmed write ends the doubt.
         error => Error::UnknownOutcome(Box::new(error)),
     })?)
 }

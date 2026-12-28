@@ -7,14 +7,14 @@ use std::process::{Command, Output, Stdio};
 use std::{fs, process};
 
 use noether_client::Client;
-use noether_protocol::{LEN, MAX_FRAME, frame_len};
+use noether_protocol::{ErrorCode, LEN, MAX_FRAME, Response, frame_len};
 use noether_server::{Rights, Server, Settings, create_namespace, create_user, grant};
 use noether_storage::{Db, Options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-// Its `main` is not used here.
+// Its `main` is not used from here: the program itself runs too.
 #[allow(dead_code)]
 #[path = "../examples/basics.rs"]
 mod basics;
@@ -45,6 +45,15 @@ enum Loses {
     Answer,
 }
 
+/// What the connections after that one find.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Works,
+    /// The login works, and the write is refused without getting to the server.
+    Refuses,
+    Unreachable,
+}
+
 async fn frame(input: &mut TcpStream) -> Vec<u8> {
     let mut frame = vec![0; LEN];
     input.read_exact(&mut frame).await.unwrap();
@@ -54,9 +63,8 @@ async fn frame(input: &mut TcpStream) -> Vec<u8> {
     frame
 }
 
-/// Loses the first connection after `requests` of them, that go one at a time. After that,
-/// either everything works, or nothing accepts connections.
-async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, comes_back: bool) -> SocketAddr {
+/// Loses the first connection after `requests` of them, that go one at a time.
+async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -71,7 +79,7 @@ async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, comes_back: b
             far.write_all(&request).await.unwrap();
             frame(&mut far).await;
         }
-        if !comes_back {
+        if then == Then::Unreachable {
             drop(listener);
             return;
         }
@@ -79,6 +87,17 @@ async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, comes_back: b
         loop {
             let (mut near, _) = listener.accept().await.unwrap();
             let mut far = TcpStream::connect(to).await.unwrap();
+            if then == Then::Refuses {
+                far.write_all(&frame(&mut near).await).await.unwrap();
+                near.write_all(&frame(&mut far).await).await.unwrap();
+                let request = frame(&mut near).await;
+                // After the length, the version and the kind.
+                let id = u64::from_le_bytes(request[6..14].try_into().unwrap());
+                let mut answer = Vec::new();
+                let refused = Response::Error(ErrorCode::Busy);
+                refused.encode(id, &mut answer).unwrap();
+                near.write_all(&answer).await.unwrap();
+            }
             let _ = copy_bidirectional(&mut near, &mut far).await;
         }
     });
@@ -172,7 +191,7 @@ async fn the_example_works() {
     let again = "nobody knows if the write was made (the connection is closed): again\n";
     for (requests, before) in [(2, ""), (14, "wrote")] {
         for loses in [Loses::Request, Loses::Answer] {
-            let through = unreliable(address, requests, loses, true).await;
+            let through = unreliable(address, requests, loses, Then::Works).await;
             let (result, shown) = run(through, "ana", &file).await;
             assert_eq!(result, Ok(()), "{loses:?}: {shown}");
             // With the request lost, only repeating it makes the change.
@@ -181,21 +200,27 @@ async fn the_example_works() {
             assert_eq!(shown.matches(again).count(), 1, "{shown}");
             assert_eq!(left(&client).await, [b""; 0], "{loses:?}");
 
-            // If it cannot connect again, the first one can still have been made.
-            let through = unreliable(address, requests, loses, false).await;
-            let (result, _) = run(through, "ana", &file).await;
-            let error = result.unwrap_err();
-            let expected = "the write may or may not have been made: could not connect";
-            assert!(error.starts_with(expected), "{error}");
+            // If the second one cannot be sent or is refused, the first one can still have
+            // been made.
             let made: &[&[u8]] = match (requests, loses) {
                 (2, Loses::Request) => &[b"example/1"],
                 (2, Loses::Answer) => &[b"example/1", b"example/2"],
                 (_, Loses::Request) => &[b"example/5"],
                 (_, Loses::Answer) => &[],
             };
-            assert_eq!(left(&client).await, made, "{loses:?}");
-            for key in made {
-                client.delete(b"app", key).await.unwrap();
+            for (then, cause) in [
+                (Then::Unreachable, "could not connect"),
+                (Then::Refuses, "the server refused: the server is busy"),
+            ] {
+                let through = unreliable(address, requests, loses, then).await;
+                let (result, _) = run(through, "ana", &file).await;
+                let error = result.unwrap_err();
+                let expected = format!("the write may or may not have been made: {cause}");
+                assert!(error.starts_with(&expected), "{error}");
+                assert_eq!(left(&client).await, made, "{loses:?} {then:?}");
+                for key in made {
+                    client.delete(b"app", key).await.unwrap();
+                }
             }
         }
     }
@@ -259,6 +284,12 @@ async fn the_example_works() {
         other(&db),
         [Some(b"other".to_vec()), Some(b"other".to_vec())]
     );
+    // Straight from the database, not from what the example or a client says.
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for n in 1..=5 {
+        assert_eq!(app.get(format!("example/{n}").as_bytes()).unwrap(), None);
+    }
+    drop(app);
     db.verify().unwrap();
     db.close().unwrap();
 }
