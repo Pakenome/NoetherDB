@@ -3077,3 +3077,41 @@ fn fail_while_running(disks: &Disks, user: &str, password: &str, other: (&str, &
     }
     assert!(half > 0);
 }
+
+/// As when the disk fills up between the record of a new password and the password. The
+/// database still works then, so the server can read the old one.
+#[test]
+fn a_half_done_password_change_ends_the_user_even_if_the_database_still_works() {
+    let old = with_bia();
+    let db = old.open();
+    before_numbers(&db);
+    db.close().unwrap();
+    for disks in [with_bia(), old] {
+        for (user, password, other) in [("bia", "old", ("ana", "x")), ("ana", "x", ("bia", "old"))]
+        {
+            let db = Arc::new(disks.copy().open());
+            let logins = Logins::new(Users::load(&db).unwrap(), &Settings::default());
+            let logins = Arc::new(logins);
+            let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+            let users = &logins.users;
+            let open = users.log_in(user, password).unwrap();
+            let stays = users.log_in(other.0, other.1).unwrap();
+            let result = live.change(user, |db, user| {
+                let mut permissions = Permissions::load(db)?;
+                permissions.number_passwords(db)?;
+                permissions.record(db, user, Action::SetPassword)?;
+                Err::<(), _>(UserError::Storage(Error::DiskFull))
+            });
+            assert!(matches!(result, Err(UserError::Storage(Error::DiskFull))));
+            assert!(open.with_access(|_| ()).is_none(), "{user}");
+            assert!(users.verify(user, password).is_none(), "{user}");
+            assert!(stays.with_access(|_| ()).is_some());
+            assert!(users.verify(other.0, other.1).is_some());
+            // Repeating it solves it, without starting the server again.
+            live.change(user, |db, user| set_password(db, user, "new"))
+                .unwrap();
+            assert!(users.verify(user, "new").is_some());
+            assert!(users.verify(user, password).is_none());
+        }
+    }
+}
