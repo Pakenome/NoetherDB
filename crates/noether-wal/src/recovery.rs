@@ -1,5 +1,5 @@
 use crate::format::{
-    self, ALIGNMENT, HEADER, Parsed, exceeds_one_batch, has_later_header, read_batch, segment_name,
+    self, ALIGNMENT, Later, Parsed, exceeds_one_batch, find_later, read_batch, segment_name,
     segment_number,
 };
 use crate::{Dir, Error, LogFile, Lsn, Result};
@@ -128,7 +128,7 @@ fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {
             let batch = match read_batch(&file, size, offset, database)? {
                 Parsed::Valid(batch) => batch,
                 Parsed::Foreign => return Err(Error::WrongDatabase),
-                Parsed::OtherVersion if offset == 0 => return Err(Error::UnsupportedVersion),
+                Parsed::OtherVersion => return Err(Error::UnsupportedVersion),
                 _ => {
                     scan.segments.push(segment);
                     scan.broken = Some((index, offset));
@@ -201,9 +201,11 @@ fn ensure_interrupted_write<D: Dir>(
         return refuse("more than one damaged batch");
     }
     let mut next = offset + ALIGNMENT;
-    while next + HEADER as u64 <= broken.size {
-        if has_later_header(&file, next, database, broken.number, sequence)? {
-            return refuse("damaged batch followed by another one");
+    while next < broken.size {
+        match find_later(&file, broken.size, next, database, broken.number, sequence)? {
+            Later::Nothing => {}
+            Later::Batch => return refuse("damaged batch followed by another one"),
+            Later::OtherVersion => return Err(Error::UnsupportedVersion),
         }
         next += ALIGNMENT;
     }

@@ -15,6 +15,10 @@
 //! | 56 | 4 | zero |
 //! | 60 | 4 | CRC32 of bytes 0 to 60 and the payload |
 //! | 64 | | payload: for each record, a 4-byte length and its bytes |
+//!
+//! Bytes 0 to 24 are the same in every version, so that any of them can tell a batch of
+//! another one from an interrupted write. Changing them would make older versions cut
+//! acknowledged data.
 
 use std::io;
 
@@ -26,6 +30,8 @@ pub const ALIGNMENT: u64 = 4096;
 pub const MAX_RECORD: usize = 1 << 20;
 
 pub(crate) const HEADER: usize = 64;
+/// Start of the header that is the same in every version.
+pub(crate) const FIXED: usize = 24;
 pub(crate) const RECORD_PREFIX: usize = 4;
 /// Largest payload of a batch. Recovery rejects anything above it before allocating.
 pub(crate) const MAX_PAYLOAD: usize = 4 << 20;
@@ -72,9 +78,38 @@ pub(crate) enum Parsed {
     Valid(Batch),
     /// Intact, but written by another database. Only reported at offset 0.
     Foreign,
-    /// Header of a format version this code does not know.
+    /// Header of a format version this code does not know. Its batch may be incomplete.
     OtherVersion,
     Invalid,
+}
+
+/// What is after the damaged end of a segment.
+pub(crate) enum Later {
+    Nothing,
+    /// Header of a later batch, even if that one is damaged.
+    Batch,
+    /// Header of a format version this code does not know.
+    OtherVersion,
+}
+
+/// Header at `offset`, with zeros after the end of the file. `None` if there is not
+/// even its fixed part.
+fn read_header(file: &impl LogFile, size: u64, offset: u64) -> io::Result<Option<[u8; HEADER]>> {
+    let len = size.saturating_sub(offset).min(HEADER as u64) as usize;
+    let mut h = [0; HEADER];
+    if len < FIXED {
+        return Ok(None);
+    }
+    file.read_exact_at(&mut h[..len], offset)?;
+    Ok(Some(h))
+}
+
+fn is_other_version(h: &[u8; HEADER]) -> bool {
+    &h[..6] == MAGIC && h[6..8] != VERSION.to_le_bytes()
+}
+
+fn is_of(h: &[u8; HEADER], database: &[u8; 16]) -> bool {
+    &h[8..FIXED] == database
 }
 
 fn padded(len: usize) -> u64 {
@@ -109,21 +144,20 @@ pub(crate) fn read_batch(
     database: &[u8; 16],
 ) -> io::Result<Parsed> {
     let available = size.saturating_sub(offset);
-    if available < HEADER as u64 {
+    let Some(h) = read_header(file, size, offset)? else {
+        return Ok(Parsed::Invalid);
+    };
+    let ours = is_of(&h, database);
+    if &h[..6] != MAGIC || (!ours && offset > 0) {
+        // Only offset 0 is sure to be a header. Elsewhere this can be user data,
+        // which must not make recovery read a payload for every block, nor refuse
+        // the log because of a version.
         return Ok(Parsed::Invalid);
     }
-    let mut h = [0; HEADER];
-    file.read_exact_at(&mut h, offset)?;
-    if &h[0..6] != MAGIC {
-        return Ok(Parsed::Invalid);
-    }
-    if h[6..8] != VERSION.to_le_bytes() {
+    if is_other_version(&h) {
         return Ok(Parsed::OtherVersion);
     }
-    let ours = &h[8..24] == database;
-    if !ours && offset > 0 {
-        // Only offset 0 is sure to be a header. Elsewhere this can be user data,
-        // which must not make recovery read a payload for every block.
+    if available < HEADER as u64 {
         return Ok(Parsed::Invalid);
     }
     let payload_len = u32_at(&h, 48) as usize;
@@ -179,24 +213,30 @@ pub(crate) fn exceeds_one_batch(
     Ok(is_header && padded(HEADER + u32_at(&h, 48) as usize) < available)
 }
 
-/// Whether a header of this segment, later than `sequence`, is at `offset`, even
-/// if its batch is damaged.
+/// Looks at `offset` for a header of this segment, later than `sequence`, or of another
+/// version, where only the fixed part means something.
 ///
 /// The database identifier is secret, so user data cannot imitate one.
-pub(crate) fn has_later_header(
+pub(crate) fn find_later(
     file: &impl LogFile,
+    size: u64,
     offset: u64,
     database: &[u8; 16],
     segment: u64,
     sequence: Option<u64>,
-) -> io::Result<bool> {
-    let mut h = [0; HEADER];
-    file.read_exact_at(&mut h, offset)?;
-    Ok(
-        &h[8..24] == database
-            && u64_at(&h, 24) == segment
-            && u64_at(&h, 32) > sequence.unwrap_or(0),
-    )
+) -> io::Result<Later> {
+    let Some(h) = read_header(file, size, offset)? else {
+        return Ok(Later::Nothing);
+    };
+    Ok(if !is_of(&h, database) {
+        Later::Nothing
+    } else if is_other_version(&h) {
+        Later::OtherVersion
+    } else if u64_at(&h, 24) == segment && u64_at(&h, 32) > sequence.unwrap_or(0) {
+        Later::Batch
+    } else {
+        Later::Nothing
+    })
 }
 
 fn well_formed(batch: &Batch) -> bool {
