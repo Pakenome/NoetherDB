@@ -12,6 +12,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::access::finish_removals;
 use crate::connection::{self, Shared};
+use crate::live::{UserChanges, WhileRunning};
 use crate::login::Logins;
 use crate::protocol::MAX_FRAME;
 use crate::users::Users;
@@ -141,6 +142,8 @@ pub struct Server {
     settings: Settings,
     /// Without it, there is no login.
     logins: Option<Arc<Logins>>,
+    /// The same.
+    live: Option<WhileRunning>,
 }
 
 impl Server {
@@ -184,17 +187,26 @@ impl Server {
         check(&settings)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let workers = Workers::start(db, settings.threads, settings.queue)?;
+        let live = logins.as_ref();
+        let live = live.map(|logins| WhileRunning::new(workers.db(), Arc::clone(logins)));
         Ok(Server {
             listener,
             workers,
             settings,
             logins,
+            live,
         })
     }
 
     /// Address where it listens.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// Changes users and access while the server runs, with effect on the connections
+    /// already open. There is none without login, where permissions do not apply.
+    pub fn user_changes(&self) -> Option<UserChanges> {
+        self.live.as_ref().map(WhileRunning::changes)
     }
 
     /// Answers clients until `stop` ends.
@@ -207,6 +219,7 @@ impl Server {
             workers,
             settings,
             logins,
+            live,
         } = self;
         let (stopping, stopped) = watch::channel(false);
         let shared = Arc::new(Shared {
@@ -251,7 +264,12 @@ impl Server {
         connections.shutdown().await;
         // The threads stop when nobody can send them anything else.
         drop(shared);
-        let finished = spawn_blocking(move || workers.finish()).await;
+        let finished = spawn_blocking(move || {
+            // It also has the database.
+            drop(live);
+            workers.finish()
+        });
+        let finished = finished.await;
         finished.expect("the threads never panic")
     }
 }

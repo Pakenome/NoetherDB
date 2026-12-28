@@ -1,7 +1,8 @@
 //! The part of the queue that each user can have (D10).
 
 use super::*;
-use crate::users::create_user;
+use crate::live::Live;
+use crate::users::{create_user, remove_user, set_password};
 
 const SHARE: u64 = 6;
 
@@ -507,6 +508,355 @@ fn places_come_back_when_the_queue_is_full() {
         }
     }
     assert_eq!(server.free_places("ana"), 256);
+    drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// A new password or a removal closes the connections, but what they had started still
+/// holds its places until it ends. So nobody gets more by coming back.
+#[test]
+fn closed_connections_keep_their_places_until_their_requests_end() {
+    for is_removed in [false, true] {
+        let mut server = start_shared(settings());
+        let mut many: Vec<_> = (0..3).map(|_| server.connect_as("ana")).collect();
+        let mut other = server.connect_as("bob");
+        server.hold();
+        for (first, client) in (1..).step_by(2).zip(&mut many) {
+            client.send_puts(first..=first + 1);
+            server.wait_until_applied(first..=first + 1);
+        }
+        match is_removed {
+            true => server.logins.users.forget("ana"),
+            false => server.logins.users.end_sessions("ana"),
+        }
+        for client in &mut many {
+            client.expect_end();
+        }
+        assert_eq!(server.free_places("ana"), 0);
+        // They all count together with the ones of a new connection.
+        let mut back = (!is_removed).then(|| server.connect_as("ana"));
+        if let Some(back) = &mut back {
+            back.send_get(1, b"other", b"old");
+            back.expect_all(1..=1, &BUSY);
+        }
+        other.send_get(1, b"other", b"old");
+        other.expect_all(1..=1, &Response::Value(b"1"));
+
+        server.release(false);
+        server.wait_for_places("ana", SHARE);
+        if let Some(back) = &mut back {
+            server.hold();
+            back.send_puts(11..=10 + SHARE);
+            server.wait_until_applied(11..=10 + SHARE);
+            back.send_puts(100..=100);
+            back.expect_all(100..=100, &BUSY);
+            server.release(false);
+            back.expect_all(11..=10 + SHARE, &Response::Done);
+        }
+        drop((many, other, back));
+        server.stop(true).join().unwrap().close().unwrap();
+    }
+}
+
+/// Real changes, at any moment of the requests. Every place comes back,
+/// wherever its request was: in the queue, in a thread, or with an answer never sent.
+#[test]
+fn every_place_comes_back_after_each_change() {
+    let mut server = start_shared(settings());
+    let db = Arc::clone(server.db.as_ref().unwrap());
+    let live = Live::new(db, Arc::clone(&server.logins));
+    for round in 0..24_u64 {
+        let mut many: Vec<_> = (0..3).map(|_| server.connect_as("ana")).collect();
+        for (client, first) in many.iter_mut().zip([1, 11, 21]) {
+            client.send_puts(first..=first + 3);
+        }
+        thread::sleep(Duration::from_micros(round * 200));
+        live.change("ana", |db, user| set_password(db, user, PASSWORD))
+            .unwrap();
+        // The clients are still there, so only the change gives the places back.
+        server.wait_for_places("ana", SHARE);
+    }
+    let mut many: Vec<_> = (0..3).map(|_| server.connect_as("bob")).collect();
+    for (client, first) in many.iter_mut().zip([1, 11, 21]) {
+        client.send_puts(first..=first + 3);
+    }
+    live.change("bob", remove_user).unwrap();
+    server.wait_for_places("bob", SHARE);
+    drop((many, live));
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// Random changes against a simple model, with requests on their way during each one.
+/// Every connection is checked after each change, and another user never notices.
+#[test]
+fn live_changes_match_a_simple_model() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    const SPACES: [&[u8]; 2] = [b"app", b"other"];
+    const PIPELINED: u64 = SHARE - 1;
+    struct Person {
+        /// `None` after a removal.
+        password: Option<String>,
+        /// Reading and writing, in each namespace.
+        rights: [[bool; 2]; 2],
+        clients: Vec<Client>,
+    }
+    let mut server = start_shared(settings());
+    let live = Live::new(
+        Arc::clone(server.db.as_ref().unwrap()),
+        Arc::clone(&server.logins),
+    );
+    let mut rng = 7_u64;
+    let mut below = |n: u64| {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695);
+        (rng >> 33) % n
+    };
+    let request = |space: usize, writes: usize| match writes {
+        0 => Request::Get {
+            namespace: SPACES[space],
+            key: b"old",
+        },
+        _ => Request::Put {
+            namespace: SPACES[space],
+            key: b"old",
+            value: b"1",
+        },
+    };
+    let was_allowed = |frame: &[u8]| {
+        let (id, response) = Response::decode(frame).unwrap();
+        let allowed = match response {
+            Response::Done | Response::Value(b"1") => true,
+            Response::Error(ErrorCode::NoAccess) => false,
+            other => panic!("{other:?}"),
+        };
+        (id, allowed)
+    };
+    let log_in = |server: &Running, user: &str, password: &str| {
+        let mut client = Client(TcpStream::connect(server.address).unwrap());
+        client.0.set_read_timeout(Some(PATIENCE)).unwrap();
+        client.send(1, Request::Login { user, password });
+        let frame = client.receive();
+        let is_in = Response::decode(&frame).unwrap().1 == Response::Done;
+        is_in.then_some(client)
+    };
+    let mut calm = server.connect_as("ana");
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for id in 1.. {
+                calm.send_get(id, b"app", b"old");
+                calm.expect_all(id..=id, &Response::Value(b"1"));
+                if is_over.load(SeqCst) {
+                    break;
+                }
+            }
+        });
+        let _over = Over(&is_over);
+        for round in 0..3 {
+            // The last step of the first round removes `eve`.
+            let users = match round {
+                0 => &["eve", "bob"][..],
+                _ => &["bob"],
+            };
+            let mut people: Vec<_> = users
+                .iter()
+                .map(|_| Person {
+                    password: Some(PASSWORD.into()),
+                    rights: [[true; 2]; 2],
+                    clients: Vec::new(),
+                })
+                .collect();
+            for (user, person) in users.iter().zip(&mut people) {
+                // As it was left by the round before.
+                live.change(user, |db, user| set_password(db, user, PASSWORD))
+                    .unwrap();
+                for space in SPACES {
+                    let (read, write) = (true, true);
+                    live.change(user, |db, user| {
+                        crate::grant(db, user, space, Rights { read, write })
+                    })
+                    .unwrap();
+                }
+                person.clients = (0..2)
+                    .map(|_| log_in(&server, user, PASSWORD).unwrap())
+                    .collect();
+            }
+            let steps = 25;
+            for step in 0..steps {
+                let is_removal = round == 0 && step + 1 == steps;
+                let who = match is_removal {
+                    true => 0,
+                    false => below(users.len() as u64) as usize,
+                };
+                let (user, context) = (users[who], format!("round {round}, step {step}"));
+                let (space, writes) = (below(2) as usize, below(2) as usize);
+                let person = &mut people[who];
+                let before = person.rights[space][writes];
+                // These arrive before, during or after the change.
+                let first = 10_000 * (step + 1);
+                let sent = first..first + PIPELINED;
+                if let Some(client) = person.clients.first_mut() {
+                    for id in sent.clone() {
+                        client.send(id, request(space, writes));
+                    }
+                }
+                let rights = [(true, false), (false, true), (true, true)][below(3) as usize];
+                let rights = Rights {
+                    read: rights.0,
+                    write: rights.1,
+                };
+                let kind = if is_removal { 9 } else { below(9) };
+                let old_password = person.password.clone();
+                match kind {
+                    0..7 => {
+                        let gives = kind < 3;
+                        live.change(user, |db, user| match gives {
+                            true => crate::grant(db, user, SPACES[space], rights),
+                            false => crate::revoke(db, user, SPACES[space], rights),
+                        })
+                        .unwrap();
+                        for (had, changed) in person.rights[space]
+                            .iter_mut()
+                            .zip([rights.read, rights.write])
+                        {
+                            *had = if changed { gives } else { *had };
+                        }
+                        // The ones that were accepted before the change come first.
+                        let mut answers: Vec<_> = sent
+                            .map(|_| was_allowed(&person.clients[0].receive()))
+                            .collect();
+                        answers.sort_unstable();
+                        let after = person.rights[space][writes];
+                        let turn = answers.partition_point(|(_, allowed)| *allowed == before);
+                        for (id, allowed) in &answers[turn..] {
+                            assert_eq!(*allowed, after, "{context}: {id} in {answers:?}");
+                        }
+                    }
+                    7 | 8 => {
+                        let new = format!("password {round} {step}");
+                        live.change(user, |db, user| set_password(db, user, &new))
+                            .unwrap();
+                        person.password = Some(new);
+                    }
+                    _ => {
+                        live.change(user, remove_user).unwrap();
+                        person.password = None;
+                    }
+                }
+                if person.password != old_password {
+                    // Some of what was sent can have been answered already.
+                    for mut client in person.clients.drain(..) {
+                        let mut rest = Vec::new();
+                        if let Err(e) = client.0.read_to_end(&mut rest) {
+                            let is_open =
+                                matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                            assert!(!is_open, "{context}: still open");
+                        }
+                    }
+                    let old = old_password.unwrap();
+                    assert!(log_in(&server, user, &old).is_none(), "{context}");
+                }
+                if let Some(password) = &person.password {
+                    while person.clients.len() < 2 {
+                        let client = log_in(&server, user, password);
+                        person.clients.push(client.expect(&context));
+                    }
+                }
+                // Everyone, and not only who changed.
+                for person in &mut people {
+                    for client in &mut person.clients {
+                        for (space, rights) in person.rights.iter().enumerate() {
+                            for (writes, expected) in rights.iter().enumerate() {
+                                client.send(1, request(space, writes));
+                                let answer = was_allowed(&client.receive());
+                                assert_eq!(answer, (1, *expected), "{context}");
+                            }
+                        }
+                    }
+                }
+                server.wait_for_places(user, SHARE);
+            }
+            // What is stored is what the connections had.
+            let stored = crate::list_users(server.db.as_ref().unwrap()).unwrap();
+            for (user, person) in users.iter().zip(&people) {
+                let found = stored.iter().find(|found| found.name == *user);
+                assert_eq!(found.is_some(), person.password.is_some());
+                let Some(found) = found else { continue };
+                for (space, rights) in SPACES.iter().zip(person.rights) {
+                    let access = found.access.get(*space).copied().unwrap_or_default();
+                    assert_eq!([access.read, access.write], rights);
+                }
+            }
+        }
+    });
+    drop((calm, live));
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// The answers fill every buffer, and the server would wait for this client for longer
+/// than the test does. A new password closes the connection all the same.
+#[test]
+fn a_client_that_never_receives_is_closed_too() {
+    let mut settings = settings();
+    settings.answer_deadline = 10 * PATIENCE;
+    let mut server = start_shared(settings);
+    let live = Live::new(
+        Arc::clone(server.db.as_ref().unwrap()),
+        Arc::clone(&server.logins),
+    );
+    let mut client = server.connect_as("ana");
+    let (namespace, key, value) = (&b"other"[..], &b"large"[..], &vec![7; 60_000][..]);
+    let put = Request::Put {
+        namespace,
+        key,
+        value,
+    };
+    client.send(1, put);
+    client.expect_all(1..=1, &Response::Done);
+    // More than the system keeps for a connection.
+    let feeder = client.0.try_clone().unwrap();
+    feeder.set_write_timeout(Some(PATIENCE)).unwrap();
+    let feeding = thread::spawn(move || {
+        let mut feeder = Client(feeder);
+        for id in 2.. {
+            let mut out = Vec::new();
+            Request::Get { namespace, key }
+                .encode(id, &mut out)
+                .unwrap();
+            if feeder.0.write_all(&out).is_err() {
+                break;
+            }
+        }
+    });
+    server.wait_for_places("ana", 0);
+    live.change("ana", |db, user| set_password(db, user, PASSWORD))
+        .unwrap();
+    server.wait_for_places("ana", SHARE);
+    feeding.join().unwrap();
+    drop((client, live));
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// It only waits for its answers, and the server no longer reads from it.
+#[test]
+fn a_client_that_finished_sending_is_closed_too() {
+    let mut server = start_shared(settings());
+    let mut client = server.connect_as("ana");
+    server.hold();
+    client.send_puts(1..=2);
+    server.wait_until_applied(1..=2);
+    client.0.shutdown(std::net::Shutdown::Write).unwrap();
+    // So that the server sees it. If it does not in time, this still passes.
+    thread::sleep(Duration::from_millis(100));
+    server.logins.users.end_sessions("ana");
+    client.expect_end();
+    server.release(false);
+    server.wait_for_places("ana", SHARE);
     drop(client);
     server.stop(true).join().unwrap().close().unwrap();
 }
