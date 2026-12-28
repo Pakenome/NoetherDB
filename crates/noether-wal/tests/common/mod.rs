@@ -241,17 +241,6 @@ impl Disk {
         self.state().computer().is_off
     }
 
-    /// Every read fails after this many, until [`Disk::heal`].
-    pub fn fail_read_after(&self, reads: usize) {
-        self.state().reads_before_failure = Some(reads);
-    }
-
-    /// Operations that failed on purpose since the last [`Disk::heal`], also for lack
-    /// of space, but not for lack of power.
-    pub fn failures(&self) -> usize {
-        self.state().failures
-    }
-
     /// Changes bytes that are already on the disk, also for who has the file open.
     pub fn damage(&self, name: &str, offset: usize, change: impl Fn(u8) -> u8, len: usize) {
         let file = Arc::clone(&self.state().files[name]);
@@ -308,6 +297,17 @@ impl Disk {
         while self.state().questions < enough && start.elapsed() < Duration::from_millis(600) {
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Every read fails after this many, until [`Disk::heal`].
+    pub fn fail_read_after(&self, reads: usize) {
+        self.state().reads_before_failure = Some(reads);
+    }
+
+    /// Operations that failed on purpose since the last [`Disk::heal`], also for lack
+    /// of space, but not for lack of power.
+    pub fn failures(&self) -> usize {
+        self.state().failures
     }
 
     pub fn fail_sync_after(&self, syncs: usize) {
@@ -590,8 +590,8 @@ impl LogFile for SimFile {
         let mut contents = self.contents.lock().unwrap();
         let dirty = std::mem::take(&mut contents.dirty);
         if count_down(&mut state.syncs_before_failure) {
-            // Like Linux: the changes are forgotten and the next sync succeeds.
             state.failures += 1;
+            // Like Linux: the changes are forgotten and the next sync succeeds.
             return Err(injected());
         }
         state.syncs += 1;

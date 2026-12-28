@@ -241,6 +241,32 @@ fn a_path_that_cannot_be_used_is_not_told_as_in_use() {
     assert!(matches!(e, Error::Io(_)), "{e:?}");
 }
 
+/// The message is right for both directories, and does not have the path.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_others_can_use_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("not-private");
+    Db::open(&folder.0, Options::default()).unwrap();
+    for path in [folder.0.clone(), folder.0.join("wal")] {
+        let set_mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        for mode in [0o750, 0o705] {
+            set_mode(mode);
+            let e = Db::open(&folder.0, Options::default()).unwrap_err();
+            let Error::Io(cause) = &e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+            let expected = "a directory of the database is accessible to other users";
+            assert_eq!(cause.to_string(), expected, "{mode:o}");
+            let shown = format!("{e} {e:?}");
+            assert!(!shown.contains("not-private"), "{shown}");
+        }
+        set_mode(0o700);
+    }
+    Db::open(&folder.0, Options::default()).unwrap();
+}
+
 /// An intact page with a change that the log never had is damage, and not a mistake of
 /// this crate.
 #[test]

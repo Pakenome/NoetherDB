@@ -46,11 +46,12 @@ fn a_healthy_database_is_never_told_as_damaged() {
     drop(db);
     let mut rng = Rng(1);
     let (mut cuts, mut interrupted) = (0, 0);
-    // Usually three rounds. It goes on only until some end of the log was cut.
-    for round in 0..25u64 {
-        if round >= 3 && cuts > 0 {
-            break;
-        }
+    let mut rounds = 0;
+    // Usually a few rounds. It goes on only until some end of the log was cut, which
+    // depends on the threads: with two cores, it was about one round in ten.
+    while rounds < 3 || (cuts == 0 && rounds < 100) {
+        let round = rounds;
+        rounds += 1;
         let db = open(&disks).unwrap();
         let (stop, writes) = (AtomicBool::new(false), AtomicU64::new(0));
         let crashed = thread::scope(|scope| {
@@ -79,7 +80,13 @@ fn a_healthy_database_is_never_told_as_damaged() {
         });
         drop(db);
         let copy = || (crashed.0.snapshot(), crashed.1.snapshot());
-        cuts += u32::from(check(&copy(), "after the cut"));
+        let was_cut = check(&copy(), "after the cut");
+        cuts += u32::from(was_cut);
+        if round >= 3 && !was_cut {
+            // Only the cut is still missing, so the slow part is not repeated.
+            disks = crashed;
+            continue;
+        }
         // The power goes out again during the recovery, or just after it.
         for after in [0, 1, 2, 3, 5, 9, 20, 60, 200] {
             for which in 0..2 {
@@ -107,5 +114,5 @@ fn a_healthy_database_is_never_told_as_damaged() {
     }
     // Otherwise it proves nothing.
     assert!(cuts > 0 && interrupted > 0, "{cuts} {interrupted}");
-    println!("{cuts} cuts of the log, {interrupted} interrupted openings");
+    println!("{rounds} rounds, {cuts} cuts of the log, {interrupted} interrupted openings");
 }

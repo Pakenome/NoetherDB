@@ -10,12 +10,12 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
-use crate::access::finish_removals;
+use crate::access::{finish_removals, list_users};
 use crate::connection::{self, Shared};
 use crate::live::{UserChanges, WhileRunning};
 use crate::login::Logins;
 use crate::protocol::MAX_FRAME;
-use crate::users::Users;
+use crate::users::{UserError, Users};
 use crate::work::{Workers, lock};
 
 /// Pause after the system refuses to accept a connection, which usually means that
@@ -150,17 +150,29 @@ impl Server {
     /// Listens on `127.0.0.1`. Port zero lets the system choose one. Every connection
     /// has to log in before anything else.
     ///
-    /// Fails if there is no user: see [`crate::create_user`]. Each user can only
-    /// read and write what [`crate::grant`] gave them.
+    /// Fails if there is no user who can log in: see [`crate::create_user`] and
+    /// [`crate::UserInfo::has_current_password`]. Each user can only read and write what
+    /// [`crate::grant`] gave them.
     pub async fn bind(db: Db, port: u16, settings: Settings) -> io::Result<Self> {
         check(&settings)?;
-        let loading = spawn_blocking(move || Users::load(&db).map(|users| (db, users)));
+        let loading = spawn_blocking(move || {
+            let users = Users::load(&db)?;
+            let is_new = users.is_empty() && list_users(&db)?.is_empty();
+            Ok::<_, UserError>((db, users, is_new))
+        });
         let loaded = loading.await.map_err(io::Error::other)?;
-        let (db, users) = loaded.map_err(io::Error::other)?;
-        if users.is_empty() {
+        let (db, users, is_new) = loaded.map_err(io::Error::other)?;
+        if is_new {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "there is no user yet; create the first one with create-user",
+            ));
+        }
+        if users.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no user can log in: no stored password is from the last change of it; \
+                 use set-password",
             ));
         }
         let logins = Arc::new(Logins::new(users, &settings));
