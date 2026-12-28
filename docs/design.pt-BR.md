@@ -133,6 +133,7 @@ Formato do log:
 
 - O WAL é dividido em segmentos numerados, que não são reutilizados.
 - Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do cabeçalho e dos registros. O layout exato está em `crates/noether-wal/src/format.rs`.
+- **Fixo em todas as versões:** a marca, a versão do formato e o identificador do banco, que são os bytes 0 a 23 de um lote, nunca mudam de lugar. O resto pode mudar. O primeiro byte de cada registro do storage é sempre a versão dele.
 - Um registro tem até 1 MiB e um lote, até 4 MiB. Quando o próximo lote está cheio, novas escritas esperam.
 
 Recuperação:
@@ -140,7 +141,12 @@ Recuperação:
 - **Decisão:** a leitura para no primeiro lote inválido. O banco se recusa a iniciar se algo mostrar que não foi uma única escrita interrompida: outro segmento depois dele, mais bytes do que o lote ocuparia ou o cabeçalho de um lote posterior em um dos próximos múltiplos de 4 KiB.
 - **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
 - **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
-- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo.
+- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo. Um lote confirmado com o cabeçalho danificado também é perdido, com aviso, se só o comecinho do lote seguinte chegou ao disco: até o número de sequência, que termina no byte 40, esse começo pode não bastar para provar que havia outro lote.
+- **Versões posteriores:** um lote com o identificador deste banco e outra versão do formato nunca é tratado como escrita interrompida, mesmo incompleto ou depois de um lote danificado. O banco se recusa a iniciar, com um erro próprio (`UnsupportedVersion`), e nenhum arquivo muda. Depois de uma queda, o storage também confere a versão de cada registro que vai aplicar, antes de mudar os arquivos dele. Isso lê essa parte do log mais uma vez.
+  - **Limite:** se menos que os primeiros 24 bytes do lote chegaram ao disco, nada diz o que ele era, e ele é descartado como final incompleto.
+  - **Limite:** o mesmo erro também pode ser dano. Um bit trocado na versão de um lote parece outra versão, e recusar é o lado seguro.
+  - **Limite:** o log é aberto antes de o storage ver os registros. Se ele termina em um lote incompleto desta versão, esse final é descartado mesmo quando um registro anterior é recusado em seguida. Ele nunca foi confirmado, e todos os registros confirmados ficam como estavam.
+  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado.
 - **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina. Com o banco aberto, cada página lida do disco passa pela mesma verificação, e uma com posição que o log não tem é informada como dano. Uma página que já está na memória não é verificada de novo.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.

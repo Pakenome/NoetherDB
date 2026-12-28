@@ -92,6 +92,7 @@ fn damage_to_acknowledged_batches_is_never_silent() {
             match open(&disk) {
                 Ok(wal) => {
                     assert_eq!(batch, 3, "damage in batch {batch}, byte {at} was hidden");
+                    assert!(!(6..8).contains(&at));
                     assert_eq!(read(&wal), records[..3]);
                     assert!(wal.discarded().is_some());
                 }
@@ -99,8 +100,11 @@ fn damage_to_acknowledged_batches_is_never_silent() {
                     assert!(batch < 3);
                     assert_eq!(disk.contents(&name), bytes, "a refused log was changed");
                 }
-                // The version field at the start of a segment.
-                Err(Error::UnsupportedVersion) => assert!(start == 0 && (6..8).contains(&at)),
+                // Another version is never taken for an interrupted write.
+                Err(Error::UnsupportedVersion) => {
+                    assert!((6..8).contains(&at));
+                    assert_eq!(disk.contents(&name), bytes, "a refused log was changed");
+                }
                 Err(e) => panic!("unexpected error: {e}"),
             }
         }
