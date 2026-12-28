@@ -23,7 +23,8 @@ use crate::MAX_KEY;
 
 pub(crate) type PageId = u64;
 
-/// Size of a page, in bytes. Quotas count pages.
+/// Size of a page, in bytes. Quotas count pages. It is part of the format of the files,
+/// so it is not an option.
 pub const PAGE_SIZE: usize = 4096;
 pub(crate) const HEADER: usize = 40;
 /// Largest leaf cell. Four fit in a page, so a split always makes enough room.

@@ -540,8 +540,12 @@ fn a_user_is_created_completely_or_not_at_all() {
         let mut command = program(&create, &folder.0);
         command.stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = command.spawn().unwrap();
-        thread::sleep(whole * step / 9);
-        let _ = child.kill();
+        // The last one is never cut: on a slow computer, all the others can be cut before
+        // the user is there.
+        if step < 11 {
+            thread::sleep(whole * step / 9);
+            let _ = child.kill();
+        }
         child.wait().unwrap();
         let (mut child, address) = match run_program(&["--port", "0"], &folder.0) {
             Ok(running) => {

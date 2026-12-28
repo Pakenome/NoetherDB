@@ -61,7 +61,7 @@ fn fill(space: &Namespace<'_, Disk>, seed: u8, keys: u16) -> Model {
 fn wait_until_freed(db: &Db<Disk>, pages: u64, context: &str) {
     let start = Instant::now();
     loop {
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0, "{context}");
         if report.pages == pages {
             return;
@@ -159,14 +159,14 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
     let (data, log) = <(Disk, Disk)>::default();
     let db = open(&data, &log).unwrap();
     let kept = fill(&db.create_namespace(b"kept").unwrap(), 1, 60);
-    let kept_pages = db.verify().unwrap().pages;
+    let kept_pages = db.verify_shared().unwrap().pages;
     let gone = fill(&db.create_namespace(b"gone").unwrap(), 2, 400);
-    let all_pages = db.verify().unwrap().pages;
+    let all_pages = db.verify_shared().unwrap().pages;
     db.close().unwrap();
     let counts = [const { AtomicUsize::new(0) }; 3];
     let [whole, partial, finished] = &counts;
     let run = |round: usize| {
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(&log);
         let db = open(&data, &log).unwrap();
         let which = if round % 5 == 4 { &data } else { &log };
         match round % 2 {
@@ -175,7 +175,7 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
         }
         let result = db.remove_namespace(b"gone");
         // Until the disk stops, or there is nothing left to do.
-        while let Ok(report) = db.verify()
+        while let Ok(report) = db.verify_shared()
             && report.pages > kept_pages
         {
             thread::yield_now();
@@ -185,7 +185,7 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
         drop(db);
         let db = open(&data, &log).unwrap();
         let context = format!("round {round}, {result:?}");
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0, "{context}");
         assert_eq!(contents(&space(&db, b"kept")).unwrap(), kept, "{context}");
         match db.namespace(b"gone").unwrap() {
@@ -269,7 +269,7 @@ fn behaves_like_a_map_of_maps() {
                 }
             }
             if step % 10 == 0 {
-                let report = db.verify().unwrap();
+                let report = db.verify_shared().unwrap();
                 let keys: usize = model.values().map(BTreeMap::len).sum();
                 let found = (report.keys, report.leaked);
                 assert_eq!(found, (keys as u64, 0), "{context}");
@@ -385,7 +385,7 @@ fn removing_much_writes_little_to_the_log() {
     let (data, log) = <(Disk, Disk)>::default();
     let db = open(&data, &log).unwrap();
     fill(&db.create_namespace(b"a").unwrap(), 1, 2000);
-    let tree = db.verify().unwrap().pages * 4096;
+    let tree = db.verify_shared().unwrap().pages * 4096;
     db.close().unwrap();
     let db = open(&data, &log).unwrap();
     let size = || -> usize {
@@ -415,7 +415,7 @@ fn a_large_tree_does_not_fill_the_log() {
     let db = open_with(&data, &log, MIB).unwrap();
     let kept = db.create_namespace(b"kept").unwrap();
     kept.put(b"k", b"v").unwrap();
-    let kept_pages = db.verify().unwrap().pages;
+    let kept_pages = db.verify_shared().unwrap().pages;
     fill(&db.create_namespace(b"a").unwrap(), 1, 3000);
     db.remove_namespace(b"a").unwrap();
     let start = Instant::now();
@@ -429,7 +429,7 @@ fn a_large_tree_does_not_fill_the_log() {
         let names = log.names().into_iter();
         let segments = names.filter(|name| name.ends_with(".wal"));
         largest = largest.max(segments.map(|name| log.contents(&name).len()).sum());
-        if db.verify().unwrap().pages == kept_pages {
+        if db.verify_shared().unwrap().pages == kept_pages {
             break;
         }
         assert!(start.elapsed() < PATIENCE);

@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use noether_server::protocol::{ErrorCode, LEN, MAX_FRAME, Request, Response, frame_len};
-use noether_server::{Rights, Server, Settings, create_user, grant};
+use noether_server::{Rights, Server, Settings, UserChanges, create_user, grant};
 use noether_storage::{Db, Options};
 use tokio::sync::oneshot;
 
@@ -62,6 +62,8 @@ pub struct Running {
     pub stop: Option<oneshot::Sender<()>>,
     pub thread: Option<JoinHandle<Db>>,
     pub folder: Option<Folder>,
+    /// Only with login.
+    pub changes: Option<UserChanges>,
 }
 
 /// A server with the namespace `app` and one user, who can use it.
@@ -81,7 +83,7 @@ pub fn start_with(settings: Settings, login: bool) -> Running {
 /// A server for a database that is already open in this directory.
 pub fn serve(db: Db, folder: Folder, settings: Settings, login: bool) -> Running {
     let (stop, stopped) = oneshot::channel();
-    let (ready, address) = std::sync::mpsc::channel();
+    let (ready, started) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
@@ -90,15 +92,18 @@ pub fn serve(db: Db, folder: Folder, settings: Settings, login: bool) -> Running
                 false => Server::bind_without_login(db, 0, settings).await,
             };
             let server = server.unwrap();
-            ready.send(server.local_addr().unwrap()).unwrap();
+            let changes = server.user_changes();
+            ready.send((server.local_addr().unwrap(), changes)).unwrap();
             server.run(async { drop(stopped.await) }).await
         })
     });
+    let (address, changes) = started.recv().unwrap();
     Running {
-        address: address.recv().unwrap(),
+        address,
         stop: Some(stop),
         thread: Some(thread),
         folder: Some(folder),
+        changes,
     }
 }
 

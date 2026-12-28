@@ -76,7 +76,9 @@ fn check<D: Dir>(db: &Db<D>, model: &Model, context: &str) {
         }
         keys += expected.len() as u64;
     }
-    let report = db.verify().unwrap_or_else(|e| panic!("{context}: {e}"));
+    let report = db
+        .verify_shared()
+        .unwrap_or_else(|e| panic!("{context}: {e}"));
     assert_eq!((report.keys, report.leaked), (keys, 0), "{context}");
 }
 
@@ -414,7 +416,7 @@ fn a_growth_that_stops_halfway_has_no_effect() {
                 check(&db, &model, &context);
                 let space = db.namespace(b"a").unwrap().unwrap();
                 space.put(b"after", &[1; 60_000]).unwrap();
-                db.verify().unwrap();
+                db.verify_shared().unwrap();
             }
         }
     }
@@ -431,7 +433,7 @@ fn creation_without_space_can_be_repeated() {
         disk.set_free_space(None);
         let db = open(&disk, MIB).unwrap_or_else(|e| panic!("{free}: {e}"));
         db.create_namespace(b"a").unwrap();
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
     assert!(refused > 5);
 }
@@ -551,7 +553,7 @@ fn nobody_is_refused_while_the_log_can_shrink() {
                 write(40 * MIB);
             }
             assert_eq!(refused.into_inner(), 0, "with {threads} threads");
-            db.verify().unwrap();
+            db.verify_shared().unwrap();
         }
     });
 }

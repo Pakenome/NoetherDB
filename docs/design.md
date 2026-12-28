@@ -43,7 +43,7 @@ Dependencies point in one direction only. The storage knows nothing about the ne
 
 ### D1. B+ tree on 4 KiB pages
 
-- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages.
+- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages. The page size is fixed: it is part of the format of the files and the unit of the quotas, so it is not an option.
 - **Reason:** reads have a predictable cost and scans are ordered. An LSM tree would write faster, but background compaction competes for the disk and tends to show up in tail latency.
 - **Cost:** more random writes and higher write amplification than an LSM tree.
 
@@ -83,11 +83,12 @@ The catalog, which is one more tree, maps each name to its root.
 - **At the limit:** a `put` that needs more pages than it frees fails with `QuotaExceeded`, and changes nothing. One that fits in the pages in use works, and so does `delete`. The refusal is told only when what used up the quota is durable (D5).
 - **Lowering the limit** below what is in use removes nothing: the namespace just cannot grow.
 - **Cost:** without a quota, a write only checks that there is none. With one, the operations that take or free pages also change one page of the catalog. They already go one at a time through the allocator, but now stay there a little longer.
+- **Commands:** `set-quota` sets or takes away the limit of a namespace, with the server stopped, and `list-namespaces` shows the limit and the pages in use. Without a limit, nobody counts the pages, so none are shown. The internal namespaces cannot have one, because it could prevent taking an access away. A change of quota is not in `list-changes`.
 - **Limits:**
   - `delete` may not lower the use at once, because a leaf is freed only when it is empty. Until then, the space only serves keys that go to the same leaf.
-  - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing.
+  - Giving a quota to a namespace that already has data reads most of its tree, and can take long. **Its writes wait meanwhile**, each one with a thread, so in the server the others could wait too. Its reads go on. Changing the limit later counts nothing. In the program this only happens with the server stopped: the first `set-quota` of a large namespace takes long, and the server cannot start until it ends.
   - Versions from before quotas ignore them and do not count, and their `verify` reports the entry as damage. Back in this version, `verify` tells that the count is wrong. Taking the quota away and setting it again counts from the start.
-  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An old quota whose root is not in use limits nobody, but `verify` reports it until a namespace takes that root.
+  - What this version cannot fix on its own: a namespace that the older version created on a root with an old quota keeps that quota, until it is taken away. An orphan quota, whose root is not of a namespace, limits nobody. `verify` counts it apart and goes on, and it goes away when a namespace takes that root. Its content does not matter, so a damaged one does not stop that either. If the damage gave it pages of its own, they are not freed, and `verify` counts them as leaked. If those pages are broken or belong to other data, `verify` stops with an error until a namespace takes that root. A namespace whose name was lost by damage leaves the same signs as an old version does, so `Ok` from `verify` is not enough: leaked pages together with orphan quotas can mean a lost namespace.
   - A quota entry with the wrong size is damage, and it is not ignored: the writes that take or free pages fail, **`delete` included**, and so does changing the limit. Taking the quota away and setting it again fixes it.
 
 ### D3. Per-page latches, always top-down
@@ -132,6 +133,7 @@ Log format:
 
 - The WAL is split into numbered segments, which are never reused.
 - Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the header and records. The exact layout is in `crates/noether-wal/src/format.rs`.
+- **Fixed in every version:** the marker, the format version and the database identifier, which are bytes 0 to 23 of a batch, never change place. The rest can. The first byte of each record of the storage is always its version.
 - A record holds up to 1 MiB and a batch up to 4 MiB. When the next batch is full, new writes wait.
 
 Recovery:
@@ -139,8 +141,13 @@ Recovery:
 - **Decision:** reading stops at the first invalid batch. The database refuses to start if anything shows that it is not a single interrupted write: another segment after it, more bytes than the batch would take, or the header of a later batch at one of the following multiples of 4 KiB.
 - **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
 - **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
-- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point.
-- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends.
+- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point. An acknowledged batch with a damaged header is also lost with a warning if only the very start of the next batch reached the disk: up to the sequence number, which ends at byte 40, that start may not be enough to prove that there was another batch.
+- **Later versions:** a batch with the identifier of this database and another format version is never treated as an interrupted write, even if it is incomplete or comes after a damaged one. The database refuses to start with its own error (`UnsupportedVersion`), and no file changes. After a crash, the storage also checks the version of every record it is going to apply, before it changes its files. This reads that part of the log once more.
+  - **Limit:** if less than the first 24 bytes of the batch reached the disk, nothing tells what it was, and it is discarded as an incomplete tail.
+  - **Limit:** the same error can also be damage. A changed bit in the version of a batch looks like another version, and refusing is the safe side.
+  - **Limit:** the log is opened before the storage sees its records. If it ends in an incomplete batch of this version, that end is discarded even when a record before it is then refused. It was never acknowledged, and every acknowledged record stays as it was.
+  - **Rule for new formats:** a change that older versions cannot ignore also increases the version of the `control` file, which is refused before the log is touched.
+- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends. While the database is open, each page read from the disk is checked in the same way, and one with a position that the log does not have is reported as damage. A page that is already in memory is not checked again.
 
 - **Secret identifier:** the database identifier never leaves the server. Without it, a user cannot store bytes that recovery would mistake for a batch.
 - **After a failed `fsync`:** the last batch may exist only in the system's cache. Recovery writes it again before accepting new writes.
@@ -185,15 +192,16 @@ None from phase 1.
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
-- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
+- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but the program only changes users and access by local commands, with the server stopped.
+- Using the changes with the server running (D13) from the program. Only the library has them.
 - Namespace administrators, and more than one server administrator.
-- Quotas of namespaces (D2). Only the library can set one, and the server answers a write above it with an internal error.
+- Changing a quota of a namespace (D2) while the server runs, and a record of who changed it.
 - Options in the program for the limits of D11. Today they are only in the library.
 
 Required before accepting connections from outside:
 
 - From the list above: TLS.
-- Revoking an access, changing a password, and removing a user or a namespace while the server runs, with effect on connections that are already open.
+- Creating a user, and creating or removing a namespace, while the server runs. Giving and revoking access, changing a password, and removing a user already work (D13).
 - Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
@@ -223,6 +231,7 @@ Required before accepting connections from outside:
 - The length and the version are always in the same place, so any version can refuse another one.
 - **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
+- **Quota used up:** a `put` that needs more space than the quota of the namespace has left (D2) gets `QUOTA_EXCEEDED`, and has no effect. The connection goes on, and reads and `delete` still work. This code was added later: an older client reports it as unknown. **Limit:** when the quota is almost used up, a user who can only write can find out whether a key exists, and about how large its value is: replacing a value can fit where a new key does not. The attempt replaces the value.
 - **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. After that, or with `--no-login`, any login is refused as a wrong password, without being checked. To change users, the client opens another connection. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
 - **Before the login,** every request that is not a login gets `LOGIN_REQUIRED`, whatever else is wrong with it. The deadline of 5 s only counts the time waiting for the client. It starts again after a wrong password, but not after other requests, so nobody stays connected without trying to log in.
 - **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
@@ -281,7 +290,7 @@ Passwords and login:
   - Whoever disconnects while waiting, or closes only their sending side, gets no answer, gives back the place of the connection at once, and finds the same wait when they return. If the client had already sent something after the login, the server only notices at the end of the wait.
   - The server remembers up to 10,000 pairs of user and IP, and forgets the oldest first.
 - A nonexistent user also goes through a verification, so that response time does not reveal which names exist.
-- The hashes are read once, when the server starts. It refuses to start if one is damaged or has other parameters, because those would take a different time.
+- The hashes are read when the server starts, and the one of a user again after a change of that user. The server refuses to start if one is damaged or has other parameters, because those would take a different time.
 
 Permissions:
 
@@ -298,7 +307,7 @@ Permissions:
 - The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
 - Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
-- The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- The changes are read when the server starts, and again at each change made while it runs. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
 - It also refuses changes that no command makes after the ones before them, such as removing the administrator, creating a user who already has changes, or changing one who was removed. Nothing is deleted before every change is accepted. **Limit:** the creation of older users was not recorded, so in their databases a change to a name that never existed is only noticed if it needs a stored user.
 - One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
 - **Limits:** the server does not notice
@@ -318,7 +327,14 @@ Permissions:
 - If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
 - **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
 - A server that has permissions, but is from before these records, refuses to start with a database that has them. The ones from before permissions open it and ignore everything, as said above.
-- A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- **Changes while the server runs:** the library can give and revoke access, replace a password, and remove a user, with effect on the connections already open. Each change is first stored, with the same rules and the same record as the local commands, and then the server reads that user again. They are made one at a time.
+  - **When it counts:** once the change returns, no request is accepted with the access from before. A request is accepted when its permission is checked, right after the whole request arrives. The check and the change use the same lock, so there is no moment between them.
+  - **Requests in progress when an access is revoked:** the ones already accepted go on and are answered, even if they are still in the queue. So a write accepted before can reach the disk after the change returned. Refusing them would not undo the ones already in the storage, and the client could not tell one case from the other. The limits of D11 bound how many there are.
+    - **Limit:** a `get` or `range_scan` accepted before can also end after the change returned, and give a value written after it. There is no deadline for this if the disk is slow. To cut the answers too, replace the password or remove the user.
+  - **A new password, or a removed user:** every connection of that user is closed, without waiting for the answers. The same password again also closes them. A request still in the queue is dropped when its turn comes, and one that a thread already took ends without an answer. Until then, it still counts in the part of the queue of that user (D10), also for new connections. So a write can have been made or not, as in any connection that breaks. A login that was being checked with the old password is refused, or its connection is closed.
+  - **If a change fails,** it can have been stored or not. The server reads the user again anyway, and applies what is stored. If it cannot read that, it closes the connections of the user, who stays out until a change of that user works or the server starts again.
+  - **Cost:** each change reads the whole record again, so it takes longer as the record grows. It does not hold back requests while it reads.
+- A change made by a local command, or by the library while the server runs, has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 
@@ -336,6 +352,7 @@ Permissions:
 
 - **Decision:** disk access in the WAL and the storage goes through a dedicated interface. So does the clock used for deadlines. The protocol parser and configuration validation are functions without I/O.
 - **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
+- **Not for applications:** the disk interface (`Dir`, `LogFile`, `StdDir` and `Db::open_in`) is only visible because the tests of several packages need it. It is left out of the documentation and can change in any version. The errors of the WAL are not visible either: they become the errors of the storage.
 
 ## Testing and measurement
 

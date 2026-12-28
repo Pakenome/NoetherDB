@@ -6,8 +6,12 @@ use noether_storage::{Error, Options};
 use proptest::prelude::*;
 
 use super::*;
+use crate::Settings;
+use crate::live::Live;
+use crate::login::Logins;
 use crate::users::{
-    Users, create_user, list_namespaces, new_record, remove_user, set_password, store_new_user,
+    Session, Users, create_user, list_namespaces, new_record, remove_user, set_password,
+    store_new_user,
 };
 
 #[allow(dead_code)]
@@ -47,10 +51,8 @@ impl Disks {
     }
 
     fn copy(&self) -> Self {
-        Disks {
-            data: self.data.snapshot(),
-            log: self.log.snapshot(),
-        }
+        let (data, log) = self.data.snapshot_both(&self.log);
+        Disks { data, log }
     }
 
     fn crash(&self, rng: &mut Rng) -> Self {
@@ -1522,7 +1524,7 @@ fn a_removed_namespace_leaves_nothing_to_another_with_the_same_name() {
 fn wait_until_freed(db: &Db<Disk>, pages: u64) {
     let start = Instant::now();
     loop {
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0);
         if report.pages <= pages {
             return;
@@ -2199,6 +2201,71 @@ fn namespaces_are_removed_before_and_after_the_administrator_is_finished() {
     });
 }
 
+/// Changes made while the server runs, with a failure at each write and sync, or with a
+/// full disk. The connections already open never have more than what is stored, and a
+/// change that worked is always seen.
+#[test]
+fn a_change_that_fails_never_leaves_an_open_connection_ahead() {
+    type Run = fn(&Db<Disk>, &str) -> Result<(), UserError>;
+    let changes: [(&str, Run); 4] = [
+        ("grant", |db, user| {
+            grant(db, user, b"other", BOTH).map(drop)
+        }),
+        ("revoke", |db, user| {
+            revoke(db, user, b"app", BOTH).map(drop)
+        }),
+        ("password", |db, user| set_password(db, user, "new")),
+        ("remove", |db, user| remove_user(db, user)),
+    ];
+    let rights = |access: &Access| {
+        [&b"app"[..], b"other"].map(|name| Rights {
+            read: access.allows(name, READ_ONLY),
+            write: access.allows(name, WRITE_ONLY),
+        })
+    };
+    let whole = with_bia();
+    let (mut failed, mut full) = (0, 0);
+    for (name, change) in changes {
+        for kind in ["write", "sync", "space"] {
+            for n in 0.. {
+                let context = format!("{name}, {kind} {n}");
+                let disks = whole.copy();
+                let db = Arc::new(disks.open());
+                let users = Users::load(&db).unwrap();
+                let logins = Arc::new(Logins::new(users, &Settings::default()));
+                let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+                let session = logins.users.log_in("bia", "old").unwrap();
+                let before = session.with_access(rights).unwrap();
+                match kind {
+                    "write" => disks.log.fail_write_after(n),
+                    "sync" => disks.log.fail_sync_after(n),
+                    _ => disks.data.set_free_space(Some(0)),
+                }
+                let done = live.change("bia", change).is_ok();
+                let now = session.with_access(rights);
+                let ends = matches!(name, "password" | "remove");
+                match done {
+                    true if ends => assert_eq!(now, None, "{context}"),
+                    true => assert_ne!(now, Some(before), "{context}"),
+                    false => failed += 1,
+                }
+                if let Some(now) = now {
+                    let stored = Permissions::load(&db).unwrap().take("bia");
+                    assert_eq!(now, rights(&stored), "{context}");
+                    full += u32::from(!done);
+                }
+                let works = |password| logins.users.log_in("bia", password).is_some();
+                assert!(!works("old") || !(done && ends), "{context}");
+                assert_eq!(works("new"), done && name == "password", "{context}");
+                if done || kind == "space" {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(failed > 0 && full > 0, "{failed} {full}");
+}
+
 /// Namespaces that come and go, with failures, crashes and full disks all along, also
 /// while an earlier removal is being finished. Each command happens entirely or not at
 /// all, and never changes another namespace.
@@ -2355,4 +2422,285 @@ fn damaged_changes_do_not_stop_a_creation() {
     let result = remove_namespace(&db, b"new");
     assert!(matches!(result, Err(UserError::UnreadableAccess)));
     assert!(db.namespace(b"new").unwrap().is_some());
+}
+
+#[test]
+fn a_namespace_being_removed_cannot_get_a_quota() {
+    let disks = with_bia();
+    let db = disks.open();
+    forge(&db, "", Action::RemoveNamespace(b"app".into()));
+    let result = crate::set_quota(&db, b"app", Some(5));
+    assert!(matches!(result, Err(UserError::NoSuchNamespace)));
+    create_namespace(&db, b"app").unwrap();
+    let all = crate::describe_namespaces(&db).unwrap();
+    assert!(all.iter().all(|space| matches!(space.quota, Ok(None))));
+}
+
+/// Whatever stops the server from reading a user again, the user is out, and only this
+/// one. The next change that works brings the user back.
+#[test]
+fn a_panic_while_reading_a_user_again_leaves_no_access() {
+    let db = Arc::new(with_bia().open());
+    let logins = Logins::new(Users::load(&db).unwrap(), &Settings::default());
+    let logins = Arc::new(logins);
+    let live = Live::new(db, Arc::clone(&logins));
+    let session = logins.users.log_in("bia", "old").unwrap();
+    let other = logins.users.log_in("ana", "x").unwrap();
+    let result = live.change_and(
+        "bia",
+        |db, user| revoke(db, user, b"app", BOTH),
+        |_, _| panic!("on purpose"),
+    );
+    assert!(matches!(result, Err(UserError::Unreadable)));
+    assert!(session.with_access(|_| ()).is_none());
+    assert!(logins.users.log_in("bia", "old").is_none());
+    assert!(other.with_access(|_| ()).is_some());
+
+    // The change itself was made, so this one has nothing to do.
+    let again = live.change("bia", |db, user| revoke(db, user, b"app", BOTH));
+    assert!(!again.unwrap());
+    let access = logins.users.verify("bia", "old").unwrap();
+    assert!(!access.allows(b"app", READ_ONLY) && access.allows(b"other", READ_ONLY));
+}
+
+/// Changes made while the server runs, one after the other, with a failure at any write
+/// or sync, more changes after it, and then a crash. What an open connection can do, and
+/// what is found when the server starts again, always come from the changes that worked,
+/// with or without each one that failed.
+#[test]
+fn live_changes_agree_with_the_disk_after_a_crash() {
+    /// The password, and the rights in `app` and `other`. `None` without the user.
+    type State = Option<(String, [Rights; 2])>;
+    const SPACES: [&[u8]; 2] = [b"app", b"other"];
+    let rights_in = |access: &Access| {
+        SPACES.map(|name| Rights {
+            read: access.allows(name, READ_ONLY),
+            write: access.allows(name, WRITE_ONLY),
+        })
+    };
+    let whole = with_bia();
+    let (mut worked, mut failed, mut out) = (0, 0, 0);
+    for seed in 0..40 {
+        let mut rng = Rng(seed + 1);
+        let disks = whole.copy();
+        let db = Arc::new(disks.open());
+        let users = Users::load(&db).unwrap();
+        let logins = Arc::new(Logins::new(users, &Settings::default()));
+        let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+        let first = logins.users.log_in("ana", "x").unwrap();
+        let mut session = logins.users.log_in("bia", "old");
+        let mut possible: Vec<State> = vec![Some(("old".into(), [BOTH, READ_ONLY]))];
+        match rng.below(5) {
+            0 => {}
+            1 | 2 => disks.log.fail_sync_after(rng.below(12)),
+            _ => disks.log.fail_write_after(rng.below(12)),
+        }
+        for step in 0..6 {
+            let context = format!("seed {seed}, step {step}");
+            let space = rng.below(2);
+            let rights = [READ_ONLY, WRITE_ONLY, BOTH][rng.below(3)];
+            let kind = rng.below(12);
+            let new = format!("password {step}");
+            let result = live.change("bia", |db, user| match kind {
+                0..5 => grant(db, user, SPACES[space], rights).map(drop),
+                5..9 => revoke(db, user, SPACES[space], rights).map(drop),
+                9 | 10 => set_password(db, user, &new),
+                _ => remove_user(db, user),
+            });
+            let mut next = possible.clone();
+            for state in &mut next {
+                let Some((password, had)) = state else {
+                    continue;
+                };
+                match kind {
+                    0..5 => had[space] = had[space].with(rights),
+                    5..9 => had[space] = had[space].without(rights),
+                    9 | 10 => *password = new.clone(),
+                    _ => *state = None,
+                }
+            }
+            match result {
+                Ok(()) => {
+                    worked += 1;
+                    possible = next;
+                    if kind >= 9 {
+                        let now = session.take().and_then(|open| open.with_access(|_| ()));
+                        assert_eq!(now, None, "{context}");
+                    }
+                }
+                // There is only one possible state until something fails.
+                Err(UserError::NoSuchUser) => assert!(possible.contains(&None), "{context}"),
+                Err(UserError::Storage(_)) => {
+                    failed += 1;
+                    possible.extend(next);
+                }
+                Err(e) => panic!("{context}: {e}"),
+            }
+            possible.sort_by_key(|state| format!("{state:?}"));
+            possible.dedup();
+            let is_open = |open: &Session| open.with_access(|_| ()).is_some();
+            if !session.as_ref().is_some_and(is_open) {
+                // Nobody gets in with a password that no state has.
+                let mut passwords = possible.iter().flatten().map(|state| &state.0);
+                session = passwords.find_map(|password| logins.users.log_in("bia", password));
+                out += u32::from(session.is_none());
+            }
+            if let Some(now) = session
+                .as_ref()
+                .and_then(|open| open.with_access(rights_in))
+            {
+                let mut states = possible.iter().flatten();
+                let is_possible = states.any(|state| state.1 == now);
+                assert!(is_possible, "{context}: {now:?}, not {possible:?}");
+            }
+            assert!(first.with_access(|_| ()).is_some(), "{context}: the other");
+        }
+        // The power goes out for both at once, although they are copied in turns.
+        for disk in [&disks.log, &disks.data] {
+            disk.fail_write_after(0);
+            disk.fail_sync_after(0);
+        }
+        let crashed = disks.crash(&mut rng);
+        crashed.log.heal();
+        crashed.data.heal();
+        let db = crashed.open();
+        let exists = list_users(&db).unwrap().iter().any(|u| u.name == "bia");
+        let users = Users::load(&db).unwrap();
+        let found = possible.iter().any(|state| match state {
+            None => !exists,
+            Some((password, rights)) => {
+                let session = users.log_in("bia", password);
+                session.and_then(|open| open.with_access(rights_in)) == Some(*rights)
+            }
+        });
+        assert!(found, "seed {seed}: none of {possible:?}");
+        assert!(users.log_in("ana", "x").is_some());
+    }
+    // Far below the usual.
+    assert!(
+        worked > 10 && failed > 5 && out > 0,
+        "{worked} {failed} {out}"
+    );
+}
+
+/// Many logins are being checked when the password changes or the user leaves. None of
+/// them is still open once the change returned, whenever it began.
+#[test]
+fn a_login_being_checked_never_outlives_a_change() {
+    let disks = with_bia();
+    let db = Arc::new(disks.open());
+    let users = Users::load(&db).unwrap();
+    let logins = Arc::new(Logins::new(users, &Settings::default()));
+    let live = Live::new(db, Arc::clone(&logins));
+    let mut old = "old".to_owned();
+    for round in 0..8 {
+        let new = format!("password {round}");
+        let (started, starts) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let checking: Vec<_> = (0..4)
+                .map(|_| {
+                    let (started, users, old) = (started.clone(), &logins.users, &old);
+                    scope.spawn(move || {
+                        let mut sessions = Vec::new();
+                        // The last ones begin after the change, or during it.
+                        for _ in 0..4 {
+                            started.send(()).unwrap();
+                            sessions.extend(users.log_in("bia", old));
+                        }
+                        sessions
+                    })
+                })
+                .collect();
+            for _ in 0..=round {
+                starts.recv().unwrap();
+            }
+            live.change("bia", |db, user| match round {
+                7 => remove_user(db, user),
+                _ => set_password(db, user, &new),
+            })
+            .unwrap();
+            assert!(logins.users.log_in("bia", &old).is_none(), "{round}");
+            for thread in checking {
+                for session in thread.join().unwrap() {
+                    assert_eq!(session.with_access(|_| ()), None, "{round}");
+                }
+            }
+        });
+        assert_eq!(logins.users.log_in("bia", &new).is_some(), round < 7);
+        old = new;
+    }
+}
+
+/// Two at the same time would take the same number for their records.
+#[test]
+fn live_changes_at_the_same_time_are_made_one_by_one() {
+    let disks = with_bia();
+    let db = Arc::new(disks.open());
+    create_user(&db, "eve", "eve").unwrap();
+    let before = list_changes(&db).unwrap().len();
+    let users = Users::load(&db).unwrap();
+    let logins = Arc::new(Logins::new(users, &Settings::default()));
+    let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
+    const ROUNDS: usize = 40;
+    let places = [("bia", b"app"), ("eve", b"app")];
+    let sessions = [("bia", "old"), ("eve", "eve")]
+        .map(|(user, password)| logins.users.log_in(user, password).unwrap());
+    // Both start from the same rights.
+    live.change("eve", |db, user| grant(db, user, b"app", BOTH))
+        .unwrap();
+    thread::scope(|scope| {
+        for (user, space) in places {
+            let live = &live;
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    let taken = live.change(user, |db, user| revoke(db, user, space, WRITE_ONLY));
+                    assert!(taken.unwrap());
+                    let given = live.change(user, |db, user| grant(db, user, space, WRITE_ONLY));
+                    assert!(given.unwrap());
+                }
+            });
+        }
+    });
+    assert_eq!(list_changes(&db).unwrap().len(), before + 1 + 4 * ROUNDS);
+    for (session, (user, space)) in sessions.iter().zip(places) {
+        assert_eq!(rights_of(&db, user, space), BOTH);
+        let can = session.with_access(|access| access.allows(space, BOTH));
+        assert_eq!(can, Some(true));
+    }
+}
+
+/// The change is stored, and then either it panics or the user cannot be read again.
+#[test]
+fn a_live_change_that_ends_badly_is_still_applied() {
+    let disks = with_bia();
+    let db = Arc::new(disks.open());
+    let users = Users::load(&db).unwrap();
+    let logins = Arc::new(Logins::new(users, &Settings::default()));
+    let live = Live::new(db, Arc::clone(&logins));
+    let session = logins.users.log_in("bia", "old").unwrap();
+    let reads = |session: &Session| session.with_access(|access| access.allows(b"app", READ_ONLY));
+    assert_eq!(reads(&session), Some(true));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        live.change("bia", |db, user| -> Result<(), UserError> {
+            revoke(db, user, b"app", BOTH)?;
+            panic!("expected by this test")
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(reads(&session), Some(false));
+
+    // The panic does not stop the next ones.
+    live.change("bia", |db, user| grant(db, user, b"app", BOTH))
+        .unwrap();
+    assert_eq!(reads(&session), Some(true));
+    let other = logins.users.log_in("ana", "x").unwrap();
+    let result = live.change("bia", |db, _| {
+        put(db, 0, b"damaged");
+        Ok(())
+    });
+    assert!(matches!(result, Err(UserError::UnreadableAccess)));
+    assert_eq!(reads(&session), None);
+    assert!(logins.users.log_in("bia", "old").is_none());
+    // The other user stays, with the same access as before: none.
+    assert_eq!(reads(&other), Some(false));
 }

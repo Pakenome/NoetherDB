@@ -425,6 +425,8 @@ fn commands_for_an_existing_database_leave_other_directories_alone() {
         vec!["create-namespace", "--namespace", "app"],
         vec!["remove-user", "--user", USER],
         vec!["remove-namespace", "--namespace", "app", "--confirm", "app"],
+        vec!["set-quota", "--namespace", "app", "--pages", "5"],
+        vec!["set-quota", "--namespace", "app", "--no-limit"],
         on("grant", USER, &["--read"]),
         on("revoke", USER, &["--read"]),
         set_password.to_vec(),
@@ -599,7 +601,7 @@ fn a_namespace_can_be_removed_and_created_again_with_the_program() {
     let create = ["create-namespace", "--namespace", "app"];
     works(&create, dir);
     works(&on("grant", USER, &["--read", "--write"]), dir);
-    let db = folder.open();
+    let mut db = folder.open();
     let app = db.namespace(b"app").unwrap().unwrap();
     for n in 0..200_u8 {
         app.put(&[n; 100], &[n; 20_000]).unwrap();
@@ -624,7 +626,7 @@ fn a_namespace_can_be_removed_and_created_again_with_the_program() {
     assert!(works(&["list-users"], dir).contains("no access"));
 
     // The pages go on being freed in the next openings.
-    let db = folder.open();
+    let mut db = folder.open();
     let start = Instant::now();
     while db.verify().unwrap().pages > used / 10 {
         assert!(start.elapsed() < PATIENCE, "the pages were not freed");

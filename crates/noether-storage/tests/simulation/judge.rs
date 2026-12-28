@@ -193,13 +193,7 @@ fn read_all(db: &Db<Disk>, limit: usize) -> Result<Found, Stop> {
 }
 
 fn is_damage(e: &Error) -> bool {
-    use noether_wal::Error as Log;
-    matches!(
-        e,
-        Error::Corrupt { .. }
-            | Error::UnsupportedVersion
-            | Error::Log(Log::Corrupt { .. } | Log::WrongDatabase | Log::UnsupportedVersion)
-    )
+    matches!(e, Error::Corrupt { .. } | Error::UnsupportedVersion)
 }
 
 pub fn run(plan: &Plan) -> Outcome {
@@ -540,7 +534,7 @@ impl World<'_> {
                 }
             }
         }
-        let report = match db.verify() {
+        let report = match db.verify_shared() {
             Err(e) if is_damage(&e) => return broken("verify", e.to_string()),
             report => report?,
         };
@@ -971,7 +965,7 @@ impl Seen {
             found.is_whole = seen.ask(scan)?.is_some();
             seen.spaces.insert(name, Some(found));
         }
-        seen.ask(db.verify().map_err(Stop::Error))?;
+        seen.ask(db.verify_shared().map_err(Stop::Error))?;
         Ok(seen)
     }
 

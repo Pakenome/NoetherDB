@@ -67,6 +67,11 @@ impl<D: Dir> Workers<D> {
         Ok(workers)
     }
 
+    /// Whoever takes it has to let it go before [`Workers::finish`].
+    pub(crate) fn db(&self) -> Arc<Db<D>> {
+        Arc::clone(&self.db)
+    }
+
     pub(crate) fn queue(&self) -> SyncSender<Job> {
         self.jobs.clone()
     }
@@ -155,6 +160,7 @@ impl Failure {
         match self {
             Failure::Refused(code) => *code,
             Failure::Storage(Error::DiskFull) => ErrorCode::DiskFull,
+            Failure::Storage(Error::QuotaExceeded) => ErrorCode::QuotaExceeded,
             Failure::Storage(Error::InvalidKey) => ErrorCode::InvalidKey,
             Failure::Storage(Error::ValueTooLarge) => ErrorCode::ValueTooLarge,
             Failure::Storage(Error::InvalidLimit) => ErrorCode::InvalidLimit,

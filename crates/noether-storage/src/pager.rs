@@ -28,7 +28,7 @@ use noether_wal::{Dir, LogFile, Lsn, Wal};
 
 use crate::brake::Brake;
 use crate::env::Env;
-use crate::error::{Error, Result, corrupt};
+use crate::error::{Error, Result, corrupt, from_log};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
 use crate::record;
 use crate::space::Space;
@@ -255,7 +255,7 @@ impl<D: Dir> Pager<D> {
         match stop {
             Stop::Load(id) => self.load(id),
             Stop::NoCleanFrame => self.write_one(),
-            Stop::LogFull(len) => Ok(self.wal.wait_for_room(len)?),
+            Stop::LogFull(len) => self.wal.wait_for_room(len).map_err(from_log),
             Stop::Grow(id) => self.grow(id),
             Stop::Restart => Ok(()),
             Stop::Fail(e) => Err(e),
@@ -360,6 +360,10 @@ impl<D: Dir> Pager<D> {
             result => result?,
         }
         page.check(id).map_err(|reason| corrupt(id, reason))?;
+        // Every page is written after its last change is durable.
+        if !self.wal.is_durable(Lsn(page.lsn())) {
+            return Err(corrupt(id, "changed after the end of the log"));
+        }
         Ok(page)
     }
 
@@ -439,7 +443,7 @@ impl<D: Dir> Pager<D> {
 
     fn write_copy(&self, id: PageId, copy: &mut Page) -> Result<()> {
         // The log goes first, or a crash could leave a change nobody can explain.
-        self.wal.wait_durable(Lsn(copy.lsn()))?;
+        self.wal.wait_durable(Lsn(copy.lsn())).map_err(from_log)?;
         copy.seal();
         let written = self.file.write_all_at(copy.bytes(), id * PAGE_SIZE as u64);
         written.map_err(|e| self.fail(e.kind()))
@@ -453,7 +457,7 @@ impl<D: Dir> Pager<D> {
             let image = slot.page.lsn() < *redo;
             record::push(&mut record, &slot.page, page, image);
         }
-        let Some(lsn) = self.wal.try_append(&record)? else {
+        let Some(lsn) = self.wal.try_append(&record).map_err(from_log)? else {
             return Err(Stop::LogFull(record.len()));
         };
         for Change { slot, page } in changes {

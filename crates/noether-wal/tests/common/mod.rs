@@ -158,6 +158,15 @@ impl State {
         Ok(())
     }
 
+    fn snapshot(&self) -> Disk {
+        let copy = Disk::default();
+        // Under one lock, or a file could be deleted halfway through.
+        for (name, file) in &self.files {
+            copy.set_contents(name, file.lock().unwrap().current.clone());
+        }
+        copy
+    }
+
     fn crash(&self, rng: &mut Rng) -> Disk {
         let mut files = self.durable_files.clone();
         for (name, file) in &self.files {
@@ -377,12 +386,13 @@ impl Disk {
 
     /// Full copy of the disk as the system sees it now.
     pub fn snapshot(&self) -> Disk {
-        let copy = Disk::default();
-        // Under one lock, or a file could be deleted halfway through.
-        for (name, file) in &self.state().files {
-            copy.set_contents(name, file.lock().unwrap().current.clone());
-        }
-        copy
+        self.state().snapshot()
+    }
+
+    /// Copies two disks at the same moment, as [`Disk::crash_both`] does.
+    pub fn snapshot_both(&self, other: &Disk) -> (Disk, Disk) {
+        let (state, others) = (self.state(), other.state());
+        (state.snapshot(), others.snapshot())
     }
 
     /// Disk after a power cut: each unsynced change may have survived or not.

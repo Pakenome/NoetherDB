@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use noether_wal::{Dir, Wal};
 
 use crate::env::Env;
-use crate::error::Result;
+use crate::error::{Result, from_log};
 use crate::pager::lock;
 
 /// How often to ask in the background.
@@ -113,7 +113,10 @@ impl<D: Dir> Space<D> {
         let grown = lock(&self.state).grown;
         let written = wal.written();
         let now = self.env.now();
-        let free = self.data.free_space()?.min(wal.free_space()?);
+        let free = self
+            .data
+            .free_space()?
+            .min(wal.free_space().map_err(from_log)?);
         let mut state = lock(&self.state);
         // What was written meanwhile may be missing from the answer. A write leaves
         // `expected` only after it is counted in one of the others, and `unwritten`

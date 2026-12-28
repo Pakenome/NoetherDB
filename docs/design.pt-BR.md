@@ -43,7 +43,7 @@ As dependências seguem um só sentido. O storage não conhece rede nem usuário
 
 ### D1. B+ tree em páginas de 4 KiB
 
-- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow.
+- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow. O tamanho da página é fixo: faz parte do formato dos arquivos e é a unidade das cotas, então não é uma opção.
 - **Motivo:** leituras têm custo previsível e scans são ordenados. Uma LSM-tree escreveria mais rápido, mas a compactação em segundo plano disputa disco e costuma aparecer na cauda da latência.
 - **Custo:** escrita aleatória e amplificação de escrita maiores que as de uma LSM.
 
@@ -83,11 +83,12 @@ O catálogo, que é mais uma árvore, leva de cada nome à raiz dele.
 - **No limite:** um `put` que precisa de mais páginas do que libera falha com `QuotaExceeded` e não muda nada. O que cabe nas páginas em uso funciona, e o `delete` também. A recusa só é informada quando o que esgotou a cota está durável (D5).
 - **Baixar o limite** para menos que o uso não remove nada: o namespace só não pode crescer.
 - **Custo:** sem cota, uma escrita só confere que não há uma. Com cota, as operações que pegam ou liberam páginas também mudam uma página do catálogo. Elas já passam uma por vez pelo alocador, mas agora ficam nele um pouco mais.
+- **Comandos:** `set-quota` define ou retira o limite de um namespace, com o servidor parado, e `list-namespaces` mostra o limite e as páginas em uso. Sem limite, ninguém conta as páginas, então nenhuma aparece. Os namespaces internos não podem ter um, porque ele poderia impedir a retirada de um acesso. Uma mudança de cota não aparece em `list-changes`.
 - **Limites:**
   - O `delete` pode não baixar o uso na hora, porque uma folha só é liberada quando fica vazia. Até lá, o espaço só serve a chaves que vão para a mesma folha.
-  - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada.
+  - Dar uma cota a um namespace que já tem dados lê quase toda a árvore dele e pode demorar. **As escritas dele esperam enquanto isso**, cada uma com uma thread, então no servidor os outros também poderiam esperar. As leituras dele continuam. Trocar o limite depois não conta nada. No programa isso só acontece com o servidor parado: o primeiro `set-quota` de um namespace grande demora, e o servidor não pode iniciar até ele terminar.
   - Versões de antes das cotas as ignoram e não contam, e o `verify` delas acusa a entrada como dano. De volta a esta versão, o `verify` avisa que a contagem está errada. Tirar a cota e definir de novo conta desde o início.
-  - O que esta versão não corrige sozinha: um namespace que a versão antiga criou em uma raiz com cota antiga continua com ela, até a cota ser tirada. Uma cota antiga cuja raiz não está em uso não limita ninguém, mas o `verify` a acusa até um namespace pegar essa raiz.
+  - O que esta versão não corrige sozinha: um namespace que a versão antiga criou em uma raiz com cota antiga continua com ela, até a cota ser tirada. Uma cota órfã, cuja raiz não é de um namespace, não limita ninguém. O `verify` a conta à parte e continua, e ela some quando um namespace pega essa raiz. O conteúdo dela não importa, então uma danificada também não impede isso. Se o dano deu a ela páginas próprias, elas não são liberadas, e o `verify` as conta como perdidas. Se essas páginas estão quebradas ou são de outro dado, o `verify` para com erro até um namespace pegar aquela raiz. Um namespace que perdeu o nome por um dano deixa os mesmos sinais que uma versão antiga, então o `Ok` do `verify` não basta: páginas perdidas junto com cotas órfãs podem indicar um namespace perdido.
   - Uma entrada de cota com o tamanho errado é um dano e não é ignorada: as escritas que pegam ou liberam páginas falham, **inclusive o `delete`**, e trocar o limite também. Tirar a cota e definir de novo resolve.
 
 ### D3. Latches por página, sempre de cima para baixo
@@ -132,6 +133,7 @@ Formato do log:
 
 - O WAL é dividido em segmentos numerados, que não são reutilizados.
 - Cada lote começa em um múltiplo de 4 KiB. O cabeçalho traz uma marca fixa, o identificador aleatório do banco, o segmento, um número de sequência, o tamanho e o CRC32 do cabeçalho e dos registros. O layout exato está em `crates/noether-wal/src/format.rs`.
+- **Fixo em todas as versões:** a marca, a versão do formato e o identificador do banco, que são os bytes 0 a 23 de um lote, nunca mudam de lugar. O resto pode mudar. O primeiro byte de cada registro do storage é sempre a versão dele.
 - Um registro tem até 1 MiB e um lote, até 4 MiB. Quando o próximo lote está cheio, novas escritas esperam.
 
 Recuperação:
@@ -139,8 +141,13 @@ Recuperação:
 - **Decisão:** a leitura para no primeiro lote inválido. O banco se recusa a iniciar se algo mostrar que não foi uma única escrita interrompida: outro segmento depois dele, mais bytes do que o lote ocuparia ou o cabeçalho de um lote posterior em um dos próximos múltiplos de 4 KiB.
 - **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
 - **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
-- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo.
-- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina.
+- **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo. Um lote confirmado com o cabeçalho danificado também é perdido, com aviso, se só o comecinho do lote seguinte chegou ao disco: até o número de sequência, que termina no byte 40, esse começo pode não bastar para provar que havia outro lote.
+- **Versões posteriores:** um lote com o identificador deste banco e outra versão do formato nunca é tratado como escrita interrompida, mesmo incompleto ou depois de um lote danificado. O banco se recusa a iniciar, com um erro próprio (`UnsupportedVersion`), e nenhum arquivo muda. Depois de uma queda, o storage também confere a versão de cada registro que vai aplicar, antes de mudar os arquivos dele. Isso lê essa parte do log mais uma vez.
+  - **Limite:** se menos que os primeiros 24 bytes do lote chegaram ao disco, nada diz o que ele era, e ele é descartado como final incompleto.
+  - **Limite:** o mesmo erro também pode ser dano. Um bit trocado na versão de um lote parece outra versão, e recusar é o lado seguro.
+  - **Limite:** o log é aberto antes de o storage ver os registros. Se ele termina em um lote incompleto desta versão, esse final é descartado mesmo quando um registro anterior é recusado em seguida. Ele nunca foi confirmado, e todos os registros confirmados ficam como estavam.
+  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado.
+- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina. Com o banco aberto, cada página lida do disco passa pela mesma verificação, e uma com posição que o log não tem é informada como dano. Uma página que já está na memória não é verificada de novo.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
 - **Depois de um `fsync` com falha:** o último lote pode existir só no cache do sistema. A recuperação o grava de novo antes de aceitar escritas.
@@ -185,15 +192,16 @@ Nenhuma da fase 1.
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
-- Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
+- Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas o programa só muda usuários e acessos por comandos locais, com o servidor parado.
+- Usar pelo programa as mudanças com o servidor ligado (D13). Só a biblioteca as tem.
 - Administradores de namespace, e mais de um administrador do servidor.
-- Cotas de namespaces (D2). Só a biblioteca pode definir uma, e o servidor responde a uma escrita acima dela com um erro interno.
+- Mudar a cota de um namespace (D2) com o servidor ligado, e um registro de quem a mudou.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
 
 Obrigatório antes de aceitar conexões de fora:
 
 - Da lista acima: TLS.
-- Retirar um acesso, trocar uma senha e remover um usuário ou um namespace com o servidor ligado, valendo para as conexões já abertas.
+- Criar um usuário, e criar ou remover um namespace, com o servidor ligado. Dar e retirar acesso, trocar uma senha e remover um usuário já funcionam (D13).
 - Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
 
@@ -223,6 +231,7 @@ Obrigatório antes de aceitar conexões de fora:
 - O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
 - **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
+- **Cota esgotada:** um `put` que precisa de mais espaço do que resta na cota do namespace (D2) recebe `QUOTA_EXCEEDED` e não tem efeito. A conexão continua, e leituras e `delete` ainda funcionam. Esse código foi acrescentado depois: um cliente anterior o mostra como desconhecido. **Limite:** com a cota quase esgotada, um usuário que só pode escrever consegue descobrir se uma chave existe e o tamanho aproximado do valor: trocar um valor pode caber onde uma chave nova não cabe. A tentativa substitui o valor.
 - **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Depois disso, ou com `--no-login`, qualquer login é recusado como senha errada, sem ser verificado. Para trocar de usuário, o cliente abre outra conexão. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
 - **Antes do login,** toda requisição que não é login recebe `LOGIN_REQUIRED`, seja qual for o outro erro nela. O prazo de 5 s só conta o tempo de espera pelo cliente. Ele recomeça depois de uma senha errada, mas não depois de outras requisições, então ninguém fica conectado sem tentar fazer login.
 - **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.
@@ -281,7 +290,7 @@ Senhas e login:
   - Quem desconecta durante a espera, ou fecha só o seu lado de envio, fica sem resposta, devolve a vaga da conexão na hora, e encontra a mesma espera quando volta. Se o cliente já tinha enviado algo depois do login, o servidor só percebe no fim da espera.
   - O servidor lembra até 10.000 pares de usuário e IP, e esquece primeiro os mais antigos.
 - Usuário inexistente também passa por uma verificação, para que o tempo de resposta não revele quais nomes existem.
-- Os hashes são lidos uma vez, quando o servidor inicia. Ele se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.
+- Os hashes são lidos quando o servidor inicia, e o de um usuário de novo depois de uma mudança dele. O servidor se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.
 
 Permissões:
 
@@ -298,7 +307,7 @@ Permissões:
 - A checagem fica em um só ponto, antes de a requisição chegar ao storage. Um namespace negado, interno ou que não existe recebe ali a mesma resposta.
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
 - Cada mudança traz o próprio número, e a contagem das mudanças fica em outro namespace interno: zero antes da primeira, e atualizada depois de cada uma.
-- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
+- As mudanças são lidas quando o servidor inicia, e de novo a cada mudança feita com ele ligado. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
 - Ele também recusa mudanças que nenhum comando faz depois das anteriores, como remover o administrador, criar um usuário que já tem mudanças ou mudar um que foi removido. Nada é apagado antes de todas as mudanças serem aceitas. **Limite:** a criação dos usuários mais antigos não foi registrada, então, nos bancos deles, uma mudança para um nome que nunca existiu só é percebida se precisar de um usuário guardado.
 - Uma mudança a mais que a contagem é o que sobra de uma queda entre as duas gravações, também depois da primeira. Ela é aceita, e a contagem é corrigida antes de qualquer outra mudança. Até lá, a perda só dessa mudança não seria percebida.
 - **Limites:** o servidor não percebe
@@ -318,7 +327,14 @@ Permissões:
 - Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
 - **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
 - Um servidor com permissões, mas de antes desses registros, se recusa a iniciar com um banco que os tenha. Os de antes das permissões o abrem e ignoram tudo, como dito acima.
-- Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
+- **Mudanças com o servidor ligado:** a biblioteca pode dar e retirar acesso, trocar uma senha e remover um usuário, valendo para as conexões já abertas. Cada mudança é primeiro guardada, com as mesmas regras e o mesmo registro dos comandos locais, e depois o servidor lê aquele usuário de novo. Elas são feitas uma por vez.
+  - **Quando vale:** depois que a mudança retorna, nenhuma requisição é aceita com o acesso de antes. Uma requisição é aceita quando a permissão dela é conferida, logo depois de chegar inteira. A conferência e a mudança usam a mesma trava, então não há um momento entre as duas.
+  - **Requisições em andamento quando um acesso é retirado:** as já aceitas continuam e são respondidas, mesmo que ainda estejam na fila. Assim, uma escrita aceita antes pode chegar ao disco depois que a mudança retornou. Recusá-las não desfaria as que já estão no storage, e o cliente não saberia distinguir os dois casos. Os limites de D11 dizem quantas podem existir.
+    - **Limite:** um `get` ou `range_scan` aceito antes também pode terminar depois que a mudança retornou, e devolver um valor gravado depois dela. Não há prazo para isso se o disco estiver lento. Para cortar também as respostas, troque a senha ou remova o usuário.
+  - **Senha nova ou usuário removido:** todas as conexões do usuário são fechadas, sem esperar as respostas. Repetir a mesma senha também as fecha. Uma requisição ainda na fila é descartada quando chega a vez dela, e uma que uma thread já pegou termina sem resposta. Até lá, ela ainda conta na parte da fila daquele usuário (D10), também para conexões novas. Então uma escrita pode ter sido feita ou não, como em qualquer conexão que cai. Um login que estava sendo conferido com a senha antiga é recusado, ou a conexão dele é fechada.
+  - **Se uma mudança falhar,** ela pode ter sido guardada ou não. O servidor lê o usuário de novo mesmo assim, e aplica o que está guardado. Se não conseguir ler, fecha as conexões do usuário, que fica de fora até uma mudança dele funcionar ou o servidor iniciar de novo.
+  - **Custo:** cada mudança lê o registro inteiro de novo, então demora mais conforme ele cresce. As requisições não esperam essa leitura.
+- Uma mudança feita por comando local, ou pela biblioteca com o servidor ligado, tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 
@@ -336,6 +352,7 @@ Permissões:
 
 - **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O relógio usado em prazos também. O parser do protocolo e a validação da configuração são funções sem I/O.
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
+- **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
 
 ## Testes e medição
 
