@@ -100,3 +100,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 ## Licença
 
 Licenciado sob a [GNU Affero General Public License, somente a versão 3](LICENSE) (`AGPL-3.0-only`).
+
+Em palavras simples: você pode usar, mudar e vender o NoetherDB. Se distribuir, com ou sem mudanças, tem de oferecer o código dele com esta mesma licença. Se mudar e deixar outras pessoas usarem a sua versão pela rede, tem de oferecer a elas o código dessa versão, também com esta licença.
+
+Isto é só um resumo, não conselho jurídico. O que vale é o texto do arquivo [LICENSE](LICENSE).
