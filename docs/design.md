@@ -133,6 +133,7 @@ Log format:
 
 - The WAL is split into numbered segments, which are never reused.
 - Each batch starts at a multiple of 4 KiB. Its header carries a fixed marker, the database's random identifier, the segment, a sequence number, the length, and the CRC32 of the header and records. The exact layout is in `crates/noether-wal/src/format.rs`.
+- **Fixed in every version:** the marker, the format version and the database identifier, which are bytes 0 to 23 of a batch, never change place. The rest can. The first byte of each record of the storage is always its version.
 - A record holds up to 1 MiB and a batch up to 4 MiB. When the next batch is full, new writes wait.
 
 Recovery:
@@ -140,7 +141,12 @@ Recovery:
 - **Decision:** reading stops at the first invalid batch. The database refuses to start if anything shows that it is not a single interrupted write: another segment after it, more bytes than the batch would take, or the header of a later batch at one of the following multiples of 4 KiB.
 - **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
 - **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
-- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point.
+- **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point. An acknowledged batch with a damaged header is also lost with a warning if only the very start of the next batch reached the disk: up to the sequence number, which ends at byte 40, that start may not be enough to prove that there was another batch.
+- **Later versions:** a batch with the identifier of this database and another format version is never treated as an interrupted write, even if it is incomplete or comes after a damaged one. The database refuses to start with its own error (`UnsupportedVersion`), and no file changes. After a crash, the storage also checks the version of every record it is going to apply, before it changes its files. This reads that part of the log once more.
+  - **Limit:** if less than the first 24 bytes of the batch reached the disk, nothing tells what it was, and it is discarded as an incomplete tail.
+  - **Limit:** the same error can also be damage. A changed bit in the version of a batch looks like another version, and refusing is the safe side.
+  - **Limit:** the log is opened before the storage sees its records. If it ends in an incomplete batch of this version, that end is discarded even when a record before it is then refused. It was never acknowledged, and every acknowledged record stays as it was.
+  - **Rule for new formats:** a change that older versions cannot ignore also increases the version of the `control` file, which is refused before the log is touched.
 - **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends. While the database is open, each page read from the disk is checked in the same way, and one with a position that the log does not have is reported as damage. A page that is already in memory is not checked again.
 
 - **Secret identifier:** the database identifier never leaves the server. Without it, a user cannot store bytes that recovery would mistake for a batch.
