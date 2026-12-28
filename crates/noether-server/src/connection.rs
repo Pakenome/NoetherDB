@@ -17,8 +17,8 @@ use crate::access::{Access, Rights};
 use crate::input::Input;
 use crate::login::{LoggedIn, Logins};
 use crate::protocol::{
-    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE_ANSWER, Refused, Request,
-    Response, frame_len,
+    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_VALUE, Refused, Request, Response,
+    frame_len,
 };
 use crate::users::{Session, SessionOwner};
 use crate::work::{Job, lock};
@@ -27,6 +27,9 @@ use crate::work::{Job, lock};
 /// would make the system throw away the last answers.
 const LINGER: Duration = Duration::from_secs(1);
 const BUFFER: usize = 8 << 10;
+/// Largest answer with one value: the length of the frame, 10 bytes of header, 4 for the
+/// length of the value, and the value.
+pub(crate) const MAX_VALUE_ANSWER: usize = LEN + 10 + 4 + MAX_VALUE;
 /// Room for any answer without data.
 const SMALL_ANSWER: usize = 64;
 

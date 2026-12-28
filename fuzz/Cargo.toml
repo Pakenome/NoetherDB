@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-noether-server = { path = "../crates/noether-server" }
+noether-protocol = { path = "../crates/noether-protocol" }
 
 [[bin]]
 name = "protocol"

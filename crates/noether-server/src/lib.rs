@@ -4,8 +4,6 @@
 //! Each user can only reach the namespaces that they were given. The decisions are in
 //! `docs/design.md`.
 
-pub mod protocol;
-
 mod access;
 mod connection;
 mod input;
@@ -22,6 +20,15 @@ pub use access::{
     remove_namespace, revoke,
 };
 pub use live::UserChanges;
+pub use noether_protocol as protocol;
 pub use quota::{NamespaceInfo, describe_namespaces, set_quota};
 pub use server::{InvalidSetting, Server, Settings};
 pub use users::{UserError, create_user, list_namespaces, remove_user, set_password};
+
+// The protocol does not depend on the storage, so the same limits are in both.
+const _: () = {
+    assert!(protocol::MAX_NAME == noether_storage::MAX_NAME);
+    assert!(protocol::MAX_KEY == noether_storage::MAX_KEY);
+    assert!(protocol::MAX_VALUE == noether_storage::MAX_VALUE);
+    assert!(protocol::MAX_SCAN == noether_storage::MAX_SCAN);
+};
