@@ -144,12 +144,9 @@ fn works_with_more_data_than_cache_and_log() {
             });
         }
     });
-    let log: usize = disks
-        .1
-        .names()
-        .iter()
-        .map(|n| disks.1.contents(n).len())
-        .sum();
+    // A checkpoint can delete a segment at any moment.
+    let log = disks.1.snapshot();
+    let log: usize = log.names().iter().map(|n| log.contents(n).len()).sum();
     assert!(log < 3 << 20, "the log has {log} bytes");
     assert_eq!(db.verify_shared().unwrap().keys, 3000);
     db.close().unwrap();
