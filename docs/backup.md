@@ -1,0 +1,61 @@
+# Copying and restoring a database
+
+**English** · [Português](backup.pt-BR.md)
+
+There is no backup command yet. A copy is made with the tools of the system, **with the server stopped**, and checked with the `verify` command. NoetherDB is under development, so do not use it in production.
+
+## Making a copy
+
+1. **Stop the server** with Ctrl+C, and wait until the program ends. Do not start it again before the copy is done: nothing prevents that.
+2. **Copy the whole directory** to one that does not exist yet, on another disk if possible. The database is the `control` and `data` files and everything in `wal`. One without the others is of no use. The files named `lock` are not needed, but do no harm.
+
+   On Linux and macOS, `-a` also keeps the permissions. Without them, the copy is not opened, because the directory and `wal` have to be only yours (`chmod 700`):
+
+   ```sh
+   cp -a my-data my-copy
+   ```
+
+   On Windows, in PowerShell. Nobody checks there who can read the directory, so choose a place that only you can read:
+
+   ```powershell
+   Copy-Item -Recurse my-data my-copy
+   ```
+
+3. **Check the copy**, as below.
+
+**After a crash,** a copy works too, if it has everything and was made before anything opened the database again. That includes the commands, such as `list-users`. The copy recovers itself when it is opened.
+
+**Never copy with the server running.** The system may allow it without a warning, but the files are from different moments. In a test, 12 copies were made during writes: 10 did not open, and 2 did. Those two are the worst case, because they seem to work.
+
+## Checking a copy
+
+```sh
+cargo run --release -p noether-server -- verify --dir my-copy
+```
+
+It reads every page in use, and shows the namespaces, how many keys each one has, and how many users and changes there are. It never shows keys or values, and never creates a database.
+
+- **It changes the files.** Opening a database recovers its log, if needed, and closing it writes the result. The contents stay the same, except for an incomplete end of the log, which is cut.
+- **Exit code:** 0 if all is right, 2 if the end of the log was incomplete and was cut, and 1 for anything else, such as damage, a directory without a database, one in use, or one of a newer version.
+- **An incomplete end** is normal after a crash: it is a write that was never confirmed. It can also be damage to the last confirmed one. In a copy of a database that was closed, it is never normal: make another copy. It is cut the first time, so the next `verify` does not show it.
+
+**What it cannot tell:**
+
+- whether the copy is recent, or of the right database: look at the namespaces and at how many keys they have;
+- whether all the files are from the same copy. For instance, an older `data` with the other files from a newer copy can be accepted, without what was written in between.
+
+## Restoring
+
+1. **Stop the server.** Give the current directory another name, and keep it until everything works.
+2. **Copy the backup to a new directory.** Never copy over an old one: files that stay there can mix with the ones from the copy. Keep the backup itself as it is.
+3. **Check it** with `verify`, and see the users with `list-users`.
+4. **Start the server** in the new directory.
+
+**Old passwords and access come back too.** A password that was replaced works again, and so do the users that were removed and the access that was revoked after the copy. Change them again before starting the server.
+
+## Precautions
+
+- **A copy is as secret as the original.** It has all the data, without encryption, the hashes of the passwords, and an identifier of the database that must not leak ([D8](design.md#d8-recovery-that-does-not-hide-corruption)).
+- **Never use the copy and the original at the same time.** Nothing prevents two servers on different ports. Each one gets different writes, and there is no way to join them later.
+- **Never mix files of two copies,** or of a copy and the original. All have the same identifier, so this may not be noticed, and data is lost.
+- **Restore a copy from time to time,** in another directory, to know that you can.
