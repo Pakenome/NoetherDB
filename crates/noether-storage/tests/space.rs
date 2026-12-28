@@ -48,8 +48,25 @@ fn the_reserve_only_refuses_what_needs_new_pages() {
     let db = open(&disk, MIB).unwrap();
     let space = db.create_namespace(b"a").unwrap();
     leave(&disk, RESERVE + 4 * MIB);
+    let size = |of: &str| -> usize {
+        let disk = disk.snapshot();
+        let names = disk.names().into_iter().filter(|name| name.ends_with(of));
+        names.map(|name| disk.contents(&name).len()).sum()
+    };
+    // More than this would be space of the reserve, even if the whole log went away.
+    let most = size("data") + 4 * MIB as usize + size(".wal");
     let mut count = 0u32;
-    while !is_full(space.put(&count.to_be_bytes(), &[count as u8; 3000])) {
+    loop {
+        while !is_full(space.put(&count.to_be_bytes(), &[count as u8; 3000])) {
+            count += 1;
+            assert!(size("data") <= most, "used the reserve after {count}");
+        }
+        // A checkpoint gives back the space of the log, at any moment. After this one
+        // there is nothing else to give back, until there are more writes.
+        db.checkpoint().unwrap();
+        if is_full(space.put(&count.to_be_bytes(), &[count as u8; 3000])) {
+            break;
+        }
         count += 1;
     }
     assert!(count > 500, "refused after {count} writes");
@@ -261,7 +278,11 @@ fn writes_do_not_ask_for_the_free_space() {
     let space = db.create_namespace(b"a").unwrap();
     dir.asked.lock().unwrap().clear();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    // A slow computer can need more time for enough questions.
+    let is_enough = || dir.asked.lock().unwrap().len() >= 6;
+    while start.elapsed() < Duration::from_millis(1500)
+        || (!is_enough() && start.elapsed() < Duration::from_secs(60))
+    {
         space.put(b"k", b"v").unwrap();
         thread::sleep(Duration::from_millis(1));
     }
