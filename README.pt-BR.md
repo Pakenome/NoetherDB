@@ -68,12 +68,12 @@ Crie um usuário, com a senha pedida na hora, e um namespace. Permita que o usu�
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
-cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace app
+cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace app --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
 
-Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Também não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
+Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Ainda não há biblioteca cliente: as mensagens estão em [protocol.rs](crates/noether-server/src/protocol.rs), e o [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
 
 ## Próximos passos
 
@@ -94,7 +94,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 | --- | --- | --- |
 | `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado |
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
-| `noether-server` | Protocolo TCP binário e TLS via rustls | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
+| `noether-server` | Protocolo TCP binário, com login e permissões por namespace | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
 
 ## Licença

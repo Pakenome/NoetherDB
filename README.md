@@ -68,12 +68,12 @@ Create a user, which asks for a password, and a namespace. Let the user read and
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
-cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace app
+cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace app --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
 
-It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing until you grant it, and that includes the first one and users created by older versions. The other commands are `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` and `list-changes`: `--help` explains them, and all of them need the server to be stopped. **Versions from before permissions ignore them**, so do not open this database with one of them: any user would be able to use all the data. To read the password from a file, use `--password-file`. On Linux and macOS, only you can have permission to read it (`chmod 600`); on Windows, this is not checked. With `--no-login`, the server needs no user, and any program on the computer can use all the data. There is no client library either: the messages are in [protocol.rs](crates/noether-server/src/protocol.rs), and the [design](docs/design.md#server-parts-still-missing) lists what is missing.
+It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing until you grant it, and that includes the first one and users created by older versions. The other commands are `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` and `list-changes`: `--help` explains them, and all of them need the server to be stopped. **Versions from before permissions ignore them**, so do not open this database with one of them: any user would be able to use all the data. To read the password from a file, use `--password-file`. On Linux and macOS, only you can have permission to read it (`chmod 600`); on Windows, this is not checked. With `--no-login`, the server needs no user, and any program on the computer can use all the data. There is no client library yet: the messages are in [protocol.rs](crates/noether-server/src/protocol.rs), and the [design](docs/design.md#server-parts-still-missing) lists what is missing.
 
 ## Next steps
 
@@ -94,7 +94,7 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 | --- | --- | --- |
 | `noether-storage` | File-backed paged B+ tree with a page cache | Implemented |
 | `noether-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
-| `noether-server` | Binary TCP protocol and TLS via rustls | Works only on the same computer, with [parts missing](docs/design.md#server-parts-still-missing) |
+| `noether-server` | Binary TCP protocol, with login and permissions per namespace | Works only on the same computer, with [parts missing](docs/design.md#server-parts-still-missing) |
 | `noether-bench` | Constant-rate load generator | Measures the storage; over the network is planned |
 
 ## License
