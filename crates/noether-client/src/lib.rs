@@ -3,7 +3,7 @@
 //! A [`Client`] is one connection to a port of this computer. It can be cloned and used
 //! by many tasks at once, and every request has a deadline.
 //!
-//! ```no_run,standalone_crate
+//! ```no_run
 //! use noether_client::{Client, Options, Password};
 //!
 //! # async fn example(password: String) -> Result<(), noether_client::Error> {
