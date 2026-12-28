@@ -43,7 +43,7 @@ As dependências seguem um só sentido. O storage não conhece rede nem usuário
 
 ### D1. B+ tree em páginas de 4 KiB
 
-- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow.
+- **Decisão:** B+ tree em arquivo, com slotted pages de 4 KiB. Valores grandes vão para páginas de overflow. O tamanho da página é fixo: faz parte do formato dos arquivos e é a unidade das cotas, então não é uma opção.
 - **Motivo:** leituras têm custo previsível e scans são ordenados. Uma LSM-tree escreveria mais rápido, mas a compactação em segundo plano disputa disco e costuma aparecer na cauda da latência.
 - **Custo:** escrita aleatória e amplificação de escrita maiores que as de uma LSM.
 
@@ -141,7 +141,7 @@ Recuperação:
 - **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
 - **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
 - **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo.
-- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina.
+- **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina. Com o banco aberto, cada página lida do disco passa pela mesma verificação, e uma com posição que o log não tem é informada como dano. Uma página que já está na memória não é verificada de novo.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
 - **Depois de um `fsync` com falha:** o último lote pode existir só no cache do sistema. A recuperação o grava de novo antes de aceitar escritas.
@@ -346,6 +346,7 @@ Permissões:
 
 - **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O relógio usado em prazos também. O parser do protocolo e a validação da configuração são funções sem I/O.
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
+- **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
 
 ## Testes e medição
 

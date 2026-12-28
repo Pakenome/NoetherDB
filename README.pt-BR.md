@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 }
 ```
 
-Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mantém 256 MiB livres no disco e usa até 256 MiB de memória para páginas.
+Uma chave tem até 512 bytes e um valor, até 64 KiB. Por padrão, o banco mantém 256 MiB livres no disco e usa até 256 MiB de memória para páginas. Para mudar isso, use por exemplo `Options::default().with_reserve(1 << 30)`. O tamanho da página é sempre 4 KiB. Só um programa por vez pode ter um banco aberto, e os outros recebem `Error::InUse`.
 
 ## Servidor
 

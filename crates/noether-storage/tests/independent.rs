@@ -281,7 +281,7 @@ fn interrupt(name: &str, start: &Disk, expected: &Model, action: impl Fn(&Faulty
                 let mut expected = expected.clone();
                 expected.insert(b"after".to_vec(), b"1".to_vec());
                 assert_eq!(contents(&db), expected, "{context}");
-                db.verify().unwrap();
+                db.verify_shared().unwrap();
             }
             if !fired {
                 assert!(at > 8, "{name}: only {at} operations were tested");
@@ -597,12 +597,12 @@ fn a_crowded_cache_never_blocks_or_loses_writes() {
         });
         let expected: Model = models.into_iter().flatten().collect();
         assert!(contents(&db) == expected);
-        assert_eq!(db.verify().unwrap().leaked, 0);
+        assert_eq!(db.verify_shared().unwrap().leaked, 0);
         let crashed = disk.crash(&mut Rng(1));
         drop(db);
         let db = open(&crashed).unwrap();
         assert!(contents(&db) == expected);
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     });
 }
 
@@ -656,7 +656,7 @@ fn threads_do_not_block_each_other_while_frames_change_pages() {
             done.store(true, Ordering::Relaxed);
             results.into_iter().for_each(|r| r.unwrap());
         });
-        assert_eq!(db.verify().unwrap().leaked, 0);
+        assert_eq!(db.verify_shared().unwrap().leaked, 0);
     });
 }
 
@@ -690,7 +690,7 @@ fn a_tree_that_grows_and_empties_returns_every_page() {
             key.extend_from_slice(&i.to_be_bytes());
             key
         };
-        let empty = db.verify().unwrap();
+        let empty = db.verify_shared().unwrap();
         let mut largest = Vec::new();
         for round in 0..3u64 {
             let mut order: Vec<u16> = (0..600).collect();
@@ -717,7 +717,7 @@ fn a_tree_that_grows_and_empties_returns_every_page() {
                         });
                     }
                 });
-                let report = db.verify().unwrap();
+                let report = db.verify_shared().unwrap();
                 if grow {
                     assert_eq!((report.keys, report.leaked), (600, 0));
                     largest.push(report.pages);
@@ -753,14 +753,14 @@ fn the_second_bitmap_page_works_and_survives_a_crash() {
 
     let db = open(&disk).unwrap();
     let a = space(&db);
-    let marked = db.verify().unwrap().leaked;
+    let marked = db.verify_shared().unwrap().leaked;
     let value = |i: u8| vec![i; 11_000];
     // Three pages each, so one of the values goes across the two bitmaps.
     a.put(&[200], &[200; 3000]).unwrap();
     for i in 0..10u8 {
         a.put(&[i], &value(i)).unwrap();
     }
-    assert_eq!(db.verify().unwrap().leaked, marked);
+    assert_eq!(db.verify_shared().unwrap().leaked, marked);
     let crashed = disk.crash(&mut Rng(3));
     drop(db);
 
@@ -773,17 +773,17 @@ fn the_second_bitmap_page_works_and_survives_a_crash() {
         a.delete(&[i]).unwrap();
     }
     a.delete(&[200]).unwrap();
-    assert_eq!(db.verify().unwrap().leaked, marked);
+    assert_eq!(db.verify_shared().unwrap().leaked, marked);
     // The pages of both bitmaps are used again.
     for i in 0..10u8 {
         a.put(&[i], &value(i)).unwrap();
     }
-    assert_eq!(db.verify().unwrap().leaked, marked);
+    assert_eq!(db.verify_shared().unwrap().leaked, marked);
     db.close().unwrap();
     assert!(crashed.contents("data").len() < (BITMAP_PAGES + 40) * PAGE);
     let db = open(&crashed).unwrap();
     assert_eq!(contents(&db).len(), 10);
-    assert_eq!(db.verify().unwrap().leaked, marked);
+    assert_eq!(db.verify_shared().unwrap().leaked, marked);
 }
 
 #[derive(Clone, Copy, Debug)]

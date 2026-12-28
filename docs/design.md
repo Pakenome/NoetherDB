@@ -43,7 +43,7 @@ Dependencies point in one direction only. The storage knows nothing about the ne
 
 ### D1. B+ tree on 4 KiB pages
 
-- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages.
+- **Decision:** a file-backed B+ tree with 4 KiB slotted pages. Large values go to overflow pages. The page size is fixed: it is part of the format of the files and the unit of the quotas, so it is not an option.
 - **Reason:** reads have a predictable cost and scans are ordered. An LSM tree would write faster, but background compaction competes for the disk and tends to show up in tail latency.
 - **Cost:** more random writes and higher write amplification than an LSM tree.
 
@@ -141,7 +141,7 @@ Recovery:
 - **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
 - **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
 - **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point.
-- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends.
+- **Check in the storage:** after a cut, positions (LSNs) are reused. Before accepting writes, the storage checks that no page has an LSN beyond the end of the log. If one does, the cut batch had been acknowledged, and the database refuses to start. This reads the whole data file, so it only happens after a crash: a clean shutdown records where the log ends. While the database is open, each page read from the disk is checked in the same way, and one with a position that the log does not have is reported as damage. A page that is already in memory is not checked again.
 
 - **Secret identifier:** the database identifier never leaves the server. Without it, a user cannot store bytes that recovery would mistake for a batch.
 - **After a failed `fsync`:** the last batch may exist only in the system's cache. Recovery writes it again before accepting new writes.
@@ -346,6 +346,7 @@ Permissions:
 
 - **Decision:** disk access in the WAL and the storage goes through a dedicated interface. So does the clock used for deadlines. The protocol parser and configuration validation are functions without I/O.
 - **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
+- **Not for applications:** the disk interface (`Dir`, `LogFile`, `StdDir` and `Db::open_in`) is only visible because the tests of several packages need it. It is left out of the documentation and can change in any version. The errors of the WAL are not visible either: they become the errors of the storage.
 
 ## Testing and measurement
 

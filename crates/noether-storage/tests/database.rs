@@ -37,11 +37,7 @@ fn snapshot(disks: &Disks) -> Disks {
 }
 
 fn is_corrupt<T>(result: Result<T, Error>) -> bool {
-    use noether_wal::Error as Log;
-    matches!(
-        result,
-        Err(Error::Corrupt { .. } | Error::Log(Log::Corrupt { .. }))
-    )
+    matches!(result, Err(Error::Corrupt { .. }))
 }
 
 #[test]
@@ -116,12 +112,12 @@ fn every_size_around_the_inline_and_page_limits_is_stored() {
         space.put(&key, &value).unwrap();
         assert!(space.get(&key).unwrap().unwrap() == value, "{len} bytes");
     }
-    assert_eq!(db.verify().unwrap().leaked, 0);
+    assert_eq!(db.verify_shared().unwrap().leaked, 0);
     for i in 0..sizes.len() {
         space.delete(&(i as u16).to_be_bytes()).unwrap();
     }
     // Only the catalog and the empty root are left.
-    let report = db.verify().unwrap();
+    let report = db.verify_shared().unwrap();
     assert_eq!((report.keys, report.pages, report.leaked), (0, 2, 0));
 }
 
@@ -153,7 +149,7 @@ fn works_with_more_data_than_cache_and_log() {
         .map(|n| disks.1.contents(n).len())
         .sum();
     assert!(log < 3 << 20, "the log has {log} bytes");
-    assert_eq!(db.verify().unwrap().keys, 3000);
+    assert_eq!(db.verify_shared().unwrap().keys, 3000);
     db.close().unwrap();
     let db = open(&disks).unwrap();
     let space = db.namespace(b"a").unwrap().unwrap();
@@ -178,7 +174,7 @@ fn updates_do_not_get_stuck_in_a_full_cache() {
         }
         db.checkpoint().unwrap();
     }
-    assert_eq!(db.verify().unwrap().keys, 3000);
+    assert_eq!(db.verify_shared().unwrap().keys, 3000);
 }
 
 /// Large writes leave most of the cleaning of the cache to themselves.
@@ -257,7 +253,7 @@ fn acknowledged_writes_survive_a_crash_under_load() {
                 assert!(value[8..].iter().all(|&b| b == version as u8));
             }
         }
-        db.verify().unwrap();
+        db.verify_shared().unwrap();
     }
 }
 
@@ -313,7 +309,7 @@ fn concurrent_reads_and_scans_are_consistent() {
         stop.store(true, Ordering::Relaxed);
         results.into_iter().for_each(|r| r.unwrap());
     });
-    assert_eq!(db.verify().unwrap().leaked, 0);
+    assert_eq!(db.verify_shared().unwrap().leaked, 0);
 }
 
 /// A read must not show, not even as "not found", a change that a crash can undo.
@@ -494,7 +490,7 @@ fn works_on_the_real_file_system() {
     let _ = std::fs::remove_dir_all(&path);
     for round in 0..3u8 {
         let db = Db::open(&path, options()).unwrap();
-        assert!(Db::open(&path, options()).is_err(), "opened twice");
+        assert!(matches!(Db::open(&path, options()), Err(Error::InUse)));
         let space = match db.namespace(b"a").unwrap() {
             Some(space) => space,
             None => db.create_namespace(b"a").unwrap(),

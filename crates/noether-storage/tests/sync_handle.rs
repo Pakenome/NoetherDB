@@ -164,7 +164,7 @@ fn check<D: Dir>(db: &Db<D>, expected: &Values, context: &str) {
     for (key, value) in expected {
         assert!(space.get(key).unwrap().as_ref() == Some(value), "{context}");
     }
-    let report = db.verify().unwrap();
+    let report = db.verify_shared().unwrap();
     assert_eq!(report.keys, expected.len() as u64, "{context}");
 }
 

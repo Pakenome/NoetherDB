@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 }
 ```
 
-A key has up to 512 bytes and a value up to 64 KiB. By default, the database keeps 256 MiB of free space on the disk and uses up to 256 MiB of memory for pages.
+A key has up to 512 bytes and a value up to 64 KiB. By default, the database keeps 256 MiB of free space on the disk and uses up to 256 MiB of memory for pages. To change that, use for example `Options::default().with_reserve(1 << 30)`. The page size is always 4 KiB. Only one program can have a database open at a time, and the others get `Error::InUse`.
 
 ## Server
 

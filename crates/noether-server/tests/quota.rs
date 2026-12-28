@@ -225,7 +225,7 @@ fn refused_writes_change_nothing_for_any_client() {
     let folder = server.stop();
     let db = folder.open();
     // Compares the count with the pages.
-    db.verify().unwrap();
+    db.verify_shared().unwrap();
     let app = db.namespace(b"app").unwrap().unwrap();
     assert!(app.quota().unwrap().unwrap().used <= LIMIT);
     for (key, value) in models.iter().flatten() {
@@ -281,7 +281,7 @@ fn an_interrupted_command_leaves_the_old_quota_or_the_new_one() {
         assert!(now == before || now == next, "{step}: {now:?}");
         assert!(!status.success() || now == next, "{step}: {now:?}");
         let db = folder.open();
-        let report = db.verify().unwrap();
+        let report = db.verify_shared().unwrap();
         assert_eq!(report.leaked, 0);
         let app = db.namespace(b"app").unwrap().unwrap();
         let (first, last) = (app.get(&[0, 0]), app.get(&(KEYS - 1).to_be_bytes()));
