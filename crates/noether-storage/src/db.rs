@@ -13,6 +13,7 @@ use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
 use crate::catalog::{CATALOG, Entry, Quota, first_special, quota_key, removed_key, root_from};
 use crate::control::{self, State};
+use crate::env::Env;
 use crate::error::{Error, Result, corrupt, from_log};
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::pager::{DATA, Pager, lock};
@@ -165,6 +166,9 @@ struct Core<D: Dir> {
     brake: Arc<Brake>,
     max_log_size: u64,
     reserve: u64,
+    /// Held while [`Core::run_background`] runs, which can lead to itself.
+    in_background: Mutex<()>,
+    env: Env,
 }
 
 #[derive(Default)]
@@ -327,6 +331,20 @@ impl<D: Dir> Db<D> {
     /// Only for the tests: **this is not a stable interface**. See [`Db::open`].
     #[doc(hidden)]
     pub fn open_in(data: D, log: D, options: Options) -> Result<Self> {
+        Self::open_with(data, log, options, Env::default())
+    }
+
+    /// Like [`Db::open_in`], but the time and the random bytes come from `seed`, and the
+    /// database has no threads. What they would do happens now and then at the start of
+    /// an operation, also chosen by the seed, or when something waits for it.
+    ///
+    /// Only for tests. The database must not be used by several threads.
+    #[cfg(feature = "simulation")]
+    pub fn open_simulated(data: D, log: D, options: Options, seed: u64) -> Result<Self> {
+        Self::open_with(data, log, options, Env::simulated(seed))
+    }
+
+    fn open_with(data: D, log: D, options: Options, env: Env) -> Result<Self> {
         if options.cache_pages < MIN_CACHE_PAGES {
             return Err(Error::InvalidOption("cache_pages is too small"));
         }
@@ -355,11 +373,10 @@ impl<D: Dir> Db<D> {
                     io::ErrorKind::NotFound => lost("no data file"),
                     _ => e.into(),
                 })?;
-                let wal = Wal::open(log, state.database, Lsn(state.redo), log_options);
-                let wal = wal.map_err(from_log)?;
+                let wal = open_log(log, &state, log_options, &env)?;
                 (file, control_file, state, wal)
             }
-            None => create(&data, log, log_options)?,
+            None => create(&data, log, log_options, &env)?,
         };
         let end = wal.next_lsn();
         if state.clean && end.0 != state.redo {
@@ -372,20 +389,31 @@ impl<D: Dir> Db<D> {
             check_log_covers(&file, end)?;
         }
         state.start(&control_file)?;
-        let pager = Pager::new(data, file, wal, Lsn(state.redo), options.cache_pages)?;
+        let pager = Pager::new(
+            data,
+            file,
+            wal,
+            Lsn(state.redo),
+            options.cache_pages,
+            env.clone(),
+        )?;
         if !was_clean {
             recover(&pager, Lsn(state.redo))?;
         }
         pager.set_reserve(options.reserve);
 
-        let brake = Arc::new(Brake::new(options.max_log_size, options.max_write_delay));
+        let brake = Arc::new(Brake::new(
+            options.max_log_size,
+            options.max_write_delay,
+            env.clone(),
+        ));
         // The first time, so it is always set.
         let _ = pager.health.brake.set(Arc::clone(&brake));
         let core = Arc::new(Core {
             pager,
             allocator: Allocator::default(),
             identities: Identities {
-                opening: u64::from_le_bytes(random()?),
+                opening: u64::from_le_bytes(env.random()?),
                 next: AtomicU64::new(0),
             },
             control: Mutex::new((control_file, state)),
@@ -397,6 +425,8 @@ impl<D: Dir> Db<D> {
             brake,
             max_log_size: options.max_log_size,
             reserve: options.reserve,
+            in_background: Mutex::new(()),
+            env,
         });
         // From here on, an error drops it, which stops the threads.
         let mut db = Db {
@@ -408,6 +438,9 @@ impl<D: Dir> Db<D> {
             // a namespace that still exists could be using it.
             Ok(()) | Err(Error::Corrupt { .. }) => {}
             Err(e) => return Err(e),
+        }
+        if db.core.env.is_simulated() {
+            return Ok(db);
         }
         db.spawn("noether-checkpoint", Core::run_checkpoints)?;
         db.spawn("noether-space", Core::watch_space)?;
@@ -623,6 +656,9 @@ impl<D: Dir> Db<D> {
             // other thread, writes ask for the free space themselves.
             let _ = thread.join();
         }
+        if self.core.env.is_simulated() {
+            self.core.brake.run_once();
+        }
     }
 }
 
@@ -694,6 +730,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
     /// Like [`Namespace::get`], but does not wait for what it read to be durable.
     pub fn start_get(&self, key: &[u8]) -> Result<Pending<'a, Option<Vec<u8>>, D>> {
         check_key(key)?;
+        self.core.run_background();
         self.run(|tree| tree.get(key))
     }
 
@@ -821,6 +858,7 @@ impl<'a, D: Dir> Namespace<'a, D> {
                 return Err(Error::InvalidKey);
             }
         }
+        self.core.run_background();
         self.run(|tree| tree.scan(start, end, limit, max_bytes))
     }
 }
@@ -966,8 +1004,9 @@ impl<D: Dir> Core<D> {
                 }
                 signal.removed[0]
             };
-            match self.purge_tree(root) {
-                Ok(()) => {}
+            match self.purge_part(root) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(Error::Failed(_)) => return,
                 Err(Error::DiskFull | Error::Io(_)) => {
                     let signal = lock(&self.signal);
@@ -986,37 +1025,84 @@ impl<D: Dir> Core<D> {
         }
     }
 
-    /// Stops halfway if the database is closing.
-    fn purge_tree(&self, root: PageId) -> Result<()> {
-        loop {
-            let mut last = 0;
-            for _ in 0..PURGE_BURST {
-                let _expected = self.make_room(self.reserve / 4)?;
-                // After the wait, which ends early in this case.
-                if lock(&self.signal).closing {
-                    return Ok(());
-                }
-                let _purging = lock(&self.purging);
-                let Some(lsn) = self.tree(root).drop_part()? else {
-                    let catalog = self.tree(CATALOG);
-                    // Before the root can belong to another namespace.
-                    catalog.delete(&quota_key(root))?;
-                    // Together, or a crash could lose the root or free it twice.
-                    catalog.delete_and_free(&removed_key(root), Some(root))?;
-                    return Ok(());
-                };
-                last = lsn;
+    /// Frees a few pages of a removed tree. Returns whether there is nothing else to do,
+    /// also because the database is closing.
+    fn purge_part(&self, root: PageId) -> Result<bool> {
+        let mut last = 0;
+        for _ in 0..PURGE_BURST {
+            let _expected = self.make_room(self.reserve / 4)?;
+            // After the wait, which ends early in this case.
+            if lock(&self.signal).closing {
+                return Ok(true);
             }
-            // Also slows down with the other writes when the log is close to its limit.
-            let mut pending = self.pending(Ok(((), last)))?;
-            pending.hold = self.hold();
-            pending.wait()?;
+            let _purging = lock(&self.purging);
+            let Some(lsn) = self.tree(root).drop_part()? else {
+                let catalog = self.tree(CATALOG);
+                // Before the root can belong to another namespace.
+                catalog.delete(&quota_key(root))?;
+                // Together, or a crash could lose the root or free it twice.
+                catalog.delete_and_free(&removed_key(root), Some(root))?;
+                return Ok(true);
+            };
+            last = lsn;
+        }
+        // Also slows down with the other writes when the log is close to its limit.
+        let mut pending = self.pending(Ok(((), last)))?;
+        pending.hold = self.hold();
+        pending.wait()?;
+        Ok(false)
+    }
+
+    /// In a simulation, does a part of what the threads would do.
+    fn run_background(&self) {
+        if !self.env.is_simulated() {
+            return;
+        }
+        let Ok(_running) = self.in_background.try_lock() else {
+            return;
+        };
+        if self.env.happens(4) {
+            self.pager.space.refresh(&self.pager.wal);
+        }
+        if self.env.happens(2) {
+            self.run_requested_checkpoint();
+        }
+        self.brake.run_once();
+        if !self.env.happens(2) {
+            return;
+        }
+        let Some(root) = lock(&self.signal).removed.first().copied() else {
+            return;
+        };
+        match self.purge_part(root) {
+            // The same as in `purge`, but the next time is the pause.
+            Ok(false) | Err(Error::Failed(_) | Error::DiskFull | Error::Io(_)) => {}
+            Ok(true) | Err(_) => _ = lock(&self.signal).removed.remove(0),
+        }
+    }
+
+    /// Waits a little for the background to finish a checkpoint. In a simulation, makes
+    /// the one that was requested.
+    fn wait_for_checkpoint<'a>(&'a self, signal: MutexGuard<'a, Signal>) -> MutexGuard<'a, Signal> {
+        if self.env.is_simulated() {
+            drop(signal);
+            self.run_requested_checkpoint();
+            return lock(&self.signal);
+        }
+        let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
+        wait.unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    fn run_requested_checkpoint(&self) {
+        if std::mem::take(&mut lock(&self.signal).requested) {
+            self.background_checkpoint();
         }
     }
 
     /// Waits until the log can take one more write, leaving `floor` bytes free on
     /// the disk. The result must live until the write is in the log.
     fn make_room(&self, floor: u64) -> Result<Expected<'_>> {
+        self.run_background();
         self.wait_for_log_space()?;
         let Pager { space, wal, .. } = &self.pager;
         let expected = space.expect(WRITE_COST);
@@ -1053,8 +1139,7 @@ impl<D: Dir> Core<D> {
             if signal.finished >= *last_checkpoint.get_or_insert(signal.finished + 2) {
                 return Err(Error::DiskFull);
             }
-            let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
-            drop(wait.unwrap_or_else(PoisonError::into_inner));
+            drop(self.wait_for_checkpoint(signal));
         }
     }
 
@@ -1072,8 +1157,7 @@ impl<D: Dir> Core<D> {
         while self.pager.wal.disk_size() >= self.max_log_size && !signal.closing {
             self.pager.check_health()?;
             signal.requested = true;
-            let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
-            signal = wait.unwrap_or_else(PoisonError::into_inner).0;
+            signal = self.wait_for_checkpoint(signal);
         }
         Ok(())
     }
@@ -1100,18 +1184,26 @@ impl<D: Dir> Core<D> {
                 }
                 signal.requested = false;
             }
-            if let Err(e) = self.checkpoint(false) {
-                // Without checkpoints the log would grow until writes stop anyway.
-                self.pager.fail(match e {
-                    Error::Io(e) => e.kind(),
-                    Error::Failed(kind) => kind,
-                    _ => std::io::ErrorKind::InvalidData,
-                });
+            if !self.background_checkpoint() {
                 return;
             }
-            lock(&self.signal).finished += 1;
-            self.changed.notify_all();
         }
+    }
+
+    /// Returns false if it stopped the database.
+    fn background_checkpoint(&self) -> bool {
+        if let Err(e) = self.checkpoint(false) {
+            // Without checkpoints the log would grow until writes stop anyway.
+            self.pager.fail(match e {
+                Error::Io(e) => e.kind(),
+                Error::Failed(kind) => kind,
+                _ => std::io::ErrorKind::InvalidData,
+            });
+            return false;
+        }
+        lock(&self.signal).finished += 1;
+        self.changed.notify_all();
+        true
     }
 
     fn checkpoint(&self, closing: bool) -> Result<()> {
@@ -1134,7 +1226,7 @@ impl<D: Dir> Core<D> {
             }
             let in_hurry = self.pager.wal.disk_size() > brake::start(self.max_log_size);
             if !closing && !in_hurry && !lock(&self.signal).closing {
-                thread::sleep(Duration::from_millis(1));
+                self.env.sleep(Duration::from_millis(1));
             }
         }
         self.pager.sync()?;
@@ -1167,10 +1259,20 @@ fn lost(reason: &'static str) -> Error {
     }
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
-    Ok(bytes)
+fn open_log<D: Dir>(
+    log: D,
+    state: &State,
+    options: noether_wal::Options,
+    env: &Env,
+) -> Result<Wal<D>> {
+    let redo = Lsn(state.redo);
+    #[cfg(feature = "simulation")]
+    if env.is_simulated() {
+        return Wal::open_inline(log, state.database, redo, options).map_err(from_log);
+    }
+    #[cfg(not(feature = "simulation"))]
+    let _ = env;
+    Wal::open(log, state.database, redo, options).map_err(from_log)
 }
 
 fn check_key(key: &[u8]) -> Result<()> {
@@ -1205,8 +1307,13 @@ type Files<D> = (<D as Dir>::File, <D as Dir>::File, State, Wal<D>);
 
 /// Creates the files. The control file is the last, and only a valid one makes
 /// the database exist, so an interrupted creation simply starts over.
-fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result<Files<D>> {
-    let mut state = State::new(random()?);
+fn create<D: Dir>(
+    data: &D,
+    log: D,
+    log_options: noether_wal::Options,
+    env: &Env,
+) -> Result<Files<D>> {
+    let mut state = State::new(env.random()?);
     let pages = alloc::initial_pages(CATALOG, state.tag());
     let initial_size = (pages.len() * PAGE_SIZE) as u64;
     let open = |name: &str| match data.create(name) {
@@ -1226,7 +1333,7 @@ fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result
         file.write_all_at(page.bytes(), page.id() * PAGE_SIZE as u64)?;
     }
     file.sync()?;
-    let wal = Wal::open(log, state.database, Lsn::FIRST, log_options).map_err(from_log)?;
+    let wal = open_log(log, &state, log_options, env)?;
     let control_file = open(CONTROL)?;
     data.sync()?;
     state.save(&control_file, Lsn::FIRST.0, false)?;
