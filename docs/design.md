@@ -125,7 +125,10 @@ There is no global tree lock. Three shared points remain: the cache table, which
 - **Decision:** the client receives "ok" only after the record is durable. Writes that arrive during an `fsync` join the next batch together. Only one batch is written at a time, with no artificial wait to fill it.
 - **Reason:** it shares the cost of `fsync` between clients without adding delay under low load.
 - **WAL write or `fsync` failure:** the database stops accepting operations and requires a restart. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
-- **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. Repeating an identical `put` or `delete` is safe if no other client is writing to the same key.
+- **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. The same goes for a client that gives up waiting.
+  - **It can still be made later,** unless the database stopped, and undo a newer change of the same key, even a confirmed one, without any warning. A busy server is enough for that, with nothing wrong in the network. There is no known limit for how long it takes.
+  - **There is no order between connections.** Closing one does not cancel what the server already accepted from it, and a write made on another can come before. Reading the key first does not help, because the late write can still be made after the read.
+  - Repeating an identical `put` or `delete` is safe only if the key does not change again, not even by the same client.
 
 ### D8. Recovery that does not hide corruption
 
@@ -243,7 +246,7 @@ Required before accepting connections from outside:
 The client library, `noether-client`, follows these rules:
 
 - **One connection for many tasks.** It never has more than 32 requests without an answer. The others wait for their turn, and that counts in the deadline that every request has.
-- **Writes in doubt have their own error,** `UnknownOutcome`: when the deadline ends or the connection is lost after the write started to be sent, when the server answers with an internal error, or with a code that the client does not know. Any other error means that the write had no effect. The client never repeats a request or connects again by itself.
+- **Writes in doubt have their own error,** `UnknownOutcome`: when the deadline ends or the connection is lost after the write started to be sent, when the server answers with an internal error, or with a code that the client does not know. Any other error means that the write had no effect. The client never repeats a request or connects again by itself, and D7 says when it is safe for the program to repeat one.
   - The server closes idle connections, so a write sent at that moment is in doubt too.
   - An error that closes the connection leaves every write without an answer in doubt.
 - **Giving up:** a request whose deadline ends, or that the program drops, is not sent if it had not started to be. If it had, the frame goes whole, and it keeps its place and its identifier until the answer comes. If the server never answers, the places can run out, and the program has to connect again.
