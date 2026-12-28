@@ -82,10 +82,12 @@ list-changes            shows every change of users and access, from the oldest
 verify                  checks every page of a database, such as a copy, and shows its
                         namespaces and how many keys each one has. It never creates a
                         database, but opening one recovers its log, which changes the
-                        files. It cannot tell whether a copy is recent, nor always
-                        whether its files are all there and from the same copy. The
-                        exit code is 0 if no damage was found, 2 if the end of the
-                        log was incomplete and was cut, and 1 for anything else";
+                        files. So it refuses one with links to other files, but on
+                        Windows it does not see hard links. It cannot tell whether a
+                        copy is recent, nor always whether its files are all there
+                        and from the same copy. The exit code is 0 if no damage was
+                        found, 2 if the end of the log was incomplete and was cut,
+                        and 1 for anything else";
 
 const NO_DATABASE: &str = "there is no database in this directory, or part of it is missing";
 
@@ -527,6 +529,7 @@ fn list(dir: &Path, text: fn(&Db) -> Result<String, UserError>) -> Result<(), Fa
 
 /// Checks a whole database. Returns whether the end of the log was cut.
 fn verify(dir: &Path) -> Result<bool, Failure> {
+    refuse_links(dir)?;
     // With an unusable control file and nothing in the log, the storage takes the
     // directory for one where the creation of a database was interrupted, and would start
     // it again.
@@ -548,6 +551,58 @@ fn verify(dir: &Path) -> Result<bool, Failure> {
     db.close()?;
     print!("{}", admin::verified(&report, &keys, users, changes, cut));
     Ok(cut.is_some())
+}
+
+/// Opening a database changes its files. If one of them is a link, as a copy can have, that
+/// would change the original. `dir` itself can be a link. It only looks.
+///
+/// Someone who can write in the directory can still replace a file after this.
+fn refuse_links(dir: &Path) -> Result<(), Failure> {
+    let failed = |e: io::Error| format!("could not look for links: {}", e.kind());
+    let mut names: Vec<_> = ["wal", "control", "data", "lock"].map(PathBuf::from).into();
+    let mut next = 0;
+    while let Some(name) = names.get(next).cloned() {
+        next += 1;
+        let file = match fs::symlink_metadata(dir.join(&name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(e).into()),
+        };
+        // Also true for a junction of Windows.
+        if file.is_symlink() {
+            return Err(format!(
+                "{name:?} is a link, and checking would change what it points to: copy the \
+                 contents, not the link"
+            )
+            .into());
+        }
+        if has_other_names(&file) {
+            return Err(format!(
+                "{name:?} is a hard link, and checking would change the same file in another \
+                 place, such as the original: make a copy without hard links"
+            )
+            .into());
+        }
+        if name == Path::new("wal") && file.is_dir() {
+            for entry in fs::read_dir(dir.join("wal")).map_err(failed)? {
+                names.push(name.join(entry.map_err(failed)?.file_name()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn has_other_names(file: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // A directory always has more than one.
+    !file.is_dir() && file.nlink() > 1
+}
+
+/// The standard library does not show it on Windows. The documentation says so.
+#[cfg(not(unix))]
+fn has_other_names(_: &fs::Metadata) -> bool {
+    false
 }
 
 /// Whether there is anything in the log. It only looks.

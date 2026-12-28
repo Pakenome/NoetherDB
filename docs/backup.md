@@ -9,19 +9,21 @@ There is no backup command yet. A copy is made with the tools of the system, **w
 1. **Stop the server** with Ctrl+C, and wait until the program ends. Do not start it again before the copy is done: nothing prevents that.
 2. **Copy the whole directory** to one that does not exist yet, on another disk if possible. The database is the `control` and `data` files and everything in `wal`. One without the others is of no use. The files named `lock` are not needed, but do no harm.
 
-   On Linux and macOS, `-a` also keeps the permissions. Without them, the copy is not opened, because the directory and `wal` have to be only yours (`chmod 700`):
+   On Linux and macOS, `-p` keeps the permissions, and `-L` copies the contents of a link, not the link. Without the permissions, the copy is not opened, because the directory and `wal` have to be only yours (`chmod 700`):
 
    ```sh
-   cp -a my-data my-copy
+   cp -RpL my-data my-copy
    ```
 
-   On Windows, in PowerShell. Nobody checks there who can read the directory, so choose a place that only you can read:
+   On Windows, in PowerShell. It also copies the contents if `wal` is a junction. Nobody checks there who can read the directory, so choose a place that only you can read:
 
    ```powershell
    Copy-Item -Recurse my-data my-copy
    ```
 
 3. **Check the copy**, as below.
+
+**A copy cannot have links.** If `wal` is a link, for instance to another disk, copy what is in it, as the commands above do. Do not use hard links either, as `cp -al` and `rsync --link-dest` do: the copy would be the same files as the original.
 
 **After a crash,** a copy works too, if it has everything and was made before anything opened the database again. That includes the commands, such as `list-users`. The copy recovers itself when it is opened.
 
@@ -36,6 +38,8 @@ cargo run --release -p noether-server -- verify --dir my-copy
 It reads every page in use, and shows the namespaces, how many keys each one has, and how many users and changes there are. It never shows keys or values, and never creates a database.
 
 - **It changes the files.** Opening a database recovers its log, if needed, and closing it writes the result. The contents stay the same, except for an incomplete end of the log, which is cut.
+- **It refuses links,** symbolic or hard, and junctions, because it would change the original through them. The directory given can be a link. **On Windows it does not see hard links,** so never check a copy that has them.
+- **Only check directories from a source that you trust.** Someone who can write in one can still replace a file between this check and the opening.
 - **Exit code:** 0 if no damage was found, 2 if the end of the log was incomplete and was cut, and 1 for anything else, such as damage, a directory without a database, one in use, or one of a newer version.
 - **An incomplete end** is normal after a crash: it is a write that was never confirmed. It can also be damage to the last confirmed one. In a copy of a database that was closed, it is never normal: make another copy. It is cut the first time, so the next `verify` does not show it.
 

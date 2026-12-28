@@ -344,6 +344,101 @@ fn a_log_with_a_part_missing_is_refused_unless_it_is_the_last() {
     }
 }
 
+/// Refused before anything is opened: neither the directory nor what the links point to
+/// changes, and no lock is created.
+fn assert_link_is_refused(dir: &Path, original: &Path, name: &str) {
+    let before = (files(dir), files(original));
+    let (code, shown) = verify(dir);
+    assert!(code == 1 && shown.contains("link, and checking"), "{shown}");
+    assert!(shown.contains(&format!("{:?}", Path::new(name))), "{shown}");
+    assert!(!shown.contains("changes the files"), "{shown}");
+    assert!(
+        (files(dir), files(original)) == before,
+        "{name} was changed"
+    );
+}
+
+/// Only the directory of the log can be one without special permissions.
+#[cfg(windows)]
+fn link(original: &Path, link: &Path) {
+    let mut command = std::process::Command::new("cmd");
+    // It takes a forward slash for the start of an option.
+    let [link, original] = [link, original].map(|path| path.components().collect::<PathBuf>());
+    let command = command.args(["/c", "mklink", "/J"]).arg(link).arg(original);
+    assert!(command.output().unwrap().status.success());
+}
+
+#[cfg(unix)]
+fn link(original: &Path, link: &Path) {
+    std::os::unix::fs::symlink(original, link).unwrap();
+}
+
+/// As in a copy that kept the link of a log on another disk.
+#[test]
+fn a_log_that_is_a_link_is_refused() {
+    // Opening this one would change its log.
+    let original = crashed();
+    let copied = copy(&original.0);
+    let log = copied.0.join("wal");
+    fs::remove_dir_all(&log).unwrap();
+    link(&original.0.join("wal"), &log);
+    assert_link_is_refused(&copied.0, &original.0, "wal");
+
+    // The directory that is given can be a link.
+    let linked = Folder::new();
+    let whole = copy(&original.0);
+    link(&whole.0, &linked.0);
+    let (code, shown) = verify(&linked.0);
+    #[cfg(unix)]
+    fs::remove_file(&linked.0).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&linked.0).unwrap();
+    assert_eq!(code, 0, "{shown}");
+    assert!(whole.0.join("control").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn any_file_that_is_a_link_is_refused() {
+    use std::process::Command;
+
+    let original = crashed();
+    let last = last_segment(&original.0);
+    let last = last.strip_prefix(&original.0).unwrap().to_str().unwrap();
+    for name in ["lock", "wal/lock"] {
+        fs::write(original.0.join(name), b"").unwrap();
+    }
+    for name in ["control", "data", "lock", "wal/lock", last] {
+        for hard in [false, true] {
+            let copied = copy(&original.0);
+            let (from, to) = (original.0.join(name), copied.0.join(name));
+            let _ = fs::remove_file(&to);
+            match hard {
+                true => fs::hard_link(&from, &to).unwrap(),
+                false => link(&from, &to),
+            }
+            assert_link_is_refused(&copied.0, &original.0, name);
+        }
+    }
+
+    // The command of the documentation copies the contents, even from links.
+    let linked = copy(&original.0);
+    fs::remove_dir_all(linked.0.join("wal")).unwrap();
+    link(&original.0.join("wal"), &linked.0.join("wal"));
+    fs::remove_file(linked.0.join("data")).unwrap();
+    fs::hard_link(original.0.join("data"), linked.0.join("data")).unwrap();
+    let copied = Folder::new();
+    let command = Command::new("cp")
+        .arg("-RpL")
+        .args([&linked.0, &copied.0])
+        .status();
+    assert!(command.unwrap().success());
+    let before = files(&original.0);
+    let (code, shown) = verify(&copied.0);
+    assert_eq!(code, 0, "{shown}");
+    assert!(files(&original.0) == before);
+}
+
 /// Files of two moments do not go together.
 #[test]
 fn an_older_control_file_or_log_is_refused() {

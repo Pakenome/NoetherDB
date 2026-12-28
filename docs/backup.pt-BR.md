@@ -9,19 +9,21 @@ Ainda não há um comando de backup. A cópia é feita com as ferramentas do sis
 1. **Pare o servidor** com Ctrl+C e espere o programa terminar. Não o ligue de novo antes de a cópia acabar: nada impede isso.
 2. **Copie a pasta inteira** para uma que ainda não exista, em outro disco se possível. O banco são os arquivos `control` e `data` e tudo que está em `wal`. Um sem os outros não serve. Os arquivos chamados `lock` não são necessários, mas não atrapalham.
 
-   No Linux e no macOS, o `-a` também mantém as permissões. Sem elas, a cópia não abre, porque a pasta e a `wal` precisam ser só suas (`chmod 700`):
+   No Linux e no macOS, o `-p` mantém as permissões, e o `-L` copia o conteúdo de um link, e não o link. Sem as permissões, a cópia não abre, porque a pasta e a `wal` precisam ser só suas (`chmod 700`):
 
    ```sh
-   cp -a my-data my-copy
+   cp -RpL my-data my-copy
    ```
 
-   No Windows, no PowerShell. Lá ninguém confere quem pode ler a pasta, então escolha um lugar que só você possa ler:
+   No Windows, no PowerShell. Ele também copia o conteúdo se `wal` for uma junction. Lá ninguém confere quem pode ler a pasta, então escolha um lugar que só você possa ler:
 
    ```powershell
    Copy-Item -Recurse my-data my-copy
    ```
 
 3. **Confira a cópia**, como explicado abaixo.
+
+**Uma cópia não pode ter links.** Se `wal` for um link, por exemplo para outro disco, copie o que está nela, como fazem os comandos acima. Também não use hard links, como fazem o `cp -al` e o `rsync --link-dest`: a cópia seria os mesmos arquivos do original.
 
 **Depois de uma queda,** uma cópia também serve, se tiver tudo e for feita antes de qualquer programa abrir o banco de novo. Isso inclui os comandos, como `list-users`. A cópia se recupera ao ser aberta.
 
@@ -36,6 +38,8 @@ cargo run --release -p noether-server -- verify --dir my-copy
 Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um tem, e quantos usuários e mudanças existem. Nunca mostra chaves nem valores, e nunca cria um banco.
 
 - **Ele muda os arquivos.** Abrir um banco recupera o log, se preciso, e fechá-lo grava o resultado. O conteúdo continua o mesmo, exceto por um fim de log incompleto, que é cortado.
+- **Ele recusa links,** simbólicos ou hard links, e junctions, porque mudaria o original por meio deles. A pasta indicada pode ser um link. **No Windows ele não vê hard links,** então nunca confira uma cópia que os tenha.
+- **Só confira pastas de uma origem em que você confia.** Quem pode escrever em uma ainda consegue trocar um arquivo entre essa checagem e a abertura.
 - **Código de saída:** 0 se nenhum dano foi encontrado, 2 se o fim do log estava incompleto e foi cortado, e 1 para qualquer outra coisa, como dano, uma pasta sem banco, um banco em uso ou de uma versão mais nova.
 - **Um fim incompleto** é normal depois de uma queda: é uma escrita que nunca foi confirmada. Também pode ser dano na última confirmada. Na cópia de um banco que foi fechado, nunca é normal: faça outra cópia. Ele é cortado na primeira vez, então o próximo `verify` não o mostra.
 
