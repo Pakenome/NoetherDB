@@ -382,11 +382,11 @@ The two administration roles do not exist yet, as [listed above](#server-parts-s
 ### D17. Frozen disk format
 
 - **Decision:** the disk format is frozen: the names and contents of the data file, the `control` file and the log, and the records that the server stores for users, accesses and changes. It also covers the `lock` files. The network protocol and the interfaces of the libraries are not part of this, nor are choices that every version reads the same way: the size of the log segments, how much the data file grows at a time, which free page is used first, and when a checkpoint runs.
-- **Reason:** whoever stores data has to be able to open it with a later version.
+- **Reason:** whoever stores data has to be able to use it with a later version.
 
 Rules for changing it:
 
-1. **A new version opens the databases of this format,** with the same contents, whether they were closed or have to be recovered from the log.
+1. **A new version opens the databases of this format, or includes a tool that converts them.** Either way, the contents stay the same, whether the databases were closed or have to be recovered from the log, and an interrupted conversion loses no data. A version that needs the conversion refuses to open the database, changes no file, and says how to convert it. Today no version needs one, so there is no such tool yet.
 2. **What an older version cannot ignore gets a new version number.** It can ignore something only if it still reads and writes everything else correctly, and the new version can handle what it leaves behind.
    - **In the storage,** the version of the `control` file goes up. The older version then refuses to open the database, with `UnsupportedVersion`, and changes no file. Pages and entries of the catalog have no version of their own, so this is the only way to protect them. If the log changes, the version of the batch or of the record, whichever changed, goes up too (D8).
    - **In a database that already exists,** both copies in the `control` file get the new version before anything else is written in the new format. The order is: write the current copy again with the same bytes, write the new version to the other copy, and then over the current one, with an `fsync` after each write. The current copy can be the only good one, so a crash must never find both damaged. This is a rule for the future: no code does it today, and no test has covered a crash in the middle. In a new database, the `control` file is still the last one written.
@@ -400,7 +400,7 @@ The tests open a copy of each example and compare its contents. A separate reade
 
 Limits:
 
-- **No way back:** once a version with a newer format changes the `control` file, the older one does not open the database any more. Going back needs a copy from before.
+- **No way back:** once a version with a newer format changes the `control` file, or a conversion does, the older one does not open the database any more. Going back needs a copy from before.
 - **Records of the server:** the storage opens before the server reads them, so its files can change, as in any opening, before the refusal. The users, accesses and changes stay the same. Only who reads a record refuses it: `--no-login` ignores users and accesses, the local commands do not refuse a user because of the version of the stored password, and a program that uses the storage directly reads neither. If only that version is newer, `set-password` replaces the password with one in its own format.
 - **Older development versions:** the ones from before the check of later versions refuse a newer `control` file, but can take a newer batch in the middle of the log for an interrupted write, and cut it. This is why rule 2 does not depend on the version of the log alone. Versions from before permissions or quotas ignore them (D2, D13).
 - **Older databases:** the ones from before the current markers of the files, `NTRCTL` and `NTRWAL`, do not open. The ones with these markers but from before the examples use the same version numbers, but no example covers them.

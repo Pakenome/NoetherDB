@@ -13,7 +13,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
 > **Status: under development, do not use in production.**
-> The storage works as a Rust library, and there is a first server with login, that only accepts connections from the same computer. Each user has permissions per namespace. There is no TLS yet. The disk format is frozen: a new version must open the databases written in it ([rules and limits](docs/design.md#d17-frozen-disk-format)).
+> The storage works as a Rust library, and there is a first server with login, that only accepts connections from the same computer. Each user has permissions per namespace. There is no TLS yet. The disk format is frozen: a future version may require converting the databases written in it. That version will include the tool, which does not exist yet, and no data will be lost ([rules and limits](docs/design.md#d17-frozen-disk-format)).
 
 ## What works today
 

@@ -13,7 +13,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Cada usuário tem permissões por namespace. Ainda não há TLS. O formato em disco está congelado: uma versão nova tem de abrir os bancos gravados nele ([regras e limites](docs/design.pt-BR.md#d17-formato-em-disco-congelado)).
+> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Cada usuário tem permissões por namespace. Ainda não há TLS. O formato em disco está congelado: uma versão futura pode exigir a conversão dos bancos gravados nele. Essa versão vai incluir a ferramenta, que ainda não existe, e nenhum dado será perdido ([regras e limites](docs/design.pt-BR.md#d17-formato-em-disco-congelado)).
 
 ## O que já funciona
 

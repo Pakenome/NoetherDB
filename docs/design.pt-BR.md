@@ -382,11 +382,11 @@ Os dois papéis de administração ainda não existem, como [listado acima](#par
 ### D17. Formato em disco congelado
 
 - **Decisão:** o formato em disco está congelado: os nomes e o conteúdo do arquivo de dados, do arquivo `control` e do log, e os registros que o servidor guarda de usuários, acessos e mudanças. Também vale para os arquivos `lock`. O protocolo de rede e as interfaces das bibliotecas não fazem parte disso, nem as escolhas que toda versão lê do mesmo jeito: o tamanho dos segmentos do log, quanto o arquivo de dados cresce por vez, qual página livre é usada primeiro e quando um checkpoint acontece.
-- **Motivo:** quem guarda dados precisa conseguir abri-los com uma versão posterior.
+- **Motivo:** quem guarda dados precisa conseguir usá-los com uma versão posterior.
 
 Regras para mudá-lo:
 
-1. **Uma versão nova abre os bancos deste formato,** com o mesmo conteúdo, tenham sido fechados ou precisem ser recuperados pelo log.
+1. **Uma versão nova abre os bancos deste formato, ou inclui uma ferramenta que os converte.** Nos dois casos, o conteúdo continua o mesmo, tenham os bancos sido fechados ou precisem ser recuperados pelo log, e uma conversão interrompida não perde dados. Uma versão que precisa da conversão se recusa a abrir o banco, não muda nenhum arquivo e diz como convertê-lo. Hoje nenhuma versão precisa disso, então essa ferramenta ainda não existe.
 2. **O que uma versão antiga não pode ignorar ganha um número de versão novo.** Ela só pode ignorar algo se continua lendo e gravando todo o resto corretamente, e se a versão nova sabe lidar com o que ela deixa para trás.
    - **No storage,** a versão do arquivo `control` aumenta. A versão antiga então se recusa a abrir o banco, com `UnsupportedVersion`, e não muda nenhum arquivo. Páginas e entradas do catálogo não têm versão própria, então esse é o único jeito de protegê-las. Se o log mudar, a versão do lote ou a do registro, a que mudou, também aumenta (D8).
    - **Em um banco que já existe,** as duas cópias no arquivo `control` recebem a versão nova antes de qualquer outra coisa ser gravada no formato novo. A ordem é: gravar de novo a cópia atual com os mesmos bytes, gravar a versão nova na outra cópia, e depois por cima da atual, com um `fsync` depois de cada escrita. A cópia atual pode ser a única boa, então uma queda nunca pode encontrar as duas danificadas. Esta é uma regra para o futuro: nenhum código faz isso hoje, e nenhum teste cobriu uma queda no meio. Em um banco novo, o arquivo `control` continua sendo o último a ser gravado.
@@ -400,7 +400,7 @@ Os testes abrem uma cópia de cada exemplo e comparam o conteúdo. Um leitor sep
 
 Limites:
 
-- **Sem volta:** depois que uma versão com formato mais novo muda o arquivo `control`, a antiga não abre mais o banco. Para voltar, é preciso uma cópia de antes.
+- **Sem volta:** depois que uma versão com formato mais novo, ou uma conversão, muda o arquivo `control`, a antiga não abre mais o banco. Para voltar, é preciso uma cópia de antes.
 - **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não recusam um usuário por causa da versão da senha guardada, e um programa que usa o storage direto não lê nenhum dos dois. Se só essa versão for mais nova, o `set-password` substitui a senha por uma no próprio formato.
 - **Versões antigas de desenvolvimento:** as de antes da checagem de versões posteriores recusam um arquivo `control` mais novo, mas podem confundir um lote mais novo no meio do log com uma escrita interrompida, e cortá-lo. Por isso, a regra 2 não depende só da versão do log. Versões de antes das permissões ou das cotas as ignoram (D2, D13).
 - **Bancos antigos:** os de antes das marcas atuais dos arquivos, `NTRCTL` e `NTRWAL`, não abrem. Os que têm essas marcas, mas são de antes dos exemplos, usam os mesmos números de versão, mas nenhum exemplo os cobre.

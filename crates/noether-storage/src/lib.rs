@@ -3,8 +3,10 @@
 //!
 //! [`Db::open`] opens or creates the database, and a [`Namespace`] reads, writes and
 //! scans its keys in order. It has no users or permissions: whoever has the [`Db`] can
-//! do everything. The disk format is frozen: a new version must open the databases
-//! written in it. The project is still under development, so do not use it in production.
+//! do everything. The disk format is frozen: a future version may require converting
+//! the databases written in it. That version will include the tool, which does not exist
+//! yet, and no data will be lost. The project is still under development, so do not use it
+//! in production.
 //!
 //! ```no_run
 //! use noether_storage::{Db, Options, Result};
