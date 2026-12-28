@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noether_protocol::{LEN, MAX_FRAME, MAX_KEY, MAX_VALUE, Request, Response, frame_len};
@@ -13,7 +14,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex, split};
 use tokio::task::{JoinHandle, yield_now};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::client::log_in;
 use crate::{Client, Error, ErrorCode, Options, Password, Scan};
@@ -618,4 +619,320 @@ async fn debug_does_not_show_contents() {
         }
     }
     assert!(found.iter().eq(known.iter()), "{found:?}");
+}
+
+struct Mixed(u64);
+
+impl Mixed {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % limit
+    }
+}
+
+/// What the false server saw, by key. Each key is used once.
+#[derive(Default)]
+struct Seen {
+    arrived: BTreeSet<Vec<u8>>,
+    answered: BTreeSet<Vec<u8>>,
+}
+
+fn answer_to<'a>(kind: u64, key: &'a [u8]) -> Response<'a> {
+    match kind {
+        0 => Response::Value(key),
+        1 => Response::Done,
+        _ => Response::Items {
+            items: vec![(key, key)],
+            more: false,
+        },
+    }
+}
+
+/// Answers in any order, late, or never. It can stop at any moment, even in the middle of
+/// an answer.
+async fn answer_at_random(
+    mut server: Server,
+    seen: Arc<Mutex<Seen>>,
+    seed: u64,
+    unit: Duration,
+    ends_after: u64,
+) {
+    let mut rng = Mixed(seed);
+    let mut owed: Vec<(Instant, u64, u64, Vec<u8>)> = Vec::new();
+    let mut answers = 0;
+    let (mut input, mut output) = split(server_stream(&mut server));
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let reading = async {
+        loop {
+            let mut field = [0; LEN];
+            if input.read_exact(&mut field).await.is_err() {
+                return;
+            }
+            let mut frame = vec![0; frame_len(field, MAX_FRAME).unwrap()];
+            if input.read_exact(&mut frame).await.is_err() {
+                return;
+            }
+            let (id, request) = Request::decode(&frame).unwrap();
+            let (kind, key) = match request {
+                Request::Get { key, .. } => (0, key),
+                Request::Put { key, value, .. } => {
+                    assert_eq!(key, value);
+                    (1, key)
+                }
+                Request::Scan {
+                    start: Bound::Included(key),
+                    ..
+                } => (2, key),
+                _ => panic!("{request:?}"),
+            };
+            assert!(seen.lock().unwrap().arrived.insert(key.to_vec()), "twice");
+            tell.send((id, kind, key.to_vec())).unwrap();
+        }
+    };
+    let writing = async {
+        loop {
+            let next = owed.iter().map(|owed| owed.0).min();
+            let at = next.unwrap_or_else(|| Instant::now() + FOREVER);
+            tokio::select! {
+                request = told.recv() => {
+                    let Some((id, kind, key)) = request else { return };
+                    // The deadline of the client is 4 of these.
+                    let late = [0, 0, 1, 2, 4, 4, 4, 5][rng.below(8) as usize];
+                    owed.push((Instant::now() + unit * late, id, kind, key));
+                }
+                () = sleep_until(at) => {
+                    let now = Instant::now().max(at);
+                    let ready = owed.iter().filter(|owed| owed.0 <= now).count();
+                    let nth = rng.below(ready as u64) as usize;
+                    let mut ready = (0..owed.len()).filter(|n| owed[*n].0 <= now);
+                    let which = ready.nth(nth).unwrap();
+                    let (_, id, kind, key) = owed.swap_remove(which);
+                    let bytes = whole(id, answer_to(kind, &key));
+                    answers += 1;
+                    if answers > ends_after {
+                        let part = rng.below(bytes.len() as u64) as usize;
+                        let _ = output.write_all(&bytes[..part]).await;
+                        return;
+                    }
+                    seen.lock().unwrap().answered.insert(key);
+                    if output.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = reading => {}
+        () = writing => {}
+    }
+}
+
+fn server_stream(server: &mut Server) -> &mut DuplexStream {
+    &mut server.0
+}
+
+/// Many requests at once, with answers at the exact end of their deadlines, dropped
+/// futures, and connections that die. What each one is told has to be true.
+async fn everyone_is_told_the_truth(seed: u64, unit: Duration) -> [usize; 5] {
+    let mut rng = Mixed(seed);
+    let room = [16, 200, MAX_FRAME][rng.below(3) as usize];
+    let (first, server) = start(room);
+    let client = first.with_timeout(unit * 4);
+    drop(first);
+    let seen = Arc::<Mutex<Seen>>::default();
+    let ends_after = [u64::MAX, 100, 20][rng.below(3) as usize];
+    let false_server =
+        answer_at_random(server, seen.clone(), rng.below(u64::MAX), unit, ends_after);
+    let server = tokio::spawn(false_server);
+    let mut tasks = Vec::new();
+    for n in 0..120_u32 {
+        let (client, kind) = (client.clone(), rng.below(3));
+        let (wait, dropped) = (unit * rng.below(10) as u32, rng.below(5) == 0);
+        let after = unit * rng.below(5) as u32;
+        tasks.push(tokio::spawn(async move {
+            sleep(wait).await;
+            // Not all of the same size.
+            let key = [&n.to_be_bytes()[..], &vec![7; n as usize % 90]].concat();
+            let request = async {
+                match kind {
+                    0 => client.get(b"app", &key).await.map(|found| {
+                        assert_eq!(found.as_deref(), Some(&key[..]), "of another request");
+                    }),
+                    1 => client.put(b"app", &key, &key).await,
+                    _ => {
+                        let scan = client.scan(b"app", Bound::Included(&key), ALL, 3).await;
+                        scan.map(|scan| {
+                            assert!(scan.items == [(key.clone(), key.clone())], "another scan");
+                        })
+                    }
+                }
+            };
+            let result = match dropped {
+                true => timeout(after, request).await.ok(),
+                false => Some(timeout(FOREVER, request).await.expect("never ends")),
+            };
+            (kind, key.clone(), result)
+        }));
+    }
+    let mut counts = [0; 5];
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.unwrap());
+    }
+    // Whatever was on its way arrives, so that the server saw all it is going to see.
+    drop(client);
+    server.await.unwrap();
+    let seen = seen.lock().unwrap();
+    for (kind, key, result) in results {
+        let (arrived, answered) = (seen.arrived.contains(&key), seen.answered.contains(&key));
+        match result {
+            None => counts[0] += 1,
+            Some(Ok(())) => {
+                counts[1] += 1;
+                assert!(answered, "nobody answered");
+            }
+            Some(Err(Error::UnknownOutcome(_))) => {
+                counts[2] += 1;
+                assert_eq!(kind, 1);
+            }
+            Some(Err(error)) => {
+                counts[3] += 1;
+                counts[4] += usize::from(error == Error::Timeout);
+                assert!(kind != 1 || !arrived, "it was sent: {error:?}");
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+fn everyone_is_told_the_truth_at_the_exact_deadline() {
+    let mut all = [0; 5];
+    for seed in 0..300 {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        let runtime = builder.enable_all().start_paused(true).build().unwrap();
+        let counts = runtime.block_on(everyone_is_told_the_truth(seed, SECOND));
+        (0..5).for_each(|n| all[n] += counts[n]);
+    }
+    println!("dropped, done, in doubt, failed, too late: {all:?}");
+    assert!(all.iter().all(|count| *count > 100), "{all:?}");
+}
+
+/// The same with real threads and real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn everyone_is_told_the_truth_with_threads() {
+    let mut all = [0; 5];
+    for seed in 0..300 {
+        let unit = Duration::from_millis(1 + seed % 3);
+        let counts = everyone_is_told_the_truth(seed, unit).await;
+        (0..5).for_each(|n| all[n] += counts[n]);
+    }
+    println!("dropped, done, in doubt, failed, too late: {all:?}");
+    assert!(all[1] > 0, "{all:?}");
+}
+
+/// The answer arrives at the same moment as the deadline ends. Either is right, but a write
+/// is never told as not made.
+#[tokio::test(start_paused = true)]
+async fn an_answer_at_the_exact_deadline() {
+    let mut done = 0;
+    for early in [true, false] {
+        let (client, mut server) = start(MAX_FRAME);
+        let client = client.with_timeout(5 * SECOND);
+        let begin = Instant::now();
+        if early {
+            // Its timer exists before the one of the client.
+            let write = async { client.put(b"app", b"key", b"value").await };
+            let answer = async {
+                let at = begin + 5 * SECOND;
+                let timer = sleep_until(at);
+                let (id, _) = server.next_key().await;
+                timer.await;
+                server.send(id, Response::Done).await;
+            };
+            let ((), result) = tokio::join!(answer, write);
+            assert!(
+                result == Ok(()) || result == unknown(Error::Timeout),
+                "{result:?}"
+            );
+            done += u32::from(result.is_ok());
+        } else {
+            let write = put(&client, b"key");
+            let (id, _) = server.next_key().await;
+            sleep_until(begin + 5 * SECOND).await;
+            server.send(id, Response::Done).await;
+            let result = write.await.unwrap();
+            assert!(
+                result == Ok(()) || result == unknown(Error::Timeout),
+                "{result:?}"
+            );
+            done += u32::from(result.is_ok());
+        }
+        // The connection is still right.
+        let next = get(&client, b"next");
+        let (id, key) = server.next_key().await;
+        assert_eq!(key, b"next");
+        server.send(id, Response::Value(b"1")).await;
+        assert_eq!(next.await.unwrap(), Ok(Some(b"1".to_vec())));
+    }
+    println!("{done} done");
+    // The deadline is over before anything starts, or never ends.
+    let (client, mut server) = start(MAX_FRAME);
+    let result = client
+        .with_timeout(Duration::ZERO)
+        .put(b"app", b"a", b"")
+        .await;
+    assert!(result == Err(Error::Timeout) || result == unknown(Error::Timeout));
+    let write = put(&client.with_timeout(Duration::MAX), b"b");
+    loop {
+        let (id, key) = server.next_key().await;
+        server.send(id, Response::Done).await;
+        if key == b"b" {
+            break;
+        }
+    }
+    assert_eq!(write.await.unwrap(), Ok(()));
+}
+
+/// The connection ends in every point of a large answer to a scan.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_dies_in_the_middle_of_a_scan() {
+    let (keys, value) = (["a", "b", "c"], [7; 300]);
+    let items: Vec<_> = keys
+        .iter()
+        .map(|key| (key.as_bytes(), &value[..]))
+        .collect();
+    let bytes = whole(1, Response::Items { items, more: true });
+    for len in 0..=bytes.len() {
+        let (client, mut server) = start(MAX_FRAME);
+        let other = client.clone();
+        let scan = tokio::spawn(async move { other.scan(b"app", ALL, ALL, 3).await });
+        server.next().await;
+        let write = put(&client, b"k");
+        server.next().await;
+        server.raw(&bytes[..len]).await;
+        drop(server);
+        let result = scan.await.unwrap();
+        match len == bytes.len() {
+            true => assert!(result.is_ok_and(|scan| scan.items.len() == 3 && scan.more)),
+            false => assert_eq!(result.unwrap_err(), Error::Disconnected),
+        }
+        assert_eq!(write.await.unwrap(), unknown(Error::Disconnected));
+    }
+}
+
+/// Something that takes connections, but never answers, does not hold a login forever.
+#[tokio::test]
+async fn a_login_without_an_answer_ends_with_its_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let password = Password::new("secret".into());
+    let options = Options::default().with_timeout(Duration::from_millis(300));
+    let login = Client::connect_with_password_without_tls(address, "ana", password, options);
+    let result = timeout(Duration::from_secs(60), login).await.unwrap();
+    assert_eq!(result.unwrap_err(), Error::Timeout);
 }

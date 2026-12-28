@@ -235,3 +235,86 @@ async fn an_ipv4_address_can_be_written_as_ipv6() {
     assert_eq!(client.unwrap().get(b"app", b"a").await, Ok(None));
     server.stop().await;
 }
+
+/// Passes bytes on, until so many of them went in each direction.
+async fn passes_until(to: SocketAddr, limits: [u64; 2]) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, copy};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (near, _) = listener.accept().await.unwrap();
+        let far = tokio::net::TcpStream::connect(to).await.unwrap();
+        let ((from_client, mut to_client), (from_server, mut to_server)) =
+            (near.into_split(), far.into_split());
+        let (mut up, mut down) = (from_client.take(limits[0]), from_server.take(limits[1]));
+        // Both sides are lost as soon as one of them ends.
+        tokio::select! {
+            _ = copy(&mut up, &mut to_server) => {}
+            _ = copy(&mut down, &mut to_client) => {}
+        }
+    });
+    address
+}
+
+/// The connection dies at any byte, with the real server. A write that was confirmed is
+/// there, and one that is told as not made never appears.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_lost_connection_leaves_is_what_was_told() {
+    const WRITES: u32 = 60;
+    let server = start(Settings::default(), false).await;
+    let (mut done, mut in_doubt, mut not_made) = (0, 0, 0);
+    let mut told = Vec::new();
+    for round in 0..60_u32 {
+        // A write takes about 1 KiB in one direction, and 14 bytes in the other.
+        let limits = match round % 2 {
+            0 => [u64::from(round * 997), u64::MAX],
+            _ => [u64::MAX, u64::from(round * 13)],
+        };
+        let address = passes_until(server.address, limits).await;
+        let options = Options::default().with_timeout(Duration::from_secs(60));
+        // On a slow computer, the first limits can end before it is connected.
+        let client = match Client::connect(address, options).await {
+            Ok(client) => client,
+            Err(Error::Io(_)) => continue,
+            Err(error) => panic!("{error:?}"),
+        };
+        let mut tasks = JoinSet::new();
+        for n in 0..WRITES {
+            let client = client.clone();
+            tasks.spawn(async move {
+                let key = [round.to_be_bytes(), n.to_be_bytes()].concat();
+                let result = client.put(b"app", &key, &[7; 1000]).await;
+                (key, result)
+            });
+        }
+        while let Some(ended) = tasks.join_next().await {
+            told.push(ended.unwrap());
+        }
+    }
+    // What was still on its way to the storage ends before the server does.
+    let Running {
+        stop,
+        task,
+        _folder,
+        ..
+    } = server;
+    drop(stop);
+    let db = task.await.unwrap();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for (key, result) in told {
+        let is_there = app.get(&key).unwrap().is_some();
+        match result {
+            Ok(()) => {
+                done += 1;
+                assert!(is_there, "lost");
+            }
+            Err(Error::UnknownOutcome(_)) => in_doubt += 1,
+            Err(error) => {
+                not_made += 1;
+                assert!(!is_there, "it was made: {error:?}");
+            }
+        }
+    }
+    println!("{done} done, {in_doubt} in doubt, {not_made} not made");
+    assert!(done > 100 && in_doubt > 20 && not_made > 100);
+}
