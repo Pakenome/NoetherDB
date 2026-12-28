@@ -1,4 +1,5 @@
-//! Messages between client and server, as bytes. Nothing here does I/O.
+//! Messages between the clients and the server of NoetherDB, as bytes. Nothing here does
+//! I/O.
 //!
 //! Every frame has this header, with integers in little-endian order:
 //!
@@ -27,8 +28,6 @@
 use std::fmt;
 use std::ops::Bound;
 
-use noether_storage::{MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE};
-
 /// Version of the protocol.
 pub const VERSION: u8 = 1;
 /// Largest frame accepted before the login, with its length field.
@@ -37,6 +36,14 @@ pub const MAX_FRAME_BEFORE_LOGIN: usize = 4 << 10;
 pub const MAX_FRAME: usize = 128 << 10;
 /// Bytes of the length field.
 pub const LEN: usize = 4;
+/// Largest namespace name, in bytes. It cannot be empty.
+pub const MAX_NAME: usize = 255;
+/// Largest key, in bytes. It cannot be empty.
+pub const MAX_KEY: usize = 512;
+/// Largest value, in bytes.
+pub const MAX_VALUE: usize = 64 << 10;
+/// Largest number of items that a scan can ask for.
+pub const MAX_SCAN: usize = 1000;
 /// Largest user name, in bytes. It cannot be empty.
 pub const MAX_USER: usize = 64;
 /// Largest password, in bytes. It cannot be empty.
@@ -44,9 +51,6 @@ pub const MAX_PASSWORD: usize = 1024;
 /// Keys and values that fit in the answer to a scan, in bytes, however many items
 /// they are split into. It is more than the largest key and value together.
 pub const MAX_SCAN_BYTES: usize = MAX_FRAME - LEN - HEADER - 3 - MAX_SCAN * (2 + 4);
-
-/// Largest answer with one value, as a whole frame.
-pub(crate) const MAX_VALUE_ANSWER: usize = LEN + HEADER + 4 + MAX_VALUE;
 
 /// Version, kind and identifier.
 const HEADER: usize = 1 + 1 + 8;
@@ -281,7 +285,8 @@ impl<'a> Request<'a> {
         Ok(request)
     }
 
-    pub(crate) fn check(&self) -> Result<(), ErrorCode> {
+    /// Checks the limits, as [`Request::encode`] and [`Request::decode`] do.
+    pub fn check(&self) -> Result<(), ErrorCode> {
         let within = |bytes: &[u8], max, code| match bytes.len() {
             len if len == 0 || len > max => Err(code),
             _ => Ok(()),

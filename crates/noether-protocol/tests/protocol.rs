@@ -2,11 +2,10 @@
 
 use std::ops::Bound;
 
-use noether_server::protocol::{
-    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_PASSWORD, MAX_SCAN_BYTES, MAX_USER,
-    Refused, Request, Response, VERSION, frame_len,
+use noether_protocol::{
+    ErrorCode, LEN, MAX_FRAME, MAX_FRAME_BEFORE_LOGIN, MAX_KEY, MAX_NAME, MAX_PASSWORD, MAX_SCAN,
+    MAX_SCAN_BYTES, MAX_USER, MAX_VALUE, Refused, Request, Response, VERSION, frame_len,
 };
-use noether_storage::{MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
