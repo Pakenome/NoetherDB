@@ -56,7 +56,9 @@ pub(crate) enum Entry {
     Name(PageId),
     /// Root of a removed tree.
     Removed(PageId),
-    Quota(PageId, Quota),
+    /// Quota of the namespace with that root. Its content is only checked when it is
+    /// used, since nobody may need it.
+    Quota(PageId),
     /// From a version that knows more than this one.
     Unknown,
 }
@@ -74,7 +76,7 @@ impl Entry {
         match prefix.len() {
             REMOVED if is_prefix && root_from(value)? == root => Ok(Entry::Removed(root)),
             REMOVED if is_prefix => Err(corrupt(CATALOG, "bad removed tree")),
-            QUOTA if is_prefix => Ok(Entry::Quota(root, Quota::decode(value)?)),
+            QUOTA if is_prefix => Ok(Entry::Quota(root)),
             _ => Ok(Entry::Unknown),
         }
     }
@@ -122,7 +124,8 @@ mod tests {
         }
         assert_eq!(decode(&removed_key(root), &value), Entry::Removed(root));
         let entry = decode(&quota_key(root), &quota.encode());
-        assert_eq!(entry, Entry::Quota(root, quota));
+        assert_eq!(entry, Entry::Quota(root));
+        assert_eq!(Quota::decode(&quota.encode()).unwrap(), quota);
         assert_eq!(quota_root(&quota_key(root)), Some(root));
         assert_eq!(quota_root(&removed_key(root)), None);
         // One byte apart from each of them.
@@ -136,7 +139,8 @@ mod tests {
         assert!(Entry::decode(&removed_key(root), &[1; 8]).is_err());
         assert!(Entry::decode(&removed_key(root), &quota.encode()).is_err());
         for len in [0, 8, 15, 17] {
-            assert!(Entry::decode(&quota_key(root), &vec![0; len]).is_err());
+            assert_eq!(decode(&quota_key(root), &vec![0; len]), Entry::Quota(root));
+            assert!(Quota::decode(&vec![0; len]).is_err());
         }
     }
 }
