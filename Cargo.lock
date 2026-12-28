@@ -222,6 +222,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noether-client"
+version = "0.0.0"
+dependencies = [
+ "noether-protocol",
+ "noether-server",
+ "noether-storage",
+ "proptest",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "noether-protocol"
 version = "0.0.0"
 dependencies = [
