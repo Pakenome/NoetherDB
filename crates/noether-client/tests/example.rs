@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::{fs, process};
 
+use noether_client::Client;
 use noether_protocol::{LEN, MAX_FRAME, frame_len};
 use noether_server::{Rights, Server, Settings, create_namespace, create_user, grant};
 use noether_storage::{Db, Options};
@@ -75,6 +76,19 @@ async fn loses_an_answer(to: SocketAddr, answers: usize) -> SocketAddr {
     address
 }
 
+/// Only its owner can read it, or the example refuses it.
+fn write_private(file: &Path, contents: &[u8]) {
+    fs::write(file, contents).unwrap();
+    #[cfg(unix)]
+    set_mode(file, 0o600);
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 async fn run(address: SocketAddr, user: &str, file: &Path) -> (Result<(), String>, String) {
     let args = [&address.to_string(), user, "app", file.to_str().unwrap()].map(String::from);
     let mut out = Vec::new();
@@ -114,7 +128,7 @@ async fn the_example_works() {
 
     let file = folder.0.join("password");
     for line_end in ["", "\n", "\r\n"] {
-        fs::write(&file, format!("{PASSWORD}{line_end}")).unwrap();
+        write_private(&file, format!("{PASSWORD}{line_end}").as_bytes());
         assert_eq!(run(address, "ana", &file).await, (Ok(()), EXPECTED.into()));
     }
 
@@ -129,8 +143,45 @@ async fn the_example_works() {
         assert_eq!(shown.matches(again).count(), 1, "{shown}");
     }
 
+    // Someone else can write keys that a terminal would obey.
+    let options = noether_client::Options::default();
+    let password = noether_client::Password::new(PASSWORD.into());
+    let client = Client::connect_with_password_without_tls(address, "ana", password, options);
+    let client = client.await.unwrap();
+    client
+        .put(b"app", b"example/\x1b[2J\n\xff", b"")
+        .await
+        .unwrap();
+    let (result, shown) = run(address, "ana", &file).await;
+    assert_eq!(result, Ok(()));
+    assert!(
+        shown.contains("page: example/\\x1b[2J\\n\\xff example/1\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains('\x1b'), "{shown}");
+
+    // Nobody else can have permission to read the password.
+    #[cfg(unix)]
+    for mode in [0o640, 0o604, 0o644] {
+        set_mode(&file, mode);
+        let (result, shown) = run(address, "ana", &file).await;
+        assert!(result.unwrap_err().contains("chmod 600") && shown.is_empty());
+    }
+    for (contents, expected) in [
+        (&b"horse \xff"[..], "not UTF-8"),
+        (&[b'h'; 1027], "too large"),
+        // The largest one gets to the server.
+        (&[b'h'; 1024], "refused"),
+    ] {
+        write_private(&file, contents);
+        let (result, shown) = run(address, "ana", &file).await;
+        let error = result.unwrap_err();
+        assert!(error.contains(expected) && shown.is_empty(), "{error}");
+        assert!(!error.contains("horse"), "{error}");
+    }
+
     // Errors never show a password, not even one given in place of the path.
-    fs::write(&file, "wrong horse battery").unwrap();
+    write_private(&file, b"wrong horse battery");
     for file in [&file, Path::new("wrong horse battery")] {
         let (result, shown) = run(address, "ana", file).await;
         let error = result.unwrap_err();

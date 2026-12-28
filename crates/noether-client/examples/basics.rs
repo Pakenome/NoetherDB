@@ -9,21 +9,24 @@
 //! ```
 //!
 //! It asks for the password in the terminal. To read it from a file, which only you should
-//! be able to read, put the path of the file at the end. The password itself is never an
+//! be able to read (`chmod 600`), put the path of the file at the end. The password itself is never an
 //! argument, because other programs can see those.
 
-use std::io::{self, Write};
+use std::env;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::ops::Bound;
 use std::process::ExitCode;
-use std::{env, fs};
 
-use noether_client::{Client, Error, Options, Password};
+use noether_client::{Client, Error, MAX_PASSWORD, Options, Password};
 use zeroize::Zeroizing;
 
 type Failure = Box<dyn std::error::Error>;
 
 const USAGE: &str = "needs ADDRESS USER NAMESPACE [PASSWORD_FILE]";
+/// The largest password, and the end of its line.
+const LARGEST_FILE: usize = MAX_PASSWORD + 2;
 
 /// What is needed to connect, also again.
 struct Login {
@@ -85,7 +88,9 @@ pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Re
     writeln!(out, "wrote 5 keys")?;
 
     match client.get(namespace, b"example/1").await? {
-        Some(value) => writeln!(out, "read {}", String::from_utf8_lossy(&value))?,
+        // Escaped, because someone else could have written it, and a terminal obeys some
+        // of the bytes that it shows.
+        Some(value) => writeln!(out, "read {}", value.escape_ascii())?,
         None => writeln!(out, "someone else removed it")?,
     }
 
@@ -99,8 +104,9 @@ pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Re
             None => Bound::Included(&b"example/"[..]),
         };
         let page = client.scan(namespace, start, end, 2).await?;
-        let keys: Vec<_> = page.items.iter().map(|item| &item.0[..]).collect();
-        writeln!(out, "page: {}", String::from_utf8_lossy(&keys.join(&b' ')))?;
+        let keys = page.items.iter().map(|item| item.0.escape_ascii());
+        let keys: Vec<_> = keys.map(|key| key.to_string()).collect();
+        writeln!(out, "page: {}", keys.join(" "))?;
         last = page.items.last().map(|item| item.0.clone());
         if !page.more || last.is_none() {
             break;
@@ -119,9 +125,14 @@ pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Re
 ///
 /// If the answer does not come, the write may have been made, or not, or may still be made.
 /// The client never repeats it, because only the application knows whether that is right.
-/// Here it is: nobody else writes these keys, and making the same change twice is the same
-/// as making it once. Something like adding one to a number would need another way, such as
-/// a key of its own for each operation, that can be read later.
+/// Making the same change twice is the same as making it once, but **only if the key does
+/// not change again while the first one can still arrive**. If it does, the late one undoes
+/// the newer change, even a confirmed one, and the client does not know when that ends.
+///
+/// This example does change them again: it writes keys and then removes them. So after a
+/// write in doubt, a key can come back even though its removal was confirmed. Here that does
+/// little harm, because these keys mean nothing, and another run removes them. A program
+/// that cannot accept this should use a new key for each change, and never reuse it.
 async fn change(
     client: &mut Client,
     login: &Login,
@@ -155,12 +166,47 @@ async fn change_once(
     }
 }
 
-/// The password is the only line of the file. The errors never show what is in it, nor the
-/// path, in case it is a password by mistake.
+/// The password is the only line of the file, which nobody else can have permission to read.
+/// The errors never show what is in it, nor the path, in case it is a password by mistake.
 fn password_from_file(path: &str) -> Result<Zeroizing<String>, Failure> {
-    let text = fs::read_to_string(path).map(Zeroizing::new);
-    let text = text.map_err(|e| format!("could not read the password file: {}", e.kind()))?;
-    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let failed = |e: io::Error| format!("could not read the password file: {}", e.kind());
+    let mut file = File::open(path).map_err(failed)?;
+    check_private(&file)?;
+    // Wiped at the end, whatever is in it. It never grows, which would leave copies behind.
+    let mut bytes = Zeroizing::new([0; LARGEST_FILE + 1]);
+    let mut len = 0;
+    while len < bytes.len() {
+        match file.read(&mut bytes[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(failed(e).into()),
+        }
+    }
+    if len > LARGEST_FILE {
+        return Err("the password file is too large".into());
+    }
+    let text = str::from_utf8(&bytes[..len]).map_err(|_| "the password file is not UTF-8 text")?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
     let line = line.strip_suffix('\r').unwrap_or(line);
     Ok(Zeroizing::new(line.to_owned()))
+}
+
+/// It looks at the open file, so it cannot be swapped for another one after this.
+#[cfg(unix)]
+fn check_private(file: &File) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = file.metadata();
+    let metadata =
+        metadata.map_err(|e| format!("could not check the password file: {}", e.kind()))?;
+    if metadata.permissions().mode() & 0o044 == 0 {
+        return Ok(());
+    }
+    Err("other users can read the password file; run chmod 600 on it".into())
+}
+
+/// There is no such check on Windows.
+#[cfg(not(unix))]
+fn check_private(_: &File) -> Result<(), Failure> {
+    Ok(())
 }
