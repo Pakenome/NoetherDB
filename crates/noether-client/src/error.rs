@@ -30,6 +30,10 @@ pub enum Error {
     /// was asked. The connection is closed.
     Protocol,
     /// The write may or may not have been made, or may still be made. The reason is inside.
+    ///
+    /// A late write undoes a newer change of the same key, even a confirmed one, without any
+    /// warning. There is no known limit for how long it takes, even with the connection
+    /// closed. So repeating the same write is safe only if the key does not change again.
     UnknownOutcome(Box<Error>),
 }
 

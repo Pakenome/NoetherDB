@@ -127,7 +127,10 @@ Não há lock global da árvore. Restam três pontos compartilhados: a tabela do
 - **Decisão:** o cliente recebe "ok" somente depois que o registro está durável. As escritas que chegam durante um `fsync` entram juntas no próximo lote. Há um só lote em gravação por vez, sem espera artificial para enchê-lo.
 - **Motivo:** divide o custo do `fsync` entre clientes sem somar atraso quando a carga é baixa.
 - **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações e exige reinício. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
-- **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. Repetir um `put` ou `delete` idêntico é seguro se não houver outro cliente escrevendo na mesma chave.
+- **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. O mesmo vale para um cliente que desiste de esperar.
+  - **Ela ainda pode ser feita mais tarde,** a não ser que o banco tenha parado, e desfazer uma mudança mais nova da mesma chave, mesmo confirmada, sem nenhum aviso. Basta o servidor estar ocupado, sem nada errado na rede. Não há um limite conhecido para essa demora.
+  - **Não há ordem entre conexões.** Fechar uma não cancela o que o servidor já aceitou dela, e uma escrita feita em outra pode passar na frente. Ler a chave antes não resolve, porque a escrita atrasada ainda pode ser feita depois da leitura.
+  - Repetir um `put` ou `delete` idêntico só é seguro se a chave não mudar de novo, nem pelo mesmo cliente.
 
 ### D8. Recuperação que não esconde corrupção
 
@@ -245,7 +248,7 @@ Obrigatório antes de aceitar conexões de fora:
 A biblioteca cliente, `noether-client`, segue estas regras:
 
 - **Uma conexão para muitas tarefas.** Ela nunca tem mais de 32 requisições sem resposta. As outras esperam a vez, e isso conta no prazo que toda requisição tem.
-- **Escritas em dúvida têm um erro próprio,** `UnknownOutcome`: quando o prazo acaba ou a conexão se perde depois que a escrita começou a ser enviada, quando o servidor responde com um erro interno, ou com um código que o cliente não conhece. Qualquer outro erro quer dizer que a escrita não teve efeito. O cliente nunca repete uma requisição nem reconecta sozinho.
+- **Escritas em dúvida têm um erro próprio,** `UnknownOutcome`: quando o prazo acaba ou a conexão se perde depois que a escrita começou a ser enviada, quando o servidor responde com um erro interno, ou com um código que o cliente não conhece. Qualquer outro erro quer dizer que a escrita não teve efeito. O cliente nunca repete uma requisição nem reconecta sozinho, e o D7 diz quando é seguro o programa repetir uma.
   - O servidor fecha conexões ociosas, então uma escrita enviada nesse momento também fica em dúvida.
   - Um erro que fecha a conexão deixa em dúvida toda escrita sem resposta.
 - **Desistir:** uma requisição cujo prazo acaba, ou que o programa abandona, não é enviada se ainda não tinha começado a ser. Se tinha, o frame vai inteiro, e ela ocupa a vaga e o identificador até a resposta chegar. Se o servidor nunca responder, as vagas podem acabar, e o programa precisa conectar de novo.

@@ -23,8 +23,17 @@
 //!
 //! When the answer to a write does not come, nobody can tell whether it was made. The
 //! error is then [`Error::UnknownOutcome`], and nothing is ever sent again on its own.
-//! Repeating the same `put` or `delete` is safe if nobody else is writing to that key. Any
-//! other error of a write means that it had no effect.
+//! Any other error of a write means that it had no effect.
+//!
+//! The write can also still be made later, and undo a newer change of the same key, even a
+//! confirmed one, without any warning. A busy server is enough for that, with nothing wrong
+//! in the network, and there is no known limit for how long it takes. There is no order
+//! between connections: closing one does not cancel what the server already accepted from
+//! it. Reading the key first does not help, because the late write can still be made after
+//! the read.
+//!
+//! So repeating the same `put` or `delete` is safe only if the key does not change again,
+//! not even by this same program.
 //!
 //! The server closes a connection that is idle for some minutes, so this can also happen
 //! to the first write after a pause. A write whose future is dropped before it ends has an
