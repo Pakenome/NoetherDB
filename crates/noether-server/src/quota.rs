@@ -1,6 +1,8 @@
 //! Quotas of the namespaces for data (D2). The storage counts the pages and refuses what
 //! goes over the limit.
 
+use std::fmt;
+
 use noether_storage::{Db, Dir, Error, MAX_NAME, Quota};
 
 use crate::access::finish_removals;
@@ -25,7 +27,6 @@ pub fn set_quota<D: Dir>(db: &Db<D>, name: &[u8], pages: Option<u64>) -> Result<
 }
 
 /// A namespace for data.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct NamespaceInfo {
     /// Name of the namespace.
@@ -34,6 +35,15 @@ pub struct NamespaceInfo {
     /// error if the record of the quota is damaged, which [`set_quota`] fixes by taking
     /// the limit away and setting it again.
     pub quota: Result<Option<Quota>, Error>,
+}
+
+/// Without the name.
+impl fmt::Debug for NamespaceInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamespaceInfo")
+            .field("quota", &self.quota)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Every namespace for data with its quota, in byte order of the names.

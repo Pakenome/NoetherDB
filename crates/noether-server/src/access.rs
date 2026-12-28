@@ -122,7 +122,7 @@ impl fmt::Debug for Access {
 }
 
 /// What changed in a user or in the access of one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
     /// These rights in this namespace were given.
@@ -146,8 +146,29 @@ pub enum Action {
     NamespaceRemoved(Vec<u8>),
 }
 
+/// Shows only the size of the names, so that they do not end up in a log.
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, name) = match self {
+            Action::Grant(name, rights) => {
+                return write!(f, "Grant({}-byte name, {rights:?})", name.len());
+            }
+            Action::Revoke(name, rights) => {
+                return write!(f, "Revoke({}-byte name, {rights:?})", name.len());
+            }
+            Action::MakeAdministrator => return f.write_str("MakeAdministrator"),
+            Action::CreateUser => return f.write_str("CreateUser"),
+            Action::SetPassword => return f.write_str("SetPassword"),
+            Action::RemoveUser => return f.write_str("RemoveUser"),
+            Action::RemoveNamespace(name) => ("RemoveNamespace", name),
+            Action::NamespaceRemoved(name) => ("NamespaceRemoved", name),
+        };
+        write!(f, "{kind}({}-byte name)", name.len())
+    }
+}
+
 /// The record of one change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Change {
     /// When it was made, in whole seconds, by the clock of the system.
@@ -158,6 +179,16 @@ pub struct Change {
     pub user: String,
     /// What changed.
     pub action: Action,
+}
+
+/// Without the names of the users.
+impl fmt::Debug for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Change")
+            .field("when", &self.when)
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Change {
@@ -672,7 +703,7 @@ pub(crate) fn finish_removals<D: Dir>(db: &Db<D>) -> Result<(), UserError> {
 }
 
 /// A user, without the hash of the password.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UserInfo {
     /// Name of the user.
@@ -681,6 +712,16 @@ pub struct UserInfo {
     pub administrator: bool,
     /// Every namespace that the user can read or write.
     pub access: BTreeMap<Vec<u8>, Rights>,
+}
+
+/// Without the name, and only with how many namespaces the user can reach.
+impl fmt::Debug for UserInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserInfo")
+            .field("administrator", &self.administrator)
+            .field("access", &self.access.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Every user and what each one can do, in order of name.
