@@ -304,7 +304,11 @@ fn a_failure_outside_the_checkpoint_releases_the_writes() {
 fn every_write_has_one_true_answer_whenever_the_disk_fails() {
     const THREADS: u16 = 6;
     let mut failures = 0;
-    for round in 0..40u64 {
+    for round in 0..400u64 {
+        // How many failures are reached depends on the computer.
+        if round >= 40 && failures > 3 {
+            break;
+        }
         let (data, log) = <(Disk, Disk)>::default();
         let mut options = options(Duration::from_millis(1 + round % 4 * 10));
         options.max_log_size = 1 << 20;

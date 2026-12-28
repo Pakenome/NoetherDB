@@ -261,7 +261,11 @@ fn writes_do_not_ask_for_the_free_space() {
     let space = db.create_namespace(b"a").unwrap();
     dir.asked.lock().unwrap().clear();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    // A slow computer can need more time for enough questions.
+    let is_enough = || dir.asked.lock().unwrap().len() >= 6;
+    while start.elapsed() < Duration::from_millis(1500)
+        || (!is_enough() && start.elapsed() < Duration::from_secs(60))
+    {
         space.put(b"k", b"v").unwrap();
         thread::sleep(Duration::from_millis(1));
     }
