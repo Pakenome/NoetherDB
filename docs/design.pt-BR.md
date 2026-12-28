@@ -167,6 +167,7 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 Limites de espaço:
 
 - O WAL tem um tamanho máximo. Um checkpoint começa na metade dele. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
+  - **Exceção:** o segmento em uso não pode ser removido. Ele sozinho pode chegar ao limite, depois de um lote grande, já que um lote vai até 4 MiB, ou quando o banco abre com um limite menor que o anterior. Nesse caso as escritas continuam, para o WAL passar a um segmento novo e o próximo checkpoint remover o grande. Por isso, o limite pode ser ultrapassado por alguns lotes.
 - **Como as escritas são desaceleradas:** a escrita entra no WAL normalmente, mas a confirmação dela é segurada. O atraso começa em zero nos três quartos e cresce com o quadrado da distância a partir dali, até 100 ms no limite.
   - **Motivo:** clientes que esperam confirmações escrevem menos, então o WAL cresce mais devagar enquanto o checkpoint trabalha, em vez de tudo parar de uma vez. Nenhuma thread ou latch fica presa enquanto isso, e o storage não atrasa leituras, nem da mesma chave: elas só esperam a durabilidade (D5).
   - **Quando acaba:** no fim do atraso, ou antes, se um checkpoint deixar o WAL abaixo de três quartos, se o banco falhar ou se ele fechar. Uma escrita que já estava durável é confirmada mesmo que o banco tenha falhado depois. O servidor só fecha o banco depois de responder, então a parada dele pode demorar a mais até o atraso máximo.

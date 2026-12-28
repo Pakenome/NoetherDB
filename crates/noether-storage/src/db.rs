@@ -1068,8 +1068,11 @@ impl<D: Dir> Core<D> {
             signal.requested = true;
             self.changed.notify_all();
         }
-        // When closing, no checkpoint will come, and only `purge` can be here.
-        while self.pager.wal.disk_size() >= self.max_log_size && !signal.closing {
+        // When closing, no checkpoint will come, and only `purge` can be here. The segment
+        // in use cannot be removed. If it alone is this large, after a large batch or with
+        // a smaller limit than before, only another write makes the log leave it.
+        let wal = &self.pager.wal;
+        while wal.disk_size() >= self.max_log_size && wal.has_old_segments() && !signal.closing {
             self.pager.check_health()?;
             signal.requested = true;
             let wait = self.changed.wait_timeout(signal, Duration::from_millis(50));
