@@ -169,9 +169,10 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
         let (data, log) = data.snapshot_both(&log);
         let db = open(&data, &log).unwrap();
         let which = if round % 5 == 4 { &data } else { &log };
+        let after = round % 60 / 4;
         match round % 2 {
-            0 => which.fail_write_after(round / 4),
-            _ => which.fail_sync_after(round / 4),
+            0 => which.fail_write_after(after),
+            _ => which.fail_sync_after(after),
         }
         let result = db.remove_namespace(b"gone");
         // Until the disk stops, or there is nothing left to do.
@@ -204,7 +205,14 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
     thread::scope(|scope| {
         for first in 0..4 {
             let run = &run;
-            scope.spawn(move || (first..60).step_by(4).for_each(run));
+            // What is left at the cut depends on the computer, so it can take more rounds.
+            let is_enough = || whole.load(SeqCst) > 0 && partial.load(SeqCst) > 0;
+            scope.spawn(move || {
+                (first..600)
+                    .step_by(4)
+                    .take_while(|round| *round < 60 || !is_enough())
+                    .for_each(run)
+            });
         }
     });
     let [whole, partial, finished] = counts.map(AtomicUsize::into_inner);
