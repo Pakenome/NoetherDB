@@ -3,9 +3,13 @@
 #[path = "../../noether-wal/tests/common/mod.rs"]
 mod common;
 
-use common::Disk;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+use common::{Disk, SimFile};
 use noether_storage::{Db, Error, Options};
-use noether_wal::{Lsn, Wal};
+use noether_wal::{Dir, LogFile, Lsn, Wal};
 
 type Disks = (Disk, Disk);
 
@@ -121,4 +125,135 @@ fn a_later_control_file_is_refused_before_the_log_is_touched() {
     let before = all_contents(&start);
     assert!(open(&start).unwrap().discarded().is_some());
     assert!(all_contents(&start) != before);
+}
+
+/// The reads of both disks.
+struct Reads {
+    /// Left before one fails.
+    left: AtomicUsize,
+    /// What was left at each read of the last blocks of a file, where the last batch is.
+    at_the_end: Mutex<Vec<usize>>,
+}
+
+/// One read fails, on either disk. Counts them.
+#[derive(Clone)]
+struct Faulty(Disk, Arc<Reads>);
+
+struct FaultyFile(SimFile, Arc<Reads>);
+
+impl Dir for Faulty {
+    type File = FaultyFile;
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn create(&self, name: &str) -> io::Result<FaultyFile> {
+        Ok(FaultyFile(self.0.create(name)?, Arc::clone(&self.1)))
+    }
+
+    fn open(&self, name: &str) -> io::Result<FaultyFile> {
+        Ok(FaultyFile(self.0.open(name)?, Arc::clone(&self.1)))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Dir::sync(&self.0)
+    }
+
+    fn free_space(&self) -> io::Result<u64> {
+        self.0.free_space()
+    }
+}
+
+impl LogFile for FaultyFile {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let left = self.1.left.fetch_sub(1, SeqCst);
+        if offset + buf.len() as u64 + 3 * 4096 > self.0.size()? {
+            self.1.at_the_end.lock().unwrap().push(left);
+        }
+        match left {
+            // It wraps around, so the ones after this one work.
+            0 => Err(io::Error::other("injected failure")),
+            _ => self.0.read_exact_at(buf, offset),
+        }
+    }
+
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.0.write_all_at(buf, offset)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        self.0.set_size(size)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        LogFile::sync(&self.0)
+    }
+}
+
+/// A read that fails tells nothing about the version, and no failure lets a later
+/// version through or changes a file.
+#[test]
+fn a_failed_read_does_not_hide_a_later_version() {
+    let fail_after = |disks: &Disks, reads| {
+        let counter = Arc::new(Reads {
+            left: AtomicUsize::new(reads),
+            at_the_end: Mutex::default(),
+        });
+        let dir = |disk: &Disk| Faulty(disk.clone(), Arc::clone(&counter));
+        let options = Options::default().with_cache_pages(256);
+        let result = Db::open_in(dir(&disks.0), dir(&disks.1), options);
+        let at_the_end = std::mem::take(&mut *counter.at_the_end.lock().unwrap());
+        // The counter wraps around after the failure.
+        let index = |left: &usize| reads.wrapping_sub(*left);
+        let at_the_end: Vec<_> = at_the_end.iter().map(index).collect();
+        (result.map(drop), counter.left.load(SeqCst), at_the_end)
+    };
+    let start = unclean();
+    // In a batch of its own, as a whole batch, or only as a record.
+    let record = (start.0.snapshot(), start.1.snapshot());
+    append(&record.1, &[&[2, 9, 9]]);
+    let batch = (start.0.snapshot(), start.1.snapshot());
+    let last = batch.1.names().pop().unwrap();
+    let mut bytes = batch.1.contents(&last);
+    let mut later = bytes[..4096].to_vec();
+    later[6] = 2;
+    later[24..].fill(0xee);
+    bytes.extend(later);
+    batch.1.set_contents(&last, bytes);
+    for disks in [record, batch] {
+        let before = all_contents(&disks);
+        let (result, left, at_the_end) = fail_after(&disks, 1 << 30);
+        assert!(matches!(result, Err(Error::UnsupportedVersion)));
+        let reads = (1 << 30) - left;
+        assert!(reads > 10, "{reads}");
+        // The log is read last, so every one of the last reads, every one of the end of a
+        // file, each time it is read, and some of the others.
+        let matters = |after: &usize| after + 25 > reads || at_the_end.contains(after);
+        for after in (0..reads).filter(|after| after % 41 == 0 || matters(after)) {
+            let (result, ..) = fail_after(&disks, after);
+            let is_failure = !matches!(result, Ok(_) | Err(Error::UnsupportedVersion));
+            assert!(is_failure, "{after}: {result:?}");
+            assert!(all_contents(&disks) == before, "{after}: the disks changed");
+        }
+    }
+    // Without one, the database opens as soon as the disk works.
+    let (result, left, _) = fail_after(&start, 1 << 30);
+    result.unwrap();
+    let start = unclean();
+    for after in (0..(1 << 30) - left).step_by(41) {
+        let disks = (start.0.snapshot(), start.1.snapshot());
+        let (result, ..) = fail_after(&disks, after);
+        assert!(!matches!(result, Err(Error::UnsupportedVersion)), "{after}");
+        let db = open(&disks).unwrap();
+        assert_eq!(db.verify_shared().unwrap().keys, 600);
+    }
 }

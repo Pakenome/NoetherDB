@@ -47,6 +47,10 @@ struct State {
     syncs_before_failure: Option<usize>,
     /// Writes left before one stops halfway.
     writes_before_failure: Option<usize>,
+    /// Reads left before they fail.
+    reads_before_failure: Option<usize>,
+    /// Operations that failed on purpose since the last [`Disk::heal`].
+    failures: usize,
     panic_on_write: bool,
     /// Bytes files can hold in total. Without it, the disk never fills up.
     capacity: Option<u64>,
@@ -154,6 +158,17 @@ impl Disk {
         }
     }
 
+    /// Every read fails after this many, until [`Disk::heal`].
+    pub fn fail_read_after(&self, reads: usize) {
+        self.state().reads_before_failure = Some(reads);
+    }
+
+    /// Operations that failed on purpose since the last [`Disk::heal`], also for lack
+    /// of space.
+    pub fn failures(&self) -> usize {
+        self.state().failures
+    }
+
     pub fn fail_sync_after(&self, syncs: usize) {
         self.state().syncs_before_failure = Some(syncs);
     }
@@ -170,6 +185,8 @@ impl Disk {
         let mut state = self.state();
         state.syncs_before_failure = None;
         state.writes_before_failure = None;
+        state.reads_before_failure = None;
+        state.failures = 0;
     }
 
     pub fn syncs(&self) -> usize {
@@ -308,6 +325,13 @@ impl Dir for Disk {
 
 impl LogFile for SimFile {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        {
+            let mut state = self.disk.state();
+            if count_down(&mut state.reads_before_failure) {
+                state.failures += 1;
+                return Err(injected());
+            }
+        }
         let contents = self.contents.lock().unwrap();
         let start = offset as usize;
         let bytes = contents.current.get(start..start + buf.len());
@@ -322,13 +346,16 @@ impl LogFile for SimFile {
             let size = self.contents.lock().unwrap().current.len() as u64;
             let growth = (offset + buf.len() as u64).saturating_sub(size);
             if state.capacity.is_some() && growth > state.free_space() {
+                state.failures += 1;
                 return Err(io::ErrorKind::StorageFull.into());
             }
             if state.panic_on_write {
                 drop(state);
                 panic!("injected panic");
             }
-            count_down(&mut state.writes_before_failure)
+            let fails = count_down(&mut state.writes_before_failure);
+            state.failures += usize::from(fails);
+            fails
         };
         let written = if fails { &buf[..buf.len() / 2] } else { buf };
         let start = offset as usize;
@@ -368,6 +395,7 @@ impl LogFile for SimFile {
         let mut contents = self.contents.lock().unwrap();
         let dirty = std::mem::take(&mut contents.dirty);
         if count_down(&mut state.syncs_before_failure) {
+            state.failures += 1;
             // Like Linux: the changes are forgotten and the next sync succeeds.
             return Err(injected());
         }

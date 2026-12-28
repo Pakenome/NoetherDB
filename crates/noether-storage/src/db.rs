@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use std::{fmt, io};
 
 use noether_wal::{Dir, LogFile, Lsn, StdDir, Wal};
 
@@ -351,7 +351,10 @@ impl<D: Dir> Db<D> {
                 if !has_segments(&log)? {
                     return Err(lost("the log is missing"));
                 }
-                let file = data.open(DATA).map_err(|_| lost("no data file"))?;
+                let file = data.open(DATA).map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => lost("no data file"),
+                    _ => e.into(),
+                })?;
                 let wal = Wal::open(log, state.database, Lsn(state.redo), log_options);
                 let wal = wal.map_err(from_log)?;
                 (file, control_file, state, wal)
@@ -1207,7 +1210,7 @@ fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result
     let pages = alloc::initial_pages(CATALOG, state.tag());
     let initial_size = (pages.len() * PAGE_SIZE) as u64;
     let open = |name: &str| match data.create(name) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => data.open(name),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => data.open(name),
         result => result,
     };
     let file = open(DATA)?;
@@ -1234,7 +1237,11 @@ fn create<D: Dir>(data: &D, log: D, log_options: noether_wal::Options) -> Result
 fn check_tag(file: &impl LogFile, state: &State) -> Result<()> {
     let mut page = Page::zeroed();
     file.read_exact_at(page.bytes_mut(), 0)
-        .map_err(|_| lost("the data file is incomplete"))?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => lost("the data file is incomplete"),
+            // The disk failed, which tells nothing about the data.
+            _ => e.into(),
+        })?;
     // If it is torn, the log has it whole.
     if page.is_intact() && page.tag() != state.tag() {
         return Err(lost("the data file belongs to another database"));
