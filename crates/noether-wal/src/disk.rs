@@ -216,7 +216,7 @@ fn check_private(path: &Path) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "the log directory is accessible to other users",
+        "a directory of the database is accessible to other users",
     ))
 }
 
