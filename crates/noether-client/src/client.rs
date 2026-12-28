@@ -114,8 +114,9 @@ impl Client {
     /// Connects and logs in, **sending the password without encryption**. The rest is as in
     /// [`Client::connect`].
     ///
-    /// The password never leaves this computer, but whatever program is listening on that
-    /// port receives it, and the client cannot tell whether it is the real server.
+    /// The client only connects to this computer, but whatever program is listening on that
+    /// port receives the password, and the client cannot tell whether it is the real server.
+    /// If the port is forwarded, as by an SSH tunnel, the password can leave this computer.
     ///
     /// A connection has only one user. After any error, it is closed.
     pub async fn connect_with_password_without_tls(

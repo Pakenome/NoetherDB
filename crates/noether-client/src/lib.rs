@@ -1,6 +1,6 @@
 //! Client of NoetherDB, for programs that use Tokio.
 //!
-//! A [`Client`] is one connection to a server on this computer. It can be cloned and used
+//! A [`Client`] is one connection to a port of this computer. It can be cloned and used
 //! by many tasks at once, and every request has a deadline.
 //!
 //! ```no_run,standalone_crate
@@ -37,7 +37,8 @@
 //!
 //! There is no TLS yet, so only addresses of this computer are accepted. Even so, the
 //! client cannot know whether it is talking to the real server: another program can listen
-//! on the same port when the server is not running, and would receive the password.
+//! on the same port when the server is not running, and would receive the password. If the port
+//! is forwarded, as by an SSH tunnel, passwords and data can leave this computer.
 
 mod client;
 mod connection;

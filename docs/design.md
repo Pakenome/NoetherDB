@@ -280,7 +280,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 ### D12. Secure by default
 
 - The server listens on `127.0.0.1`. Any other interface requires an explicit flag **and** TLS configured. Without both, it does not start.
-- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it: today, by calling `connect_with_password_without_tls`. It has no TLS yet, so it only accepts addresses of the computer itself.
+- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it: today, by calling `connect_with_password_without_tls`. It has no TLS yet, so it only accepts addresses of the computer itself. **Limit:** if that port is forwarded, as by an SSH tunnel, passwords and data can leave the computer, and the client cannot notice.
 - There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.

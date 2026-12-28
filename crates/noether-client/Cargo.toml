@@ -1,6 +1,6 @@
 [package]
 name = "noether-client"
-description = "NoetherDB client, only for a server on the same computer"
+description = "NoetherDB client, which only connects to the same computer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

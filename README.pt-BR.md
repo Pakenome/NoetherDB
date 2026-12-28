@@ -96,7 +96,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
 | `noether-server` | Protocolo TCP binário e TLS via rustls | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
 | `noether-protocol` | Mensagens entre cliente e servidor | Pronto |
-| `noether-client` | Biblioteca cliente para Rust, com Tokio | Só funciona com um servidor no mesmo computador, sem TLS |
+| `noether-client` | Biblioteca cliente para Rust, com Tokio | Só se conecta ao próprio computador, sem TLS. Se a porta for encaminhada, como por um túnel SSH, senhas e dados podem sair dele |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
 
 ## Licença

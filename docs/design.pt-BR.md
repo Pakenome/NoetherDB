@@ -280,7 +280,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 ### D12. Seguro por padrão
 
 - O servidor escuta em `127.0.0.1`. Outra interface exige uma flag explícita **e** TLS configurado. Sem os dois, ele não inicia.
-- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador.
+- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador. **Limite:** se essa porta for encaminhada, como por um túnel SSH, senhas e dados podem sair do computador, e o cliente não tem como perceber.
 - Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.
