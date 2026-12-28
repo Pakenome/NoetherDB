@@ -3,12 +3,14 @@
 #[path = "../../noether-wal/tests/common/mod.rs"]
 mod common;
 
+use std::io;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-use common::{Disk, Rng};
+use common::{Disk, Rng, SimFile};
 use noether_storage::{Db, Error, MAX_KEY, MAX_NAME, MAX_SCAN, MAX_VALUE, Options};
+use noether_wal::Dir;
 
 type Disks = (Disk, Disk);
 const ALL: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Unbounded, Bound::Unbounded);
@@ -408,6 +410,87 @@ fn creation_can_be_interrupted() {
             assert!(opened || step < 10);
         }
     }
+}
+
+/// It could make someone restore a backup of a database that is fine.
+#[test]
+fn a_failed_read_during_opening_is_not_told_as_damage() {
+    for closed in [false, true] {
+        let (disks, db) = new();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        space.put(b"k", b"v").unwrap();
+        let running = snapshot(&disks);
+        db.close().unwrap();
+        let disks = if closed { disks } else { running };
+        for which in 0..2 {
+            let mut failures = 0;
+            for reads in 0.. {
+                let disks = snapshot(&disks);
+                let disk = [&disks.0, &disks.1][which];
+                disk.fail_read_after(reads);
+                let result = open(&disks);
+                if disk.failures() == 0 {
+                    result.unwrap();
+                    break;
+                }
+                failures += 1;
+                assert!(!is_corrupt(result), "{closed} {which} {reads}");
+                disk.heal();
+                let db = open(&disks).unwrap();
+                let space = db.namespace(b"a").unwrap().unwrap();
+                assert_eq!(space.get(b"k").unwrap().unwrap(), b"v");
+            }
+            assert!(failures > 2, "{failures}");
+        }
+    }
+}
+
+/// Fails to open the data file, for this reason.
+struct Closed(Disk, io::ErrorKind);
+
+impl Dir for Closed {
+    type File = SimFile;
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn create(&self, name: &str) -> io::Result<SimFile> {
+        self.0.create(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<SimFile> {
+        match name {
+            "data" => Err(self.1.into()),
+            _ => self.0.open(name),
+        }
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Dir::sync(&self.0)
+    }
+
+    fn free_space(&self) -> io::Result<u64> {
+        self.0.free_space()
+    }
+}
+
+#[test]
+fn a_data_file_that_cannot_be_opened_is_not_told_as_missing() {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+    let (disks, db) = new();
+    db.close().unwrap();
+    let error = |kind| {
+        let dir = |disk: &Disk| Closed(disk.snapshot(), kind);
+        // The log has no file with that name.
+        Db::open_in(dir(&disks.0), dir(&disks.1), options()).err()
+    };
+    assert!(matches!(error(PermissionDenied), Some(Error::Io(e)) if e.kind() == PermissionDenied));
+    assert!(matches!(error(NotFound), Some(Error::Corrupt { .. })));
 }
 
 #[test]

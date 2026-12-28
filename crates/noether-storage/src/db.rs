@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -278,7 +279,10 @@ impl<D: Dir> Db<D> {
                 if !has_segments(&log)? {
                     return Err(lost("the log is missing"));
                 }
-                let file = data.open(DATA).map_err(|_| lost("no data file"))?;
+                let file = data.open(DATA).map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => lost("no data file"),
+                    _ => e.into(),
+                })?;
                 let wal = open_log(log, &state, log_options, &env)?;
                 (file, control_file, state, wal)
             }
@@ -1208,7 +1212,7 @@ fn create<D: Dir>(
     let pages = alloc::initial_pages(CATALOG, state.tag());
     let initial_size = (pages.len() * PAGE_SIZE) as u64;
     let open = |name: &str| match data.create(name) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => data.open(name),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => data.open(name),
         result => result,
     };
     let file = open(DATA)?;
@@ -1235,7 +1239,11 @@ fn create<D: Dir>(
 fn check_tag(file: &impl LogFile, state: &State) -> Result<()> {
     let mut page = Page::zeroed();
     file.read_exact_at(page.bytes_mut(), 0)
-        .map_err(|_| lost("the data file is incomplete"))?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => lost("the data file is incomplete"),
+            // The disk failed, which tells nothing about the data.
+            _ => e.into(),
+        })?;
     // If it is torn, the log has it whole.
     if page.is_intact() && page.tag() != state.tag() {
         return Err(lost("the data file belongs to another database"));
