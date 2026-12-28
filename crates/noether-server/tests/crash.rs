@@ -449,7 +449,7 @@ async fn read_what_is_new(client: Client, notes: Arc<Notes>, mut rng: Mixed) {
 }
 
 /// All that a user can read in the two namespaces.
-async fn read_all(client: &Client) -> BTreeMap<Place, Vec<u8>> {
+async fn read_all(client: &Client) -> Result<BTreeMap<Place, Vec<u8>>, String> {
     let mut found = BTreeMap::new();
     for space in ["app", "small"] {
         let mut last: Option<Vec<u8>> = None;
@@ -457,7 +457,7 @@ async fn read_all(client: &Client) -> BTreeMap<Place, Vec<u8>> {
             let start = last.as_deref().map_or(ALL, Bound::Excluded);
             let limit = MAX_SCAN as u32;
             let scan = client.scan(space.as_bytes(), start, ALL, limit).await;
-            let scan = scan.unwrap();
+            let scan = scan.map_err(|error| format!("ana cannot list {space}: {error:?}"))?;
             last = scan.items.last().map(|item| item.0.clone());
             found.extend(
                 scan.items
@@ -469,7 +469,7 @@ async fn read_all(client: &Client) -> BTreeMap<Place, Vec<u8>> {
             }
         }
     }
-    found
+    Ok(found)
 }
 
 /// Logins, permissions and quotas, all through the network.
@@ -479,7 +479,8 @@ async fn check_access(address: &str, ana: &Client, notes: &Notes) -> Result<(), 
         true => Ok(()),
         false => Err(format!("access changed: {what}")),
     };
-    let bia = log_in(address, "bia", PASSWORD).await.unwrap();
+    let bia = log_in(address, "bia", PASSWORD).await;
+    let bia = bia.map_err(|error| format!("bia cannot log in: {error:?}"))?;
     expect("bia reads app", bia.get(b"app", b"none").await == Ok(None))?;
     let none = refused(ErrorCode::NoAccess);
     let write = bia.put(b"app", b"none", b"x").await;
@@ -672,7 +673,7 @@ fn rounds(
         runtime.block_on(async {
             let ana = log_in(&address, "ana", PASSWORD).await;
             let ana = ana.map_err(|error| format!("ana cannot log in: {error:?}"))?;
-            let unknown = notes.check(&read_all(&ana).await)?;
+            let unknown = notes.check(&read_all(&ana).await?)?;
             (0..2).for_each(|n| totals.unknown[n] += unknown[n]);
             check_access(&address, &ana, &notes).await
         })?;
@@ -768,24 +769,33 @@ fn check_closed(dir: &Path, notes: &Notes) -> Result<(), String> {
     db.verify().map_err(|e| failed("verifying", &e))?;
     let mut found = BTreeMap::new();
     for space in ["app", "small"] {
-        let namespace = db.namespace(space.as_bytes()).unwrap().unwrap();
+        let namespace = db.namespace(space.as_bytes());
+        let namespace = namespace.map_err(|e| failed("finding a namespace", &e))?;
+        let namespace = namespace.ok_or_else(|| format!("{space} is missing"))?;
         // Fewer keys than this are ever used.
         let scan = namespace.range_scan(ALL, ALL, MAX_SCAN, usize::MAX);
         let scan = scan.map_err(|e| failed("scanning", &e))?;
-        assert!(!scan.more);
+        if scan.more {
+            return Err(format!("{space} has more keys than were ever used"));
+        }
         let items = scan.items.into_iter();
         found.extend(items.map(|(key, value)| ((space, key), value)));
     }
     notes.check(&found)?;
-    let spaces = describe_namespaces(&db).unwrap();
+    let spaces = describe_namespaces(&db).map_err(|e| failed("listing namespaces", &e))?;
+    let users = list_users(&db).map_err(|e| failed("listing users", &e))?;
     let names: BTreeSet<_> = spaces.iter().map(|space| &space.name[..]).collect();
     let expected = BTreeSet::from([&b"app"[..], b"hidden", b"small"]);
     let quotas: Vec<_> = spaces
         .iter()
-        .filter_map(|space| space.quota.as_ref().unwrap().as_ref())
+        .filter_map(|space| space.quota.as_ref().ok()?.as_ref())
         .collect();
     let right = matches!(quotas[..], [quota] if quota.limit == LIMIT && quota.used <= LIMIT);
-    if names != expected || !right || list_users(&db).unwrap().len() != 3 {
+    if names != expected
+        || !right
+        || spaces.iter().any(|space| space.quota.is_err())
+        || users.len() != 3
+    {
         return Err(format!(
             "the namespaces, quotas or users changed: {spaces:?}"
         ));
