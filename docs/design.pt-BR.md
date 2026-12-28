@@ -227,7 +227,7 @@ Obrigatório antes de aceitar conexões de fora:
 - **Decisão:** cada frame traz tamanho, versão, operação, identificador da requisição e, nas operações de dados, o namespace.
 - O tamanho do frame é validado antes de reservar memória para ele. Os tamanhos de chave e valor são validados dentro do frame, antes de qualquer cópia.
 - Namespace inexistente e namespace sem permissão devolvem o mesmo erro.
-- **Uma única codificação válida por mensagem.** Bytes a mais, tamanho errado ou valor desconhecido são erros, então dois programas não conseguem ler os mesmos bytes de formas diferentes. O layout exato está em `crates/noether-server/src/protocol.rs`.
+- **Uma única codificação válida por mensagem.** Bytes a mais, tamanho errado ou valor desconhecido são erros, então dois programas não conseguem ler os mesmos bytes de formas diferentes. O layout exato está em `crates/noether-protocol/src/lib.rs`.
 - O tamanho e a versão ficam sempre no mesmo lugar, para que qualquer versão consiga recusar outra.
 - **Depois de um erro:** uma requisição acima de um limite recebe um erro, e a conexão continua. Se o frame é grande demais, não faz sentido ou é de outra versão, o servidor responde e fecha, porque os dois lados já não concordam sobre o significado dos bytes.
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
@@ -239,6 +239,16 @@ Obrigatório antes de aceitar conexões de fora:
 - **Limites por conexão:** com 32 requisições em andamento, o servidor para de ler até responder uma. Conexões acima dos limites são fechadas sem resposta. Todos os endereços do próprio computador contam como um só, então um único programa local pode ocupar as 64 conexões e deixar os outros de fora.
 - **Parada:** o servidor para de aceitar e de ler, responde o que já recebeu e fecha o banco.
 - Quando uma conexão fecha, por qualquer motivo, as escritas ainda sem resposta têm resultado desconhecido (D7).
+
+A biblioteca cliente, `noether-client`, segue estas regras:
+
+- **Uma conexão para muitas tarefas.** Ela nunca tem mais de 32 requisições sem resposta. As outras esperam a vez, e isso conta no prazo que toda requisição tem.
+- **Escritas em dúvida têm um erro próprio,** `UnknownOutcome`: quando o prazo acaba ou a conexão se perde depois que a escrita começou a ser enviada, quando o servidor responde com um erro interno, ou com um código que o cliente não conhece. Qualquer outro erro quer dizer que a escrita não teve efeito. O cliente nunca repete uma requisição nem reconecta sozinho.
+  - O servidor fecha conexões ociosas, então uma escrita enviada nesse momento também fica em dúvida.
+  - Um erro que fecha a conexão deixa em dúvida toda escrita sem resposta.
+- **Desistir:** uma requisição cujo prazo acaba, ou que o programa abandona, não é enviada se ainda não tinha começado a ser. Se tinha, o frame vai inteiro, e ela ocupa a vaga e o identificador até a resposta chegar. Se o servidor nunca responder, as vagas podem acabar, e o programa precisa conectar de novo.
+- **O servidor também não é confiável:** o tamanho de uma resposta é conferido antes de reservar memória, até 4 KiB até o login e 128 KiB depois dele. Uma resposta a uma requisição que não existe, de outro tipo, ou com itens que o scan não pediu fecha a conexão. O mesmo vale para um frame que leva mais de 10 s para chegar depois de começar, ou para ser enviado.
+- **Limite:** o cliente só confere se uma resposta faz sentido. Um servidor falso ainda pode dar valores errados, ou confirmar uma escrita que não foi feita.
 
 | Limite | Padrão |
 | --- | --- |
@@ -270,7 +280,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 ### D12. Seguro por padrão
 
 - O servidor escuta em `127.0.0.1`. Outra interface exige uma flag explícita **e** TLS configurado. Sem os dois, ele não inicia.
-- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente.
+- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador. **Limite:** se essa porta for encaminhada, como por um túnel SSH, senhas e dados podem sair do computador, e o cliente não tem como perceber.
 - Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.

@@ -227,7 +227,7 @@ Required before accepting connections from outside:
 - **Decision:** each frame carries its length, version, operation, request identifier and, for data operations, the namespace.
 - The frame length is validated before memory is reserved for it. Key and value lengths are validated inside the frame, before any copy.
 - A nonexistent namespace and a namespace without permission return the same error.
-- **One valid encoding per message.** Extra bytes, a wrong length, or an unknown value are errors, so two programs cannot read the same bytes differently. The exact layout is in `crates/noether-server/src/protocol.rs`.
+- **One valid encoding per message.** Extra bytes, a wrong length, or an unknown value are errors, so two programs cannot read the same bytes differently. The exact layout is in `crates/noether-protocol/src/lib.rs`.
 - The length and the version are always in the same place, so any version can refuse another one.
 - **After an error:** a request over a limit gets an error, and the connection goes on. If the frame is too large, makes no sense, or is from another version, the server answers and closes, because the two sides no longer agree on what the bytes mean.
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
@@ -239,6 +239,16 @@ Required before accepting connections from outside:
 - **Limits per connection:** with 32 requests in flight, the server stops reading until one is answered. Connections above the limits are closed without an answer. All addresses of the computer itself count as one, so a single local program can use up the 64 connections and keep the others out.
 - **Stopping:** the server stops accepting and reading, answers what it already received, and closes the database.
 - When a connection closes, for any reason, the writes still without an answer have an unknown outcome (D7).
+
+The client library, `noether-client`, follows these rules:
+
+- **One connection for many tasks.** It never has more than 32 requests without an answer. The others wait for their turn, and that counts in the deadline that every request has.
+- **Writes in doubt have their own error,** `UnknownOutcome`: when the deadline ends or the connection is lost after the write started to be sent, when the server answers with an internal error, or with a code that the client does not know. Any other error means that the write had no effect. The client never repeats a request or connects again by itself.
+  - The server closes idle connections, so a write sent at that moment is in doubt too.
+  - An error that closes the connection leaves every write without an answer in doubt.
+- **Giving up:** a request whose deadline ends, or that the program drops, is not sent if it had not started to be. If it had, the frame goes whole, and it keeps its place and its identifier until the answer comes. If the server never answers, the places can run out, and the program has to connect again.
+- **The server is not trusted either:** the length of an answer is checked before memory is reserved, up to 4 KiB until the login and 128 KiB after it. An answer to a request that does not exist, of another kind, or with items that the scan did not ask for closes the connection. So does a frame that takes more than 10 s to arrive after it started, or to be sent.
+- **Limit:** the client only checks whether an answer makes sense. A false server can still give wrong values, or confirm a write that was not made.
 
 | Limit | Default |
 | --- | --- |
@@ -270,7 +280,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 ### D12. Secure by default
 
 - The server listens on `127.0.0.1`. Any other interface requires an explicit flag **and** TLS configured. Without both, it does not start.
-- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it.
+- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it: today, by calling `connect_with_password_without_tls`. It has no TLS yet, so it only accepts addresses of the computer itself. **Limit:** if that port is forwarded, as by an SSH tunnel, passwords and data can leave the computer, and the client cannot notice.
 - There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.
