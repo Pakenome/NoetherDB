@@ -51,7 +51,9 @@ enum Then {
     Works,
     /// The login works, and the write is refused without getting to the server.
     Refuses,
-    Unreachable,
+    /// They are closed without an answer. The port stays taken: on Windows, connecting to one
+    /// that nobody has goes on trying for some time, and could find another program there.
+    Closed,
 }
 
 async fn frame(input: &mut TcpStream) -> Vec<u8> {
@@ -79,13 +81,12 @@ async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -
             far.write_all(&request).await.unwrap();
             frame(&mut far).await;
         }
-        if then == Then::Unreachable {
-            drop(listener);
-            return;
-        }
         drop((near, far));
         loop {
             let (mut near, _) = listener.accept().await.unwrap();
+            if then == Then::Closed {
+                continue;
+            }
             let mut far = TcpStream::connect(to).await.unwrap();
             if then == Then::Refuses {
                 far.write_all(&frame(&mut near).await).await.unwrap();
@@ -212,7 +213,7 @@ async fn the_example_works() {
                 (_, Loses::Answer) => &[],
             };
             for (then, cause) in [
-                (Then::Unreachable, "could not connect"),
+                (Then::Closed, "the connection is closed"),
                 (Then::Refuses, "the server refused: the server is busy"),
             ] {
                 let through = unreliable(address, requests, loses, then).await;
