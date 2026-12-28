@@ -167,9 +167,9 @@ pub(crate) fn verified(
         ),
     }
     // Never that the copy is right: this cannot see all that can be wrong.
-    text += "not checked: whether all the files are from the same moment, as an older data file \
-             can be accepted and lack newer writes; whether a copy is recent; and whether it is \
-             of the right database\n";
+    text += "not checked: whether all the files are there and from the same copy, as an older data \
+             file, or a log without its last file, can be accepted and lack confirmed writes; \
+             whether a copy is recent; and whether it is of the right database\n";
     text
 }
 

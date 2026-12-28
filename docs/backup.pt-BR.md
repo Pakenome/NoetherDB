@@ -41,7 +41,7 @@ Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um 
 
 **Nenhum dano encontrado não quer dizer que a cópia está certa.** Ele não confere:
 
-- se todos os arquivos são do mesmo momento. Um `data` mais antigo com os outros arquivos de uma cópia mais nova pode ser aceito, sem o que foi gravado entre as duas, mesmo que confirmado. Então copie sempre a pasta inteira de uma vez, com o servidor parado;
+- se todos os arquivos estão lá e são da mesma cópia. Um `data` mais antigo com os outros arquivos de uma cópia mais nova pode ser aceito, e uma cópia feita depois de uma queda, sem o último arquivo de `wal`, também. Nesses casos faltam escritas, até confirmadas. Então copie sempre a pasta inteira de uma vez, com o servidor parado;
 - se a cópia é recente, ou do banco certo: veja os namespaces e quantas chaves eles têm.
 
 ## Restaurar

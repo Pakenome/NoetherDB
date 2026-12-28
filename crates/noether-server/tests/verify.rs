@@ -12,6 +12,7 @@ use noether_server::{create_namespace, create_user, grant, set_quota};
 use noether_storage::{Db, PAGE_SIZE};
 
 const NO_DATABASE: &str = "there is no database in this directory";
+const NOT_CHECKED: &str = "not checked: whether all the files are there and from the same copy";
 
 /// Its exit code, and all that it wrote.
 fn verify(dir: &Path) -> (i32, String) {
@@ -123,11 +124,7 @@ fn a_right_database_and_its_copy_are_accepted() {
             shown.contains("no damage found in the pages in use\n"),
             "{shown}"
         );
-        for note in [
-            "changes the files",
-            "not checked: whether all the files",
-            "a copy is recent",
-        ] {
+        for note in ["changes the files", NOT_CHECKED, "a copy is recent"] {
             assert!(shown.contains(note), "{shown}");
         }
         assert!(!shown.contains("were cut") && !shown.contains("nothing uses"));
@@ -321,6 +318,32 @@ fn damage_is_found_and_nothing_else_is_said() {
     assert_eq!(code, 1, "{shown}");
 }
 
+/// Only opening the database shows that one of the files of the log is missing, so the lock
+/// files are created. Nothing else is, and no other file changes.
+///
+/// **A limit:** after a crash, nothing shows that the last one is missing.
+#[test]
+fn a_log_with_a_part_missing_is_refused_unless_it_is_the_last() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/format/crashed");
+    let segments = fs::read_dir(example.join("wal")).unwrap();
+    let mut segments: Vec<_> = segments.map(|entry| entry.unwrap().file_name()).collect();
+    segments.sort();
+    for missing in &segments {
+        let folder = copy(&example);
+        fs::remove_file(folder.0.join("wal").join(missing)).unwrap();
+        let before = files(&folder.0);
+        let (code, shown) = verify(&folder.0);
+        if missing == segments.last().unwrap() {
+            assert!(code == 0 && shown.contains(NOT_CHECKED), "{shown}");
+            continue;
+        }
+        assert_eq!(code, 1, "{missing:?}: {shown}");
+        let mut after = files(&folder.0);
+        after.retain(|path, _| path.file_name().unwrap() != "lock");
+        assert!(after == before, "{missing:?}: changed");
+    }
+}
+
 /// Files of two moments do not go together.
 #[test]
 fn an_older_control_file_or_log_is_refused() {
@@ -361,8 +384,7 @@ fn an_older_data_file_is_not_noticed_and_the_command_says_so() {
     fs::copy(old.0.join("data"), mixed.0.join("data")).unwrap();
     let (code, shown) = verify(&mixed.0);
     assert_eq!(code, 0, "{shown}");
-    let limit = "not checked: whether all the files are from the same moment";
-    assert!(shown.contains(limit), "{shown}");
+    assert!(shown.contains(NOT_CHECKED), "{shown}");
 }
 
 #[test]

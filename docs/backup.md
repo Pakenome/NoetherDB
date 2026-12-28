@@ -41,7 +41,7 @@ It reads every page in use, and shows the namespaces, how many keys each one has
 
 **No damage found does not mean that the copy is right.** It does not check:
 
-- whether all the files are from the same moment. An older `data` with the other files from a newer copy can be accepted, without what was written in between, even if it was confirmed. So always copy the whole directory at once, with the server stopped;
+- whether all the files are there and from the same copy. An older `data` with the other files from a newer copy can be accepted, and so can a copy made after a crash without the last file of `wal`. Then there are writes missing, even confirmed ones. So always copy the whole directory at once, with the server stopped;
 - whether the copy is recent, or of the right database: look at the namespaces and at how many keys they have.
 
 ## Restoring
