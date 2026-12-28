@@ -47,10 +47,8 @@ impl Disks {
     }
 
     fn copy(&self) -> Self {
-        Disks {
-            data: self.data.snapshot(),
-            log: self.log.snapshot(),
-        }
+        let (data, log) = self.data.snapshot_both(&self.log);
+        Disks { data, log }
     }
 
     fn crash(&self, rng: &mut Rng) -> Self {

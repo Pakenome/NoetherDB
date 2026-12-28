@@ -166,7 +166,7 @@ fn a_crash_leaves_the_namespace_whole_or_removed() {
     let counts = [const { AtomicUsize::new(0) }; 3];
     let [whole, partial, finished] = &counts;
     let run = |round: usize| {
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(&log);
         let db = open(&data, &log).unwrap();
         let which = if round % 5 == 4 { &data } else { &log };
         match round % 2 {

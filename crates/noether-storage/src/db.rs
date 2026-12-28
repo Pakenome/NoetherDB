@@ -1273,7 +1273,8 @@ mod tests {
         let whole = db.verify().unwrap();
         let check = |lsn: u64, is_there: bool| {
             db.core.pager.wal.wait_durable(Lsn(lsn)).unwrap();
-            let after = open(data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
+            let after = open(data, log);
             assert_eq!(after.verify().unwrap().leaked, 0);
             assert_eq!(after.namespace(b"gone").unwrap().is_some(), is_there);
             if is_there {
@@ -1335,7 +1336,7 @@ mod tests {
         };
         let open = |data: Disk, log: Disk| Db::open_in(data, log, options).unwrap();
         let db = open(data.clone(), log.clone());
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(log);
         let leaked = db.verify().unwrap().leaked;
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
@@ -1388,7 +1389,7 @@ mod tests {
             (control.1.database, Lsn(control.1.redo))
         };
         let check = |count: usize| {
-            let (data, log) = (data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
             let log_options = noether_wal::Options::default();
             let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
             assert_eq!(cut.next_lsn(), start);
@@ -1987,7 +1988,7 @@ mod tests {
                 }
             }
         }
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(&log);
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
         // Before and after the names that are not names, which begin with 0xff too.
@@ -2020,9 +2021,12 @@ mod tests {
             db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
             (roots, quotas)
         };
-        let before = quotas_of(&open(data.snapshot(), log.snapshot())).1;
+        let before = {
+            let (data, log) = data.snapshot_both(&log);
+            quotas_of(&open(data, log)).1
+        };
         for count in 0..=records.len() {
-            let (data, log) = (data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
             let log_options = noether_wal::Options::default();
             let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
             assert_eq!(cut.next_lsn(), start);
@@ -2120,7 +2124,8 @@ mod tests {
                 (data, log) = crashed;
                 cut += u32::from(result.is_err());
 
-                let db = Db::open_in(data.snapshot(), log.snapshot(), options).unwrap();
+                let (copy, log_copy) = data.snapshot_both(&log);
+                let db = Db::open_in(copy, log_copy, options).unwrap();
                 let mut found = BTreeMap::new();
                 let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
                 let mut names = Vec::new();

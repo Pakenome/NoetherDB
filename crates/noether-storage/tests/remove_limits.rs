@@ -401,7 +401,7 @@ fn damage_never_frees_what_is_in_use() {
         if bytes[page * 4096..][..4096].iter().all(|&byte| byte == 0) || page % 7 > 1 && page > 12 {
             continue;
         }
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(&log);
         let mut damaged = bytes.clone();
         damaged[page * 4096 + 2000] ^= 1;
         data.set_contents("data", damaged);
