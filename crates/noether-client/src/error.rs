@@ -30,6 +30,10 @@ pub enum Error {
     /// was asked. The connection is closed.
     Protocol,
     /// The write may or may not have been made, or may still be made. The reason is inside.
+    ///
+    /// Repeating the same write is safe only if the key does not change again while the first
+    /// one can still arrive, and the client does not know when that ends. A late one undoes a
+    /// newer change, even a confirmed one.
     UnknownOutcome(Box<Error>),
 }
 
