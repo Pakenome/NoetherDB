@@ -13,6 +13,8 @@ use noether_storage::{Db, Error, Options};
 
 const WRITERS: u64 = 3;
 const KEYS: u64 = 12;
+/// The disk fails before this many syncs, when it does.
+const SYNCS: u64 = 170;
 
 fn open(disk: &Disk) -> Db<Disk> {
     let mut options = Options::default();
@@ -43,14 +45,14 @@ fn learn(known: &Known, writer: u64, key: u64, version: u64) {
 /// cut happens at any moment, or after a sync that failed.
 #[test]
 fn nothing_that_was_told_is_ever_undone() {
-    let (mut told_in_total, mut failures) = (0, 0);
+    let mut told_in_total = 0;
     for seed in 0..24u64 {
         let disk = Disk::default();
         let db = open(&disk);
         db.create_namespace(b"a").unwrap();
         let fails = seed % 2 == 0;
         if fails {
-            disk.fail_sync_after(20 + Rng(seed).below(150));
+            disk.fail_sync_after(20 + Rng(seed).below(SYNCS as usize - 20));
         }
         let known: Known = Arc::new(Mutex::new(vec![0; (WRITERS * KEYS) as usize]));
         let (started, told) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
@@ -58,12 +60,19 @@ fn nothing_that_was_told_is_ever_undone() {
         let crashed = thread::scope(|scope| {
             for t in 0..WRITERS + 2 {
                 let (db, known, started, told, stopped) = (&db, &known, &started, &told, &stopped);
-                let undone = &undone;
+                let (undone, disk) = (&undone, &disk);
                 scope.spawn(move || {
                     let mut rng = Rng(seed * 1000 + t);
                     let mut run = || -> Result<(), Error> {
                         let a = db.namespace(b"a")?.unwrap();
-                        for i in 1..=300u64 {
+                        for i in 1..=300 + SYNCS {
+                            // How many syncs these take depends on the computer. Then the
+                            // writers wait for each write, which takes at least one sync,
+                            // until the disk fails.
+                            let waits = i > 300;
+                            if waits && (t >= WRITERS || !fails || disk.failures() > 0) {
+                                break;
+                            }
                             let (known, told) = (Arc::clone(known), Arc::clone(told));
                             let undone = Arc::clone(undone);
                             let k = rng.next() % KEYS;
@@ -79,6 +88,10 @@ fn nothing_that_was_told_is_ever_undone() {
                                         learn(&known, t, k, i);
                                     }
                                 });
+                                if waits {
+                                    // Returns once the write is durable.
+                                    a.get(&key(t, k))?;
+                                }
                                 continue;
                             }
                             let w = rng.next() % WRITERS;
@@ -127,9 +140,9 @@ fn nothing_that_was_told_is_ever_undone() {
         // The failure can come after every operation started, or even while closing.
         let failed = stopped.into_inner() + undone.load(SeqCst) > 0;
         assert!(closed.is_err() || !failed, "seed {seed}: hidden failure");
-        assert!(closed.is_ok() || fails, "seed {seed}: {closed:?}");
+        assert_eq!(disk.failures() > 0, fails, "seed {seed}: not reached");
+        assert_eq!(closed.is_err(), fails, "seed {seed}: {closed:?}");
         assert_eq!(told.load(SeqCst), started.into_inner(), "seed {seed}");
-        failures += usize::from(closed.is_err());
         let (known, crashed) = crashed.unwrap_or_else(|| {
             let known = known.lock().unwrap().clone();
             (known, disk.crash(&mut Rng(seed)))
@@ -148,7 +161,6 @@ fn nothing_that_was_told_is_ever_undone() {
         }
     }
     assert!(told_in_total > 0);
-    assert!(failures >= 8, "only {failures} failures");
 }
 
 /// What is missing can also be a change that is not durable yet.
