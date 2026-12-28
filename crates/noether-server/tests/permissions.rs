@@ -4,6 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -729,6 +730,8 @@ fn a_user_from_before_permissions_logs_in_and_can_be_given_access() {
     create_user(&with_permissions, USER, PASSWORD).unwrap();
     let users = with_permissions.namespace(INTERNAL).unwrap().unwrap();
     let record = users.get(USER.as_bytes()).unwrap().unwrap();
+    // The first version of the record had no number of the change.
+    let record = [&[1], &record[9..]].concat();
     drop(with_permissions);
     let (folder, db) = database();
     let users = db.create_namespace(INTERNAL).unwrap();
@@ -917,4 +920,66 @@ fn many_users_and_connections_match_a_simple_model() {
     }
     db.close().unwrap();
     assert!(refused > 500 && accepted > 500, "{refused} {accepted}");
+}
+
+/// The stored password goes back to an older one, as after a crash in the middle of a
+/// change. The program says who is out and what to do, and the others go on.
+#[test]
+fn a_user_with_an_outdated_password_is_told_and_only_that_one_is_out() {
+    let (folder, db) = database();
+    for user in ["ana", "bia"] {
+        create_user(&db, user, PASSWORD).unwrap();
+    }
+    let go_back = |db: &Db, user: &str| {
+        let users = db.namespace(INTERNAL).unwrap().unwrap();
+        let record = users.get(user.as_bytes()).unwrap().unwrap();
+        set_password(db, user, WRONG).unwrap();
+        users.put(user.as_bytes(), &record).unwrap();
+    };
+    go_back(&db, "bia");
+    db.close().unwrap();
+    let dir = &folder.0;
+    let start = || {
+        let (mut server, address) = run_program(&["--port", "0"], dir).unwrap();
+        for password in [PASSWORD, WRONG] {
+            let refused = error(ErrorCode::LoginFailed);
+            connect_to(&address).ask(login("bia", password), refused);
+        }
+        connect_to(&address).ask(login("ana", PASSWORD), Response::Done);
+        server.kill().unwrap();
+        let mut shown = String::new();
+        let stderr = server.stderr.as_mut().unwrap();
+        stderr.read_to_string(&mut shown).unwrap();
+        shown
+    };
+    let shown = start();
+    let warning = "warning: \"bia\" cannot log in: the stored password is not from the last";
+    assert!(
+        shown.contains(warning) && shown.contains("set-password"),
+        "{shown}"
+    );
+    assert!(!shown.contains("\"ana\" cannot"), "{shown}");
+    let listed = works(&["list-users"], dir);
+    assert_eq!(listed.matches("cannot log in").count(), 1, "{listed}");
+    let bia = listed.find("\"bia\"").unwrap();
+    assert!(listed.find("cannot log in").unwrap() > bia, "{listed}");
+
+    // With everyone out, it does not say that there is no user.
+    let db = folder.open();
+    go_back(&db, "ana");
+    db.close().unwrap();
+    let shown = run_program(&["--port", "0"], dir).err().unwrap();
+    assert!(shown.contains("no user can log in") && shown.contains("set-password"));
+    assert!(!shown.contains("create-user"), "{shown}");
+
+    let db = folder.open();
+    for user in ["ana", "bia"] {
+        set_password(&db, user, PASSWORD).unwrap();
+    }
+    db.close().unwrap();
+    assert!(!works(&["list-users"], dir).contains("cannot log in"));
+    let server = serve(folder.open(), folder, Settings::default(), true);
+    for user in ["ana", "bia"] {
+        connect(&server, user);
+    }
 }
