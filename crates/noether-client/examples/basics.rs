@@ -33,6 +33,7 @@ struct Login {
     address: SocketAddr,
     user: String,
     password: Zeroizing<String>,
+    options: Options,
 }
 
 impl Login {
@@ -40,19 +41,16 @@ impl Login {
         // The copy is wiped from memory too.
         let password = Password::new(String::clone(&self.password));
         // There is no TLS yet, so this has to be asked for by name.
-        Client::connect_with_password_without_tls(
-            self.address,
-            &self.user,
-            password,
-            Options::default(),
-        )
-        .await
+        Client::connect_with_password_without_tls(self.address, &self.user, password, self.options)
+            .await
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(env::args().skip(1), &mut io::stdout()).await {
+    // Every request has 10 seconds, unless the options say otherwise.
+    let options = Options::default();
+    match run(env::args().skip(1), options, &mut io::stdout()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -62,7 +60,11 @@ async fn main() -> ExitCode {
 }
 
 /// The whole example. It writes to `out` what it does.
-pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Result<(), Failure> {
+pub async fn run(
+    args: impl Iterator<Item = String>,
+    options: Options,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
     let args: Vec<_> = args.collect();
     let (address, user, namespace, file) = match &args[..] {
         [address, user, namespace] => (address, user, namespace, None),
@@ -76,6 +78,7 @@ pub async fn run(args: impl Iterator<Item = String>, out: &mut impl Write) -> Re
             Some(file) => password_from_file(file)?,
             None => Zeroizing::new(rpassword::prompt_password("Password: ")?),
         },
+        options,
     };
     let namespace = namespace.as_bytes();
     let mut client = login.connect().await?;
@@ -154,12 +157,16 @@ async fn change(
         *client = login.connect().await?;
         change_once(client, namespace, key, value).await
     };
-    Ok(again.await.map_err(|error| match error {
+    Ok(again.await.map_err(still_in_doubt)?)
+}
+
+/// What to say when the second try fails too. That one may not have been made, but the first
+/// one may have been. Only a confirmed write ends the doubt.
+pub fn still_in_doubt(error: Error) -> Error {
+    match error {
         Error::UnknownOutcome(_) => error,
-        // This one was not made, even if it was refused, but the first one may have been. Only
-        // a confirmed write ends the doubt.
         error => Error::UnknownOutcome(Box::new(error)),
-    })?)
+    }
 }
 
 async fn change_once(

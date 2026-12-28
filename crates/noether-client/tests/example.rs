@@ -1,12 +1,14 @@
 //! The example, with the real server.
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::ops::Bound::{Excluded, Included};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 use std::{fs, process};
 
-use noether_client::Client;
+use noether_client::{Client, Error};
 use noether_protocol::{ErrorCode, LEN, MAX_FRAME, Response, frame_len};
 use noether_server::{Rights, Server, Settings, create_namespace, create_user, grant};
 use noether_storage::{Db, Options};
@@ -20,6 +22,8 @@ use tokio::sync::oneshot;
 mod basics;
 
 const PASSWORD: &str = "correct horse battery";
+/// For what always ends, but takes long when the computer has too much to do.
+const PATIENCE: Duration = Duration::from_secs(120);
 const EXPECTED: &str = "\
 wrote 5 keys
 read value 1
@@ -141,12 +145,35 @@ fn set_mode(file: &Path, mode: u32) {
     fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+fn options() -> noether_client::Options {
+    noether_client::Options::default().with_timeout(PATIENCE)
+}
+
 async fn run(address: SocketAddr, user: &str, file: &Path) -> (Result<(), String>, String) {
     let args = [&address.to_string(), user, "app", file.to_str().unwrap()].map(String::from);
     let mut out = Vec::new();
-    let result = basics::run(args.into_iter(), &mut out).await;
+    let result = basics::run(args.into_iter(), options(), &mut out).await;
     let result = result.map_err(|e| e.to_string());
     (result, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn no_error_of_the_second_try_ends_the_doubt() {
+    // The first one is what a server that is not running gives.
+    for error in [
+        Error::Io(ErrorKind::ConnectionRefused),
+        Error::Timeout,
+        Error::Disconnected,
+        Error::Protocol,
+        Error::Refused(ErrorCode::Busy),
+        Error::RefusedWithUnknownCode(200),
+        Error::Closed(ErrorCode::Malformed),
+    ] {
+        let expected = Error::UnknownOutcome(Box::new(error.clone()));
+        assert_eq!(basics::still_in_doubt(error), expected);
+        // Not said twice.
+        assert_eq!(basics::still_in_doubt(expected.clone()), expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -173,7 +200,9 @@ async fn the_example_works() {
         let app = db.namespace(b"app").unwrap().unwrap();
         app.put(key, b"other").unwrap();
     }
-    let server = Server::bind(db, 0, Settings::default()).await.unwrap();
+    let mut settings = Settings::default();
+    settings.login_deadline = PATIENCE;
+    let server = Server::bind(db, 0, settings).await.unwrap();
     let address = server.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run(async { drop(stopped.await) }));
@@ -184,9 +213,8 @@ async fn the_example_works() {
         assert_eq!(run(address, "ana", &file).await, (Ok(()), EXPECTED.into()));
     }
 
-    let options = noether_client::Options::default();
     let password = noether_client::Password::new(PASSWORD.into());
-    let client = Client::connect_with_password_without_tls(address, "ana", password, options);
+    let client = Client::connect_with_password_without_tls(address, "ana", password, options());
     let client = client.await.unwrap();
     assert_eq!(left(&client).await, [b""; 0]);
 
