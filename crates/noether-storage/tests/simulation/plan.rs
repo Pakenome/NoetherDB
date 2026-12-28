@@ -353,9 +353,11 @@ impl Maker {
 
     fn later(&mut self) -> Step {
         let later = [Later::Control, Later::Batch, Later::Record][self.rng.below(3)];
-        let before = match self.rng.coin() {
-            true => self.before(),
-            false => {
+        // Batches more often, since the incomplete ones are the rarest.
+        let most = if let Later::Batch = later { 8 } else { 2 };
+        let before = match self.rng.below(most) {
+            0 => self.before(),
+            _ => {
                 let cut = match self.rng.coin() {
                     true => Failure::CutAtWrite(self.rng.below(2)),
                     false => Failure::CutAtSync(0),
