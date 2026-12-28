@@ -12,10 +12,9 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::Settings;
-use crate::access::Access;
 use crate::pools::Pools;
 use crate::protocol::{ErrorCode, Request};
-use crate::users::Users;
+use crate::users::{Session, Users};
 use crate::work::lock;
 
 /// Failures before attempts start to wait.
@@ -28,7 +27,7 @@ const FORGET: Duration = Duration::from_secs(15 * 60);
 const MAX_FAILURES: usize = 10_000;
 
 pub(crate) struct Logins {
-    users: Users,
+    pub(crate) users: Users,
     failures: Mutex<Failures>,
     /// Places for logins that wait for a verification.
     queue: Semaphore,
@@ -44,7 +43,7 @@ pub(crate) struct Logins {
 /// A login that was accepted.
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct LoggedIn {
-    pub(crate) access: Access,
+    pub(crate) session: Session,
     /// The part of the queue of this user, which all their connections share.
     pub(crate) share: Arc<Semaphore>,
 }
@@ -103,13 +102,13 @@ impl Logins {
         let checking = spawn_blocking(move || {
             let _permits = permits;
             let accepted = match Request::decode(&frame) {
-                Ok((_, Request::Login { user, password })) => logins.users.verify(user, password),
+                Ok((_, Request::Login { user, password })) => logins.users.log_in(user, password),
                 _ => None,
             };
             let user = key.1.clone();
             lock(&logins.failures).finish(key, Instant::now(), accepted.is_some());
-            accepted.map(|access| LoggedIn {
-                access,
+            accepted.map(|session| LoggedIn {
+                session,
                 share: logins.by_user.of(&user),
             })
         });
