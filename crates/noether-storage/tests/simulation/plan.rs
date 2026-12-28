@@ -81,17 +81,19 @@ pub enum Target {
     Log(usize),
 }
 
-/// How the database stopped before the damage.
-#[derive(Clone, Copy, Debug)]
+/// How the database stopped before its files change.
+#[derive(Clone, Debug)]
 pub enum Before {
     Closed,
     Cut,
     /// The power went out in a checkpoint, so that some pages are newer than the redo
     /// point.
     CutInCheckpoint(Failure),
+    /// The power went out in one of these, so that the log can have an incomplete end.
+    CutInWrite(Failure, Vec<Write>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Damage {
     pub target: Target,
     /// Chooses the place.
@@ -99,6 +101,14 @@ pub struct Damage {
     /// One changed bit, or this many bytes of something else.
     pub len: Option<usize>,
     pub before: Before,
+}
+
+/// What a later version of the format has changed.
+#[derive(Clone, Copy, Debug)]
+pub enum Later {
+    Control,
+    Batch,
+    Record,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +129,8 @@ pub enum Step {
     FailOpening(Failure),
     Space(Space, u64),
     Damage(Damage),
+    /// A file has a later version for a while. The number chooses the place.
+    Later(Later, Before, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +188,13 @@ impl Plan {
                 maker.step()
             };
             steps.push(step);
+        }
+        // With numbers of its own, so that the other steps do not depend on it.
+        maker.rng = Rng(Rng(!seed).next());
+        for _ in 0..[0, 0, 1, 3][maker.rng.below(4)] {
+            let at = maker.params.spaces + 1 + maker.rng.below(count);
+            let step = maker.later();
+            steps.insert(at.min(steps.len()), step);
         }
         Plan {
             seed,
@@ -314,17 +333,37 @@ impl Maker {
                     target,
                     seed: self.rng.next(),
                     len,
-                    before: match self.rng.below(4) {
-                        0 | 1 => Before::Closed,
-                        2 => Before::Cut,
-                        // Mostly when the pages are durable and the redo point is not.
-                        _ => Before::CutInCheckpoint(match self.rng.below(3) {
-                            0 => Failure::CutAtWrite(self.rng.below(12)),
-                            _ => Failure::CutAtSync(1),
-                        }),
-                    },
+                    before: self.before(),
                 })
             }
         }
+    }
+
+    fn before(&mut self) -> Before {
+        match self.rng.below(4) {
+            0 | 1 => Before::Closed,
+            2 => Before::Cut,
+            // Mostly when the pages are durable and the redo point is not.
+            _ => Before::CutInCheckpoint(match self.rng.below(3) {
+                0 => Failure::CutAtWrite(self.rng.below(12)),
+                _ => Failure::CutAtSync(1),
+            }),
+        }
+    }
+
+    fn later(&mut self) -> Step {
+        let later = [Later::Control, Later::Batch, Later::Record][self.rng.below(3)];
+        let before = match self.rng.coin() {
+            true => self.before(),
+            false => {
+                let cut = match self.rng.coin() {
+                    true => Failure::CutAtWrite(self.rng.below(2)),
+                    false => Failure::CutAtSync(0),
+                };
+                let count = 1 + self.rng.below(30);
+                Before::CutInWrite(cut, (0..count).map(|_| self.write()).collect())
+            }
+        };
+        Step::Later(later, before, self.rng.next())
     }
 }

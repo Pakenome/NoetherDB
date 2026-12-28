@@ -11,6 +11,8 @@
 //! - `verify`: without damage, `verify` finds nothing, not even a lost page.
 //! - `damage`: with damage, it refuses to open, or tells which read is damaged, or tells
 //!   that the log was cut, and then only the last batch may be missing (D8).
+//! - `versions`: with something of a later version that it needs, it refuses to open with
+//!   an error of its own, and changes no file. Without that, `opens` and `durable` hold.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
@@ -19,8 +21,10 @@ use std::time::Duration;
 use noether_storage::{Db, Error, MAX_KEY, MAX_VALUE, Namespace, Options};
 
 use crate::common::{Disk, Rng};
+use crate::later;
 use crate::plan::{
-    Before, Damage, Failure, Key, Plan, RESERVE, Range, Space, Step, Target, Value, Which, Write,
+    Before, Damage, Failure, Key, Later, Plan, RESERVE, Range, Space, Step, Target, Value, Which,
+    Write,
 };
 
 /// Cases that a full run has to go through.
@@ -30,6 +34,12 @@ pub const EXPECTED: &[&str] = &[
     "damage_told_on_read",
     "damage_tail_lost",
     "disk_full",
+    "later_batch",
+    "later_control",
+    "later_record",
+    "later_record_and_cut_tail",
+    "later_record_not_needed",
+    "later_unfinished_batch",
     "namespace_exists",
     "opening_failed",
     "power_cut_at_sync",
@@ -570,7 +580,7 @@ impl World<'_> {
                 self.set_space(*space, *seed);
                 Ok(())
             }
-            Step::Close | Step::Cut(_) | Step::Damage(_) => Ok(()),
+            Step::Close | Step::Cut(_) | Step::Damage(_) | Step::Later(..) => Ok(()),
         };
         self.db = Some(db);
         match result {
@@ -596,6 +606,7 @@ impl World<'_> {
                 self.restart(true)
             }
             Step::Damage(damage) => self.damage(damage),
+            Step::Later(later, before, seed) => self.later(*later, before, *seed),
             _ => Ok(()),
         }
     }
@@ -793,6 +804,79 @@ impl World<'_> {
         Ok(())
     }
 
+    /// Stops the database, whose files can then be changed. `false` if it could not be
+    /// closed.
+    fn stop(&mut self, before: &Before) -> Result<bool, Stop> {
+        let db = self.db.take().expect("it is open");
+        if let Before::Closed = before {
+            if let Err(e) = db.close() {
+                self.excuse(e)?;
+                return Ok(false);
+            }
+            self.settle_all();
+            self.batches = self.batch();
+            self.syncs_at_opening = self.disks.1.syncs();
+        } else {
+            let result = match before {
+                Before::CutInCheckpoint(cut) => {
+                    self.arm(*cut);
+                    db.checkpoint().map_err(Stop::Error)
+                }
+                Before::CutInWrite(cut, writes) => {
+                    self.arm(*cut);
+                    self.write(&db, writes, 0)
+                }
+                Before::Closed | Before::Cut => Ok(()),
+            };
+            match result {
+                Err(Stop::Error(e)) => self.excuse(e)?,
+                result => result?,
+            }
+            self.db = Some(db);
+            self.lose_power();
+        }
+        Ok(true)
+    }
+
+    /// Raises a version in the files, which must be refused as they are. Then goes on
+    /// with the same files, without that.
+    fn later(&mut self, later: Later, before: &Before, seed: u64) -> Result<(), Stop> {
+        self.heal();
+        self.set_space(Space::Enough, 0);
+        self.for_opening = None;
+        if !self.stop(before)? {
+            return self.restart(false);
+        }
+        let Some(raised) = later::raise(&self.disks, later, seed) else {
+            return self.open();
+        };
+        self.count(raised.what);
+        if !raised.is_refused {
+            // It is never read, so it can stay.
+            return self.open();
+        }
+        let mut expected = later::all_contents(&self.disks);
+        if let Some((name, end)) = &raised.cut {
+            let file = expected[1].iter_mut().find(|file| file.0 == *name);
+            file.expect("it is in the log").1.truncate(*end);
+        }
+        match self.try_open() {
+            Err(Error::UnsupportedVersion) => {}
+            Err(e) => return broken("versions", format!("{}: {e}", raised.what)),
+            Ok(_) => return broken("versions", format!("{}: it opened", raised.what)),
+        }
+        if later::all_contents(&self.disks) != expected {
+            return broken("versions", format!("{}: the files changed", raised.what));
+        }
+        let disk = match raised.in_log {
+            true => &self.disks.1,
+            false => &self.disks.0,
+        };
+        let len = disk.contents(&raised.name).len();
+        disk.set_contents(&raised.name, raised.before[..len].to_vec());
+        self.open()
+    }
+
     /// Changes bytes of a copy of the files, opens it, and looks at everything. Then
     /// goes on with the files as they were.
     fn damage(&mut self, damage: &Damage) -> Result<(), Stop> {
@@ -800,23 +884,8 @@ impl World<'_> {
         self.set_space(Space::Enough, 0);
         self.for_opening = None;
         self.judge()?;
-        let db = self.db.take().expect("it is open");
-        if let Before::Closed = damage.before {
-            if let Err(e) = db.close() {
-                self.excuse(e)?;
-                return self.restart(false);
-            }
-            self.batches = self.batch();
-            self.syncs_at_opening = self.disks.1.syncs();
-        } else {
-            if let Before::CutInCheckpoint(cut) = damage.before {
-                self.arm(cut);
-                if let Err(e) = db.checkpoint() {
-                    self.excuse(e)?;
-                }
-            }
-            self.db = Some(db);
-            self.lose_power();
+        if !self.stop(&damage.before)? {
+            return self.restart(false);
         }
         let good = self.disks.clone();
         let copy = (good.0.snapshot(), good.1.snapshot());
