@@ -148,7 +148,7 @@ Recuperação:
   - **Limite:** se menos que os primeiros 24 bytes do lote chegaram ao disco, nada diz o que ele era, e ele é descartado como final incompleto.
   - **Limite:** o mesmo erro também pode ser dano. Um bit trocado na versão de um lote parece outra versão, e recusar é o lado seguro.
   - **Limite:** o log é aberto antes de o storage ver os registros. Se ele termina em um lote incompleto desta versão, esse final é descartado mesmo quando um registro anterior é recusado em seguida. Ele nunca foi confirmado, e todos os registros confirmados ficam como estavam.
-  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado.
+  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado (D17).
 - **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina. Com o banco aberto, cada página lida do disco passa pela mesma verificação, e uma com posição que o log não tem é informada como dano. Uma página que já está na memória não é verificada de novo.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
@@ -368,6 +368,30 @@ Os dois papéis de administração ainda não existem, como [listado acima](#par
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
 - **Limite:** o relógio não é substituível. Os testes de prazos e atrasos usam o verdadeiro, ou passam a hora para a função que os calcula.
 - **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
+
+### D17. Formato em disco congelado
+
+- **Decisão:** o formato em disco está congelado: os nomes e o conteúdo do arquivo de dados, do arquivo `control` e do log, e os registros que o servidor guarda de usuários, acessos e mudanças. O protocolo de rede e as interfaces das bibliotecas não fazem parte disso.
+- **Motivo:** quem guarda dados precisa conseguir abri-los com uma versão posterior.
+
+Regras para mudá-lo:
+
+1. **Uma versão nova abre os bancos deste formato,** com o mesmo conteúdo, tenham sido fechados ou precisem ser recuperados pelo log.
+2. **O que uma versão antiga não pode ignorar ganha um número de versão novo.** Ela só pode ignorar algo se continua lendo e gravando todo o resto corretamente, e se a versão nova sabe lidar com o que ela deixa para trás.
+   - **No storage,** a versão do arquivo `control` aumenta, e é gravada antes de qualquer outra coisa no formato novo. A versão antiga então se recusa a abrir o banco, com `UnsupportedVersion`, e não muda nenhum arquivo. Páginas e entradas do catálogo não têm versão própria, então esse é o único jeito de protegê-las. Se o log mudar, a versão dele também aumenta (D8).
+   - **No servidor,** a versão do registro aumenta.
+3. **O que torna a recusa possível nunca muda de lugar:** em cada uma das duas cópias no arquivo `control`, a marca e a versão (bytes 0 a 7) e o CRC32 dos bytes 0 a 43 (bytes 44 a 47); no log, o que D8 lista; em cada registro de usuário ou de mudança, a versão no primeiro byte.
+4. **Todo formato novo ganha bancos de exemplo,** em `crates/noether-server/tests/format/`. Os que já estão lá nunca são gravados de novo.
+
+Os testes abrem uma cópia de cada exemplo e comparam o conteúdo. Um leitor separado, que não divide código com o banco, também confere que bancos novos continuam sendo gravados neste formato. Outros testes aumentam cada versão e conferem a recusa. Que ninguém troque um exemplo antigo, nem esqueça de aumentar uma versão, depende da revisão de cada mudança.
+
+Limites:
+
+- **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não leem as senhas guardadas, e o `set-password` substitui até uma mais nova, e um programa que usa o storage direto não lê nenhum dos dois.
+- **Versões antigas de desenvolvimento:** as de antes da checagem de versões posteriores recusam um arquivo `control` mais novo, mas podem confundir um lote mais novo no meio do log com uma escrita interrompida, e cortá-lo. Por isso, a regra 2 não depende só da versão do log. Versões de antes das permissões ou das cotas as ignoram (D2, D13).
+- **Bancos antigos:** os de antes das marcas atuais dos arquivos, `NTRCTL` e `NTRWAL`, não abrem. Os que têm essas marcas, mas são de antes dos exemplos, usam os mesmos números de versão, mas nenhum exemplo os cobre.
+- **Exemplos:** eles são pequenos e não têm todos os casos. Por exemplo, nenhum tem um arquivo de dados grande o bastante para uma segunda página de bitmap.
+- **Dano:** um formato congelado não protege os dados de um erro no programa nem de um disco com defeito. Guarde cópias.
 
 ## Testes e medição
 
