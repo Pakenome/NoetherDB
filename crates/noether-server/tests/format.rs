@@ -5,9 +5,10 @@
 //! open, with the same contents. **Never write them again to make a test pass**: a new
 //! format needs a new version number, and new examples next to these.
 //!
-//! There is also a reader that knows only version 1 and accepts nothing else. It reads
-//! the examples and a new database, so writing something different is noticed too, even
-//! if this version can read both. The passwords here are only for tests.
+//! There is also a reader that knows only version 1 and accepts nothing else, besides
+//! version 2 of the record of a user. It reads the examples and a new database, so
+//! writing something different is noticed too, even if this version can read both. The
+//! passwords here are only for tests.
 
 mod common;
 
@@ -383,11 +384,30 @@ impl Dump {
             change[11..19].fill(0);
         }
         for user in self.namespaces.get_mut(INTERNAL).unwrap().values_mut() {
-            let text = String::from_utf8(user.split_off(1)).unwrap();
+            // Version 2 has the number of the change before the hash.
+            let hash = match user[0] {
+                1 => 1,
+                2 => 9,
+                _ => panic!("another version"),
+            };
+            let text = String::from_utf8(user.split_off(hash)).unwrap();
             let (rest, hash) = text.rsplit_once('$').unwrap();
             let (rest, salt) = rest.rsplit_once('$').unwrap();
             let lengths = format!("{rest} {} {}", salt.len(), hash.len());
             user.extend(lengths.into_bytes());
+        }
+        self
+    }
+
+    /// The same, with the first version of the record of each user, if the numbers of
+    /// the changes that made the passwords are these.
+    fn with_old_users(mut self, numbers: &[(&str, u64)]) -> Self {
+        let users = self.namespaces.get_mut(INTERNAL).unwrap();
+        assert_eq!(users.len(), numbers.len());
+        for (user, change) in numbers {
+            let record = users.get_mut(user.as_bytes()).unwrap();
+            assert_eq!((record[0], number(&record[1..9])), (2, *change), "{user}");
+            record.splice(..9, [1]);
         }
         self
     }
@@ -597,20 +617,50 @@ fn an_old_database_is_recovered_from_its_log() {
     assert_eq!(dump.quotas, [(b"two".to_vec(), (4, 3))].into());
 }
 
+/// Only the record of each user has another version now.
 #[test]
 fn a_new_database_is_written_like_the_old_one() {
+    let users = [("ana", 1), ("bia", 10)];
     let (old, new) = (example("closed"), Folder::new());
     write_closed(&new.0);
     let old = Dump::read(&old.0).without_random();
-    assert!(Dump::read(&new.0).without_random() == old);
+    let written = Dump::read(&new.0).with_old_users(&users);
+    assert!(written.without_random() == old);
     let old = example("crashed");
     write_crashed(&new.0);
-    let finished = [old, new].map(|folder| {
+    let [old, new] = [old, new].map(|folder| {
         folder.open().close().unwrap();
         finish_freeing(&folder.0);
-        Dump::read(&folder.0).without_random()
+        Dump::read(&folder.0)
     });
-    assert!(finished[0] == finished[1]);
+    let new = new.with_old_users(&users);
+    assert!(new.without_random() == old.without_random());
+}
+
+/// The records from before stay as they are until the password changes.
+#[test]
+fn an_old_database_goes_on_with_the_new_record_of_users() {
+    let folder = example("closed");
+    let before = Dump::read(&folder.0);
+    let db = folder.open();
+    set_password(&db, "bia", PASSWORD).unwrap();
+    create_user(&db, "dan", NEW_PASSWORD).unwrap();
+    db.close().unwrap();
+    let after = Dump::read(&folder.0);
+    let [old, new] = [&before, &after].map(|dump| &dump.namespaces[INTERNAL]);
+    assert_eq!(old[&b"ana"[..]], new[&b"ana"[..]]);
+    assert_eq!(new[&b"ana"[..]][0], 1);
+    for (user, change) in [("bia", 14), ("dan", 15)] {
+        let record = &new[user.as_bytes()];
+        assert_eq!((record[0], number(&record[1..9])), (2, change));
+    }
+    assert_eq!(after.namespaces[CHANGES].len(), 16);
+    let server = serve(folder.open(), folder, Settings::default(), true);
+    for (user, password) in [("ana", PASSWORD), ("bia", PASSWORD), ("dan", NEW_PASSWORD)] {
+        server.connect().ask(login(user, password), Response::Done);
+    }
+    let wrong = error(ErrorCode::LoginFailed);
+    server.connect().ask(login("bia", NEW_PASSWORD), wrong);
 }
 
 /// Changes a file.
@@ -664,9 +714,9 @@ fn files_of_a_newer_version_are_refused_and_stay_the_same() {
 
 #[test]
 fn users_and_changes_of_a_newer_version_are_refused_and_stay_the_same() {
-    for (space, key) in [
-        (INTERNAL, &b"bia"[..]),
-        (CHANGES, &[0, 0, 0, 0, 0, 0, 0, 13]),
+    for (space, key, newer) in [
+        (INTERNAL, &b"bia"[..], 3),
+        (CHANGES, &[0, 0, 0, 0, 0, 0, 0, 13], 2),
     ] {
         let folder = example("closed");
         let dir = &folder.0;
@@ -674,7 +724,7 @@ fn users_and_changes_of_a_newer_version_are_refused_and_stay_the_same() {
         let namespace = db.namespace(space).unwrap().unwrap();
         let mut record = namespace.get(key).unwrap().unwrap();
         assert_eq!(record[0], 1);
-        record[0] = 2;
+        record[0] = newer;
         namespace.put(key, &record).unwrap();
         drop(namespace);
         if space == CHANGES {

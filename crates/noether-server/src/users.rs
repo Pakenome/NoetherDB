@@ -3,7 +3,7 @@
 //! They live in a namespace of the same database, with a name that the server refuses
 //! in every request. That gives them the same durability and checks as the data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 use std::sync::Mutex;
@@ -21,10 +21,12 @@ use crate::work::lock;
 
 /// First byte of the names of internal namespaces.
 const INTERNAL: u8 = 0;
-/// Key: name of the user. Value: [`RECORD`], and then the hash as a PHC string.
+/// Key: name of the user. Value: see [`encode`].
 const USERS: &[u8] = b"\0users";
 /// Version of the format of each user.
-const RECORD: u8 = 1;
+const RECORD: u8 = 2;
+/// The one from before the number of the change. It is only read.
+const OLD_RECORD: u8 = 1;
 
 const MEMORY_KIB: u32 = 19 << 10;
 const ITERATIONS: u32 = 2;
@@ -132,8 +134,8 @@ pub fn create_user<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(),
     if !is_valid_name(user) {
         return Err(UserError::InvalidName);
     }
-    let record = new_record(password)?;
-    store_new_user(db, Permissions::load(db)?, user, &record)
+    let hash = new_hash(password)?;
+    store_new_user(db, Permissions::load(db)?, user, &hash)
 }
 
 /// The rest of [`create_user`], with the changes already read.
@@ -141,7 +143,7 @@ pub(crate) fn store_new_user<D: Dir>(
     db: &Db<D>,
     mut permissions: Permissions,
     user: &str,
-    record: &[u8],
+    hash: &str,
 ) -> Result<(), UserError> {
     let names = user_names(db, &permissions)?;
     if names.iter().any(|name| name == user) {
@@ -165,20 +167,34 @@ pub(crate) fn store_new_user<D: Dir>(
     if permissions.is_removed(user) {
         delete_user(db, user)?;
     }
-    permissions.record(db, user, Action::CreateUser)?;
-    Ok(create_internal(db, USERS)?.put(user.as_bytes(), record)?)
+    store_password(db, permissions, user, Action::CreateUser, hash)
+}
+
+/// Records the change, and then stores the password with its number. If only the first
+/// one is done, the user cannot log in until another change of the password.
+fn store_password<D: Dir>(
+    db: &Db<D>,
+    mut permissions: Permissions,
+    user: &str,
+    action: Action,
+    hash: &str,
+) -> Result<(), UserError> {
+    let number = permissions.record(db, user, action)?;
+    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &encode(number, hash))?)
 }
 
 /// Replaces the password of a user. The access stays the same. The rest is as in
 /// [`create_user`].
+///
+/// After an error of the storage, the user may be left without a password that works,
+/// until this is done again. The old one never works again once the change is recorded.
 pub fn set_password<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(), UserError> {
-    let record = new_record(password)?;
-    let mut permissions = Permissions::load(db)?;
+    let hash = new_hash(password)?;
+    let permissions = Permissions::load(db)?;
     if !user_exists(db, user, &permissions)? {
         return Err(UserError::NoSuchUser);
     }
-    permissions.record(db, user, Action::SetPassword)?;
-    Ok(create_internal(db, USERS)?.put(user.as_bytes(), &record)?)
+    store_password(db, permissions, user, Action::SetPassword, &hash)
 }
 
 /// Removes a user and every access that the user had. Another user with the same name
@@ -214,14 +230,52 @@ pub(crate) fn is_stored<D: Dir>(db: &Db<D>, user: &str) -> Result<bool, UserErro
     }
 }
 
-pub(crate) fn new_record(password: &str) -> Result<Vec<u8>, UserError> {
+pub(crate) fn new_hash(password: &str) -> Result<String, UserError> {
     // The same rules as in a login, or the user could never log in.
     let user = "x";
     if (Request::Login { user, password }).check().is_err() {
         return Err(UserError::InvalidPassword);
     }
-    let hash = argon2().hash_password(password.as_bytes())?.to_string();
-    Ok([&[RECORD], hash.as_bytes()].concat())
+    Ok(argon2().hash_password(password.as_bytes())?.to_string())
+}
+
+/// [`RECORD`], the number of the change that made the password (8 bytes, little-endian),
+/// and the hash as a PHC string. So a password that is not from the last change is
+/// noticed.
+pub(crate) fn encode(number: u64, hash: &str) -> Vec<u8> {
+    [&[RECORD], &number.to_le_bytes()[..], hash.as_bytes()].concat()
+}
+
+/// The number of the change, which [`OLD_RECORD`] does not have, and the hash.
+fn decode(record: &[u8]) -> Option<(Option<u64>, &str)> {
+    let (version, rest) = record.split_first()?;
+    let (number, hash) = match *version {
+        OLD_RECORD => (None, rest),
+        RECORD => {
+            let (number, hash) = rest.split_first_chunk()?;
+            (Some(u64::from_le_bytes(*number)), hash)
+        }
+        _ => return None,
+    };
+    Some((number, str::from_utf8(hash).ok()?))
+}
+
+/// Users whose stored password is not the one of their last change. They cannot log in.
+/// A record that cannot be read is not here: the server does not start with it.
+pub(crate) fn left_out<D: Dir>(
+    db: &Db<D>,
+    permissions: &Permissions,
+) -> Result<HashSet<Vec<u8>>, UserError> {
+    let mut left_out = HashSet::new();
+    for_each(db, USERS, |name, record| {
+        if let (Ok(user), Some((number, _))) = (str::from_utf8(name), decode(record))
+            && !permissions.is_current(user, number)
+        {
+            left_out.insert(name.to_vec());
+        }
+        Ok(())
+    })?;
+    Ok(left_out)
 }
 
 pub(crate) fn user_exists<D: Dir>(
@@ -372,8 +426,10 @@ impl Users {
         let mut permissions = Permissions::load(db)?;
         let mut users = HashMap::new();
         for_each(db, USERS, |name, record| {
-            let (name, hash) = read(name, record, &nobody).ok_or(UserError::Unreadable)?;
-            if permissions.is_removed(&name) {
+            let read = read(name, record, &nobody).ok_or(UserError::Unreadable)?;
+            let (name, number, hash) = read;
+            // Only this user is out. The others do not depend on it.
+            if permissions.is_removed(&name) || !permissions.is_current(&name, number) {
                 return Ok(());
             }
             let sessions = SessionOwner::new(permissions.take(&name));
@@ -419,7 +475,10 @@ impl Users {
         let users = db.namespace(USERS)?.ok_or(UserError::Unreadable)?;
         let record = users.get(name.as_bytes())?.ok_or(UserError::Unreadable)?;
         let read = read(name.as_bytes(), &record, &self.nobody);
-        let (_, hash) = read.ok_or(UserError::Unreadable)?;
+        let (_, number, hash) = read.ok_or(UserError::Unreadable)?;
+        if !permissions.is_current(name, number) {
+            return Ok(None);
+        }
         Ok(Some((hash, permissions.take(name))))
     }
 
@@ -493,8 +552,13 @@ impl Users {
     }
 }
 
-fn read(name: &[u8], record: &[u8], expected: &PasswordHash) -> Option<(String, PasswordHash)> {
-    let hash = str::from_utf8(record.strip_prefix(&[RECORD])?).ok()?;
+/// Name, number of the change, and hash.
+fn read(
+    name: &[u8],
+    record: &[u8],
+    expected: &PasswordHash,
+) -> Option<(String, Option<u64>, PasswordHash)> {
+    let (number, hash) = decode(record)?;
     let hash = PasswordHash::new(hash).ok()?;
     let size = |hash: &PasswordHash| hash.hash.as_ref().map(|hash| hash.as_ref().len());
     // Other parameters would take a different time than a user that does not exist.
@@ -504,7 +568,7 @@ fn read(name: &[u8], record: &[u8], expected: &PasswordHash) -> Option<(String, 
         && hash.salt.is_some()
         && size(&hash) == size(expected);
     let name = String::from_utf8(name.to_vec()).ok()?;
-    same_work.then_some((name, hash))
+    same_work.then_some((name, number, hash))
 }
 
 #[cfg(test)]
@@ -516,8 +580,23 @@ mod tests {
         let nobody = argon2().hash_password(b"x").unwrap();
         let hash = nobody.to_string();
         assert!(hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
-        let read = |hash: &str| read(b"ana", &[&[RECORD], hash.as_bytes()].concat(), &nobody);
+        let read = |hash: &str| {
+            let old = [&[OLD_RECORD], hash.as_bytes()].concat();
+            let old = read(b"ana", &old, &nobody).map(|read| read.1);
+            let new = read(b"ana", &encode(7, hash), &nobody).map(|read| read.1);
+            assert_eq!((old, new), (old.map(|_| None), old.map(|_| Some(7))));
+            new
+        };
         assert!(read(&hash).is_some());
+        // Every byte of the number is there, and nothing shorter is read.
+        let number = u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]);
+        let record = encode(number, "h");
+        assert_eq!(record, b"\x02\x01\x02\x03\x04\x05\x06\x07\x08h");
+        assert_eq!(decode(&record), Some((Some(number), "h")));
+        assert_eq!(decode(&record[..8]), None);
+        for version in [0, 3, 255] {
+            assert_eq!(decode(&[&[version], &record[1..]].concat()), None);
+        }
         for (from, to) in [("t=2", "t=1"), ("m=19456", "m=8"), ("argon2id", "argon2i")] {
             assert!(read(&hash.replace(from, to)).is_none(), "{to}");
         }

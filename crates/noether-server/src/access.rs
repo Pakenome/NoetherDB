@@ -16,7 +16,7 @@ use noether_storage::{Db, Dir, Error, MAX_NAME};
 
 use crate::users::{
     UserError, create_internal, delete_user, for_each, is_internal, is_stored, is_valid_name,
-    user_exists, user_names,
+    left_out, user_exists, user_names,
 };
 
 /// Key: number of the change, from zero, in big-endian order. Value: see
@@ -278,6 +278,8 @@ pub(crate) struct Permissions {
     /// Whether the administrator was recorded again, because there were already other
     /// users, without a record.
     has_others: bool,
+    /// Number of the change that made the password of each user.
+    passwords: HashMap<String, u64>,
     /// Number of the next change, which is also how many there are.
     next: u64,
     /// The stored count. `None` before the first change.
@@ -374,6 +376,13 @@ impl Permissions {
         if !self.is_possible(&change) {
             return Err(UserError::UnreadableAccess);
         }
+        match change.action {
+            Action::CreateUser | Action::SetPassword => {
+                self.passwords.insert(change.user.clone(), self.next);
+            }
+            Action::RemoveUser => drop(self.passwords.remove(&change.user)),
+            _ => {}
+        }
         self.next += 1;
         // Any other user is only created or removed after the administrator is found.
         if let Action::CreateUser | Action::RemoveUser = change.action
@@ -456,13 +465,19 @@ impl Permissions {
         self.users.get(user) == Some(&Stored::No)
     }
 
-    /// Makes a change by whoever is running this program, now.
+    /// Whether a stored password is from the last change of it. One without a number is
+    /// from an older version, which did not tell.
+    pub(crate) fn is_current(&self, user: &str, number: Option<u64>) -> bool {
+        number.is_none_or(|number| self.passwords.get(user) == Some(&number))
+    }
+
+    /// Makes a change by whoever is running this program, now. Returns its number.
     pub(crate) fn record<D: Dir>(
         &mut self,
         db: &Db<D>,
         user: &str,
         action: Action,
-    ) -> Result<(), UserError> {
+    ) -> Result<u64, UserError> {
         let change = Change::local(user, action);
         // These would prove that the administrator exists, or prevent creating it.
         let is_about_users = matches!(
@@ -486,10 +501,12 @@ impl Permissions {
         }
         // The count is never more than one change behind, even after many crashes.
         self.count(db)?;
+        let number = self.next;
         let changes = create_internal(db, CHANGES)?;
-        changes.put(&self.next.to_be_bytes(), &change.encode(self.next))?;
+        changes.put(&number.to_be_bytes(), &change.encode(number))?;
         self.apply(change)?;
-        self.count(db)
+        self.count(db)?;
+        Ok(number)
     }
 
     /// Remembers who is the server administrator, before there are other users and
@@ -502,7 +519,7 @@ impl Permissions {
         if self.administrator.as_deref() == Some(only) {
             return Ok(());
         }
-        self.record(db, only, Action::MakeAdministrator)
+        self.record(db, only, Action::MakeAdministrator).map(drop)
     }
 
     /// Whether there is a record of who it is.
@@ -681,6 +698,10 @@ pub struct UserInfo {
     pub administrator: bool,
     /// Every namespace that the user can read or write.
     pub access: BTreeMap<Vec<u8>, Rights>,
+    /// Whether the stored password is from the last change of it. If not, a crash, an
+    /// error or damage came in the middle, and the user cannot log in until
+    /// [`crate::set_password`].
+    pub has_current_password: bool,
 }
 
 /// Every user and what each one can do, in order of name.
@@ -688,7 +709,9 @@ pub fn list_users<D: Dir>(db: &Db<D>) -> Result<Vec<UserInfo>, UserError> {
     let mut permissions = Permissions::load(db)?;
     let names = user_names(db, &permissions)?;
     let administrator = permissions.administrator(&names).map(String::from);
+    let left_out = left_out(db, &permissions)?;
     let users = names.into_iter().map(|name| UserInfo {
+        has_current_password: !left_out.contains(name.as_bytes()),
         administrator: administrator.as_deref() == Some(&name),
         access: permissions.grants.remove(&name).unwrap_or_default(),
         name,
