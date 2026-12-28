@@ -37,7 +37,7 @@ cargo run --release -p noether-server -- verify --dir my-copy
 
 It reads every page in use, and shows the namespaces, how many keys each one has, and how many users and changes there are. It never shows keys or values, and never creates a database.
 
-- **It changes the files.** Opening a database recovers its log, if needed, and closing it writes the result. The contents stay the same, except for an incomplete end of the log, which is cut.
+- **It changes the files, so always check a copy,** never the only one that you have. Opening a database recovers its log, if needed, and closing it writes the result. `control` can change, and `data` too after a crash, **even when the database is refused**. The contents stay the same, except for an incomplete end of the log, which is cut.
 - **It refuses links,** symbolic or hard, and junctions, because it would change the original through them. The directory given can be a link. **On Windows it does not see hard links,** so never check a copy that has them.
 - **It refuses other names in the log,** such as `… - Copy.wal`, that some programs give to copies, because the database would ignore those files. Copy again, without changing the names.
 - **Only check directories from a source that you trust.** Someone who can write in one can still replace a file between this check and the opening.
@@ -46,7 +46,13 @@ It reads every page in use, and shows the namespaces, how many keys each one has
 
 **No damage found does not mean that the copy is right.** It does not check:
 
-- whether all the files are there and from the same copy. An older `data` with the other files from a newer copy can be accepted, and so can a copy made after a crash without the last file of `wal`. Then there are writes missing, even confirmed ones. So always copy the whole directory at once, with the server stopped;
+- whether all the files are there, whole and from the same copy. These can be accepted, with writes missing, even confirmed ones:
+  - an older `data` with the other files from a newer copy;
+  - an old page, right by itself, in a newer `data`;
+  - after a crash, a `wal` without its last file;
+  - after a crash, a log cut exactly between two batches of writes.
+
+  So always copy the whole directory at once, with the server stopped, and make sure that the copy ended without errors;
 - whether the copy is recent, or of the right database: look at the namespaces and at how many keys they have.
 
 ## Restoring

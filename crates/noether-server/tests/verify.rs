@@ -307,6 +307,12 @@ fn damage_is_found_and_nothing_else_is_said() {
             !shown.contains("no damage") && !shown.contains("keys:"),
             "{shown}"
         );
+        // It was opened, so it changed, even though it was refused.
+        assert!(shown.contains("changes the files, even if"), "{shown}");
+        assert!(
+            files(&copied.0)[&copied.0.join("control")]
+                != files(&folder.0)[&folder.0.join("control")]
+        );
         // Seeing it does not hide it.
         assert_eq!(verify(&copied.0).0, 1);
     }
@@ -342,6 +348,60 @@ fn a_log_with_a_part_missing_is_refused_unless_it_is_the_last() {
         after.retain(|path, _| path.file_name().unwrap() != "lock");
         assert!(after == before, "{missing:?}: changed");
     }
+}
+
+/// **A limit:** after a crash, a log that was cut exactly where a batch of writes begins
+/// looks like one that ended there.
+#[test]
+fn a_log_cut_between_two_batches_is_not_noticed_and_the_command_says_so() {
+    let folder = crashed();
+    let last = last_segment(&folder.0);
+    let last = last.strip_prefix(&folder.0).unwrap();
+    let whole = fs::read(folder.0.join(last)).unwrap();
+    let mut lost = 0;
+    // The last writes of `two` were made one at a time, so each has a batch.
+    for at in (0..whole.len()).step_by(PAGE_SIZE).rev().take(12) {
+        let copied = copy(&folder.0);
+        fs::write(copied.0.join(last), &whole[..at]).unwrap();
+        let (code, shown) = verify(&copied.0);
+        if code == 0 && !shown.contains(CONTENTS) {
+            lost += 1;
+            assert!(shown.contains(NOT_CHECKED), "{shown}");
+        }
+    }
+    assert!(lost > 0);
+}
+
+/// **A limit:** the same, for an old page in a newer data file.
+#[test]
+fn an_old_page_is_not_noticed_and_the_command_says_so() {
+    let folder = closed();
+    let old = fs::read(folder.0.join("data")).unwrap();
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    app.put(b"private-0001", b"newer").unwrap();
+    drop(app);
+    db.close().unwrap();
+    let new = fs::read(folder.0.join("data")).unwrap();
+    let mut lost = 0;
+    for start in (0..old.len()).step_by(PAGE_SIZE) {
+        let page = start..start + PAGE_SIZE;
+        if old[page.clone()] == new[page.clone()] {
+            continue;
+        }
+        let copied = copy(&folder.0);
+        let mut mixed = new.clone();
+        mixed[page.clone()].copy_from_slice(&old[page]);
+        fs::write(copied.0.join("data"), mixed).unwrap();
+        let (code, shown) = verify(&copied.0);
+        if code == 0 {
+            let db = copied.open();
+            let app = db.namespace(b"app").unwrap().unwrap();
+            lost += usize::from(app.get(b"private-0001").unwrap().unwrap() != b"newer");
+            assert!(shown.contains(NOT_CHECKED), "{shown}");
+        }
+    }
+    assert!(lost > 0);
 }
 
 /// Windows gives such names to copies. The log ignores them, so the database could open

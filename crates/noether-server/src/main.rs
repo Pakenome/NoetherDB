@@ -82,12 +82,13 @@ list-changes            shows every change of users and access, from the oldest
 verify                  checks every page of a database, such as a copy, and shows its
                         namespaces and how many keys each one has. It never creates a
                         database, but opening one recovers its log, which changes the
-                        files. So it refuses one with links to other files, but on
+                        files, even if it refuses the database later: always check a
+                        copy. So it refuses one with links to other files, but on
                         Windows it does not see hard links. It cannot tell whether a
-                        copy is recent, nor always whether its files are all there
-                        and from the same copy. The exit code is 0 if no damage was
-                        found, 2 if the end of the log was incomplete and was cut,
-                        and 1 for anything else";
+                        copy is recent, nor always whether its files are whole, all
+                        there and from the same copy. The exit code is 0 if no damage
+                        was found, 2 if the end of the log was incomplete and was
+                        cut, and 1 for anything else";
 
 const NO_DATABASE: &str = "there is no database in this directory, or part of it is missing";
 
@@ -536,7 +537,10 @@ fn verify(dir: &Path) -> Result<bool, Failure> {
     if !is_there(dir) || !has_log(dir)? {
         return Err(NO_DATABASE.into());
     }
-    println!("opening it recovers the log, if needed, and changes the files");
+    println!(
+        "opening it recovers the log, if needed, and changes the files, even if the database is \
+         refused later: always check a copy"
+    );
     let mut db = open(dir)?;
     // After an error, the database is not closed as if it were right: the log stays.
     let report = db.verify()?;

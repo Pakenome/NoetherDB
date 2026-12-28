@@ -37,7 +37,7 @@ cargo run --release -p noether-server -- verify --dir my-copy
 
 Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um tem, e quantos usuários e mudanças existem. Nunca mostra chaves nem valores, e nunca cria um banco.
 
-- **Ele muda os arquivos.** Abrir um banco recupera o log, se preciso, e fechá-lo grava o resultado. O conteúdo continua o mesmo, exceto por um fim de log incompleto, que é cortado.
+- **Ele muda os arquivos, então confira sempre uma cópia,** nunca a única que você tem. Abrir um banco recupera o log, se preciso, e fechá-lo grava o resultado. O `control` pode mudar, e o `data` também depois de uma queda, **mesmo quando o banco é recusado**. O conteúdo continua o mesmo, exceto por um fim de log incompleto, que é cortado.
 - **Ele recusa links,** simbólicos ou hard links, e junctions, porque mudaria o original por meio deles. A pasta indicada pode ser um link. **No Windows ele não vê hard links,** então nunca confira uma cópia que os tenha.
 - **Ele recusa outros nomes no log,** como `… - Copy.wal`, que alguns programas dão a cópias, porque o banco ignoraria esses arquivos. Copie de novo, sem mudar os nomes.
 - **Só confira pastas de uma origem em que você confia.** Quem pode escrever em uma ainda consegue trocar um arquivo entre essa checagem e a abertura.
@@ -46,7 +46,13 @@ Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um 
 
 **Nenhum dano encontrado não quer dizer que a cópia está certa.** Ele não confere:
 
-- se todos os arquivos estão lá e são da mesma cópia. Um `data` mais antigo com os outros arquivos de uma cópia mais nova pode ser aceito, e uma cópia feita depois de uma queda, sem o último arquivo de `wal`, também. Nesses casos faltam escritas, até confirmadas. Então copie sempre a pasta inteira de uma vez, com o servidor parado;
+- se todos os arquivos estão lá, inteiros e são da mesma cópia. Estes casos podem ser aceitos, com escritas faltando, até confirmadas:
+  - um `data` mais antigo com os outros arquivos de uma cópia mais nova;
+  - uma página antiga, certa por si só, em um `data` mais novo;
+  - depois de uma queda, um `wal` sem o último arquivo;
+  - depois de uma queda, um log cortado exatamente entre dois lotes de escritas.
+
+  Então copie sempre a pasta inteira de uma vez, com o servidor parado, e veja se a cópia terminou sem erros;
 - se a cópia é recente, ou do banco certo: veja os namespaces e quantas chaves eles têm.
 
 ## Restaurar
