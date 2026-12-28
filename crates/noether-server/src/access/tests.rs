@@ -51,10 +51,8 @@ impl Disks {
     }
 
     fn copy(&self) -> Self {
-        Disks {
-            data: self.data.snapshot(),
-            log: self.log.snapshot(),
-        }
+        let (data, log) = self.data.snapshot_both(&self.log);
+        Disks { data, log }
     }
 
     fn crash(&self, rng: &mut Rng) -> Self {
@@ -2424,6 +2422,18 @@ fn damaged_changes_do_not_stop_a_creation() {
     let result = remove_namespace(&db, b"new");
     assert!(matches!(result, Err(UserError::UnreadableAccess)));
     assert!(db.namespace(b"new").unwrap().is_some());
+}
+
+#[test]
+fn a_namespace_being_removed_cannot_get_a_quota() {
+    let disks = with_bia();
+    let db = disks.open();
+    forge(&db, "", Action::RemoveNamespace(b"app".into()));
+    let result = crate::set_quota(&db, b"app", Some(5));
+    assert!(matches!(result, Err(UserError::NoSuchNamespace)));
+    create_namespace(&db, b"app").unwrap();
+    let all = crate::describe_namespaces(&db).unwrap();
+    assert!(all.iter().all(|space| matches!(space.quota, Ok(None))));
 }
 
 /// Whatever stops the server from reading a user again, the user is out, and only this

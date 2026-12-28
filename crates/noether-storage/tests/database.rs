@@ -33,7 +33,7 @@ fn new() -> (Disks, Db<Disk>) {
 }
 
 fn snapshot(disks: &Disks) -> Disks {
-    (disks.0.snapshot(), disks.1.snapshot())
+    disks.0.snapshot_both(&disks.1)
 }
 
 fn is_corrupt<T>(result: Result<T, Error>) -> bool {
