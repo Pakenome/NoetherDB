@@ -352,6 +352,10 @@ impl<D: Dir> Pager<D> {
             result => result?,
         }
         page.check(id).map_err(|reason| corrupt(id, reason))?;
+        // Every page is written after its last change is durable.
+        if !self.wal.is_durable(Lsn(page.lsn())) {
+            return Err(corrupt(id, "changed after the end of the log"));
+        }
         Ok(page)
     }
 
