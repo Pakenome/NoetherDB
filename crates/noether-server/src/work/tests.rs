@@ -182,8 +182,8 @@ fn start_with(
         space.put(b"old", b"1").unwrap();
     }
     let workers = Workers::start(db, THREADS, settings.queue).unwrap();
-    let logins = Arc::new(Logins::new(users, &settings));
     let (stopping, stopped) = watch::channel(false);
+    let logins = Arc::new(Logins::new(users, &settings));
     let shared = Arc::new(Shared {
         jobs: workers.queue(),
         memory: Arc::new(Semaphore::new(settings.memory)),
@@ -349,7 +349,13 @@ impl Client {
 
     fn expect_end(&mut self) {
         // Closing with requests still to read can also reset the connection.
-        assert!(matches!(self.0.read(&mut [0]), Ok(0) | Err(_)));
+        match self.0.read(&mut [0]) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => {
+                let is_open = matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                assert!(!is_open, "it is still open");
+            }
+        }
     }
 }
 
@@ -754,6 +760,48 @@ fn leaving_or_stopping_with_writes_held_back() {
     let db = open(&server.data, &server.log);
     let app = db.namespace(b"app").unwrap().unwrap();
     for id in 1..=24u64 {
+        assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
+    }
+}
+
+/// Requests accepted before an access is taken away still end and are answered, and the
+/// next one is refused without waiting for them.
+#[test]
+fn an_access_taken_away_does_not_stop_what_was_accepted() {
+    let mut server = start(Settings::default());
+    let mut client = server.connect();
+    server.hold();
+    client.send_puts(1..=WRITES);
+    server.wait_until_applied(1..=WRITES);
+    let none = Access::Only(Arc::default());
+    server.logins.users.set_access("ana", none);
+    client.send_get(100, b"app", b"old");
+    client.expect_all(100..=100, &Response::Error(ErrorCode::NoAccess));
+    client.expect_silence();
+    server.release(false);
+    client.expect_all(1..=WRITES, &Response::Done);
+    drop(client);
+    server.stop(true).join().unwrap().close().unwrap();
+}
+
+/// The connections of a user who is gone do not wait for the disk to be closed. What
+/// they had started still ends, and gives everything back.
+#[test]
+fn a_user_who_is_gone_is_closed_without_waiting() {
+    let mut server = start(Settings::default());
+    let mut clients = [server.connect(), server.connect()];
+    server.hold();
+    clients[0].send_puts(1..=WRITES);
+    server.wait_until_applied(1..=WRITES);
+    server.logins.users.forget("ana");
+    for client in &mut clients {
+        client.expect_end();
+    }
+    server.release(false);
+    server.stop(true).join().unwrap().close().unwrap();
+    let db = open(&server.data, &server.log);
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for id in 1..=WRITES {
         assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
     }
 }

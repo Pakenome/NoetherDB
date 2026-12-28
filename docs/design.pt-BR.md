@@ -186,7 +186,8 @@ Nenhuma da fase 1.
 
 - TLS (D12). Por isso, o servidor só escuta em `127.0.0.1` e não tem opção para mudar isso. As senhas passam pela conexão local sem criptografia.
 - As permissões não valem com `--no-login`: qualquer programa do computador pode ler e gravar todos os namespaces.
-- Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas hoje só comandos locais mudam usuários e acessos, com o servidor parado.
+- Administração pela rede e, com ela, os papéis de administração de D13. O administrador do servidor fica registrado, mas o programa só muda usuários e acessos por comandos locais, com o servidor parado.
+- Usar pelo programa as mudanças com o servidor ligado (D13). Só a biblioteca as tem.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Mudar a cota de um namespace (D2) com o servidor ligado, e um registro de quem a mudou.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
@@ -194,7 +195,7 @@ Nenhuma da fase 1.
 Obrigatório antes de aceitar conexões de fora:
 
 - Da lista acima: TLS.
-- Retirar um acesso, trocar uma senha e remover um usuário ou um namespace com o servidor ligado, valendo para as conexões já abertas.
+- Criar um usuário, e criar ou remover um namespace, com o servidor ligado. Dar e retirar acesso, trocar uma senha e remover um usuário já funcionam (D13).
 - Registrar qual pessoa fez cada mudança. Hoje toda mudança é do operador local.
 - Uma solução para o bloqueio de login entre usuários que dividem um IP (D13).
 
@@ -283,7 +284,7 @@ Senhas e login:
   - Quem desconecta durante a espera, ou fecha só o seu lado de envio, fica sem resposta, devolve a vaga da conexão na hora, e encontra a mesma espera quando volta. Se o cliente já tinha enviado algo depois do login, o servidor só percebe no fim da espera.
   - O servidor lembra até 10.000 pares de usuário e IP, e esquece primeiro os mais antigos.
 - Usuário inexistente também passa por uma verificação, para que o tempo de resposta não revele quais nomes existem.
-- Os hashes são lidos uma vez, quando o servidor inicia. Ele se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.
+- Os hashes são lidos quando o servidor inicia, e o de um usuário de novo depois de uma mudança dele. O servidor se recusa a iniciar se um estiver danificado ou tiver outros parâmetros, porque levaria um tempo diferente.
 
 Permissões:
 
@@ -300,7 +301,7 @@ Permissões:
 - A checagem fica em um só ponto, antes de a requisição chegar ao storage. Um namespace negado, interno ou que não existe recebe ali a mesma resposta.
 - Só as mudanças de acesso são guardadas, em um namespace interno, numeradas a partir de zero. O acesso de cada usuário é a soma delas. Assim, a mudança e o registro dela são uma única escrita, e uma queda não pode deixar um sem o outro.
 - Cada mudança traz o próprio número, e a contagem das mudanças fica em outro namespace interno: zero antes da primeira, e atualizada depois de cada uma.
-- As mudanças são lidas uma vez, quando o servidor inicia. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
+- As mudanças são lidas quando o servidor inicia, e de novo a cada mudança feita com ele ligado. Ele se recusa a iniciar se uma estiver danificada, faltando, copiada ou trocada de lugar, ou se a contagem faltar ou não bater, porque um acesso retirado poderia ter voltado. Isso inclui a última mudança. Os comandos locais recusam o mesmo.
 - Ele também recusa mudanças que nenhum comando faz depois das anteriores, como remover o administrador, criar um usuário que já tem mudanças ou mudar um que foi removido. Nada é apagado antes de todas as mudanças serem aceitas. **Limite:** a criação dos usuários mais antigos não foi registrada, então, nos bancos deles, uma mudança para um nome que nunca existiu só é percebida se precisar de um usuário guardado.
 - Uma mudança a mais que a contagem é o que sobra de uma queda entre as duas gravações, também depois da primeira. Ela é aceita, e a contagem é corrigida antes de qualquer outra mudança. Até lá, a perda só dessa mudança não seria percebida.
 - **Limites:** o servidor não percebe
@@ -320,7 +321,14 @@ Permissões:
 - Se a criação do administrador do servidor foi interrompida, e uma versão de antes das permissões criou depois outro usuário, os comandos recusam qualquer outra mudança de usuários e acessos até o `create-user` terminar o administrador.
 - **Limite:** um usuário guardado tem só o hash, e não o número da mudança dele. Então, se só a página dos usuários voltar a um estado anterior, uma senha antiga volta a funcionar, inclusive a de um usuário removido cujo nome foi criado de novo, e nada mostra isso.
 - Um servidor com permissões, mas de antes desses registros, se recusa a iniciar com um banco que os tenha. Os de antes das permissões o abrem e ignoram tudo, como dito acima.
-- Uma mudança feita por comando local tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
+- **Mudanças com o servidor ligado:** a biblioteca pode dar e retirar acesso, trocar uma senha e remover um usuário, valendo para as conexões já abertas. Cada mudança é primeiro guardada, com as mesmas regras e o mesmo registro dos comandos locais, e depois o servidor lê aquele usuário de novo. Elas são feitas uma por vez.
+  - **Quando vale:** depois que a mudança retorna, nenhuma requisição é aceita com o acesso de antes. Uma requisição é aceita quando a permissão dela é conferida, logo depois de chegar inteira. A conferência e a mudança usam a mesma trava, então não há um momento entre as duas.
+  - **Requisições em andamento quando um acesso é retirado:** as já aceitas continuam e são respondidas, mesmo que ainda estejam na fila. Assim, uma escrita aceita antes pode chegar ao disco depois que a mudança retornou. Recusá-las não desfaria as que já estão no storage, e o cliente não saberia distinguir os dois casos. Os limites de D11 dizem quantas podem existir.
+    - **Limite:** um `get` ou `range_scan` aceito antes também pode terminar depois que a mudança retornou, e devolver um valor gravado depois dela. Não há prazo para isso se o disco estiver lento. Para cortar também as respostas, troque a senha ou remova o usuário.
+  - **Senha nova ou usuário removido:** todas as conexões do usuário são fechadas, sem esperar as respostas. Repetir a mesma senha também as fecha. Uma requisição ainda na fila é descartada quando chega a vez dela, e uma que uma thread já pegou termina sem resposta. Até lá, ela ainda conta na parte da fila daquele usuário (D10), também para conexões novas. Então uma escrita pode ter sido feita ou não, como em qualquer conexão que cai. Um login que estava sendo conferido com a senha antiga é recusado, ou a conexão dele é fechada.
+  - **Se uma mudança falhar,** ela pode ter sido guardada ou não. O servidor lê o usuário de novo mesmo assim, e aplica o que está guardado. Se não conseguir ler, fecha as conexões do usuário, que fica de fora até uma mudança dele funcionar ou o servidor iniciar de novo.
+  - **Custo:** cada mudança lê o registro inteiro de novo, então demora mais conforme ele cresce. As requisições não esperam essa leitura.
+- Uma mudança feita por comando local, ou pela biblioteca com o servidor ligado, tem "local operator" como autor, porque o servidor não sabe quem está usando o computador.
 - Usuários de antes das permissões mantêm a senha e começam sem acesso. Se houver só um, ele é o administrador do servidor.
 - Credenciais ficam em uma área interna, inacessível pela API de dados: um namespace do mesmo banco cujo nome começa com um byte zero. O servidor responde a requisições para qualquer nome assim como se ele não existisse, com ou sem login.
 
