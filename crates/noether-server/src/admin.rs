@@ -7,6 +7,20 @@ use noether_server::{Action, Change, NamespaceInfo, Rights, UserInfo};
 use noether_storage::PAGE_SIZE;
 
 const DAY: u64 = 24 * 60 * 60;
+const OUTDATED: &str = "the stored password is not from the last change of it; use set-password";
+
+/// What the operator has to know when the server starts, one line for each user.
+pub(crate) fn left_out(users: &[UserInfo]) -> String {
+    let mut text = String::new();
+    for user in users.iter().filter(|user| !user.has_current_password) {
+        let name = name(user.name.as_bytes());
+        line(
+            &mut text,
+            format_args!("warning: {name} cannot log in: {OUTDATED}"),
+        );
+    }
+    text
+}
 
 pub(crate) fn users(users: &[UserInfo]) -> String {
     let mut text = String::new();
@@ -27,6 +41,9 @@ pub(crate) fn users(users: &[UserInfo]) -> String {
         }
         if user.access.is_empty() {
             line(&mut text, format_args!("  no access to any namespace"));
+        }
+        if !user.has_current_password {
+            line(&mut text, format_args!("  cannot log in: {OUTDATED}"));
         }
     }
     text
