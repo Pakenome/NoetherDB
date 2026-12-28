@@ -318,11 +318,26 @@ impl<'a, D: Dir> Tree<'a, D> {
         };
         let first = id - id % CHECKED_ROOTS;
         let range = first..first.saturating_add(CHECKED_ROOTS);
-        let (start, end) = (quota_key(range.start), quota_key(range.end));
-        let (start, end) = (Bound::Included(&start[..]), Bound::Excluded(&end[..]));
-        let (scan, _) = self.scan(start, end, usize::MAX, usize::MAX)?;
-        let roots = scan.items.iter().filter_map(|(key, _)| quota_root(key));
-        *old.found.borrow_mut() = roots.collect();
+        let (mut from, end) = (quota_key(range.start), quota_key(range.end));
+        let mut found = Vec::new();
+        // Only the keys, since a damaged quota has to go away too.
+        loop {
+            let (mut roots, next) = self.pager.run(|| {
+                let leaf = self.leaf(&from)?;
+                let page = &leaf.latch.page;
+                let (Ok(first) | Err(first)) = page.find(&from);
+                let keys = (first..page.count()).map(|i| page.key(i));
+                let keys = keys.take_while(|key| *key < &end[..]);
+                let roots: Vec<PageId> = keys.filter_map(quota_root).collect();
+                Ok((roots, leaf.end))
+            })?;
+            found.append(&mut roots);
+            match next {
+                Some(next) if next < end => from = next,
+                _ => break,
+            }
+        }
+        *old.found.borrow_mut() = found;
         *old.checked.borrow_mut() = range;
         Ok(())
     }
@@ -352,8 +367,11 @@ impl<'a, D: Dir> Tree<'a, D> {
         }
     }
 
-    /// Removes a small value from a tree that an operation is changing. `changes` has
+    /// Removes a quota from the catalog, which an operation is changing. `changes` has
     /// its changes so far, and `latched` the other pages on the way to `key`.
+    ///
+    /// Only a damaged quota has pages outside the leaf. They could belong to something
+    /// else, so they are not freed, and `verify` counts them as leaked if they do not.
     ///
     /// The latches of the pages that it returns must be kept until the commit.
     fn remove_too(
@@ -384,9 +402,6 @@ impl<'a, D: Dir> Tree<'a, D> {
         let mut at = way.pop().ok_or(Stop::Restart)?;
         // Without it, it was of a tree that was still being freed.
         if let Ok(i) = changes[at].page.find(key) {
-            if let Value::Overflow(_) = changes[at].page.value(i) {
-                return Err(corrupt(changes[at].page.id(), "bad quota").into());
-            }
             changes[at].page.remove_cell(i);
             is_changed[at] = true;
             // The new entry is in the tree, so the root always keeps something.
