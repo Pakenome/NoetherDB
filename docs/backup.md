@@ -36,13 +36,13 @@ cargo run --release -p noether-server -- verify --dir my-copy
 It reads every page in use, and shows the namespaces, how many keys each one has, and how many users and changes there are. It never shows keys or values, and never creates a database.
 
 - **It changes the files.** Opening a database recovers its log, if needed, and closing it writes the result. The contents stay the same, except for an incomplete end of the log, which is cut.
-- **Exit code:** 0 if all is right, 2 if the end of the log was incomplete and was cut, and 1 for anything else, such as damage, a directory without a database, one in use, or one of a newer version.
+- **Exit code:** 0 if no damage was found, 2 if the end of the log was incomplete and was cut, and 1 for anything else, such as damage, a directory without a database, one in use, or one of a newer version.
 - **An incomplete end** is normal after a crash: it is a write that was never confirmed. It can also be damage to the last confirmed one. In a copy of a database that was closed, it is never normal: make another copy. It is cut the first time, so the next `verify` does not show it.
 
-**What it cannot tell:**
+**No damage found does not mean that the copy is right.** It does not check:
 
-- whether the copy is recent, or of the right database: look at the namespaces and at how many keys they have;
-- whether all the files are from the same copy. For instance, an older `data` with the other files from a newer copy can be accepted, without what was written in between.
+- whether all the files are from the same moment. An older `data` with the other files from a newer copy can be accepted, without what was written in between, even if it was confirmed. So always copy the whole directory at once, with the server stopped;
+- whether the copy is recent, or of the right database: look at the namespaces and at how many keys they have.
 
 ## Restoring
 

@@ -155,19 +155,21 @@ pub(crate) fn verified(
                  of a namespace: see if one is missing above\n";
     }
     match cut {
-        None => text += "every page in use is right\n",
+        None => text += "no damage found in the pages in use\n",
         Some(bytes) => line(
             &mut text,
             format_args!(
-                "warning: every page in use is right, but the end of the log was incomplete, \
+                "warning: no damage found in the pages in use, but the end of the log was incomplete, \
                  and {bytes} bytes were cut. After a crash, that is a write that was never \
                  confirmed. It can also be damage to the last confirmed one. It is cut now, \
                  so another verify will not show it"
             ),
         ),
     }
-    text += "this does not tell whether a copy is recent, nor whether it is of the right \
-             database\n";
+    // Never that the copy is right: this cannot see all that can be wrong.
+    text += "not checked: whether all the files are from the same moment, as an older data file \
+             can be accepted and lack newer writes; whether a copy is recent; and whether it is \
+             of the right database\n";
     text
 }
 

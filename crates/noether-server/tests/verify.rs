@@ -119,8 +119,15 @@ fn a_right_database_and_its_copy_are_accepted() {
         let (code, shown) = verify(dir);
         assert_eq!(code, 0, "{shown}");
         assert!(shown.contains(CONTENTS), "{shown}");
-        assert!(shown.contains("every page in use is right\n"), "{shown}");
-        for note in ["changes the files", "whether a copy is recent"] {
+        assert!(
+            shown.contains("no damage found in the pages in use\n"),
+            "{shown}"
+        );
+        for note in [
+            "changes the files",
+            "not checked: whether all the files",
+            "a copy is recent",
+        ] {
             assert!(shown.contains(note), "{shown}");
         }
         assert!(!shown.contains("were cut") && !shown.contains("nothing uses"));
@@ -257,7 +264,7 @@ fn an_incomplete_end_of_the_log_has_its_own_code() {
         "{shown}"
     );
     assert!(shown.contains("\"two\": keys: 2\n"), "{shown}");
-    assert!(!shown.contains("is right\n"), "{shown}");
+    assert!(!shown.contains("in the pages in use\n"), "{shown}");
     // As it said, only once.
     assert_eq!(verify(&folder.0).0, 0);
 
@@ -300,7 +307,7 @@ fn damage_is_found_and_nothing_else_is_said() {
             "{shown}"
         );
         assert!(
-            !shown.contains("is right") && !shown.contains("keys:"),
+            !shown.contains("no damage") && !shown.contains("keys:"),
             "{shown}"
         );
         // Seeing it does not hide it.
@@ -314,9 +321,7 @@ fn damage_is_found_and_nothing_else_is_said() {
     assert_eq!(code, 1, "{shown}");
 }
 
-/// Files of two moments do not go together. Not all of these mixtures can be noticed: the
-/// older data file with the rest from a database that was closed later is accepted, without
-/// what is newer. The documentation says so.
+/// Files of two moments do not go together.
 #[test]
 fn an_older_control_file_or_log_is_refused() {
     let folder = closed();
@@ -339,6 +344,25 @@ fn an_older_control_file_or_log_is_refused() {
         let (code, shown) = verify(&mixed.0);
         assert_eq!(code, 1, "{part}: {shown}");
     }
+}
+
+/// **A limit:** the older data file is accepted with the rest from a database that was closed
+/// later, without what is newer. So the command can never say that everything was checked.
+#[test]
+fn an_older_data_file_is_not_noticed_and_the_command_says_so() {
+    let folder = closed();
+    let old = copy(&folder.0);
+    let db = folder.open();
+    let app = db.namespace(b"app").unwrap().unwrap();
+    app.put(b"newer", b"").unwrap();
+    drop(app);
+    db.close().unwrap();
+    let mixed = copy(&folder.0);
+    fs::copy(old.0.join("data"), mixed.0.join("data")).unwrap();
+    let (code, shown) = verify(&mixed.0);
+    assert_eq!(code, 0, "{shown}");
+    let limit = "not checked: whether all the files are from the same moment";
+    assert!(shown.contains(limit), "{shown}");
 }
 
 #[test]
@@ -396,7 +420,7 @@ fn a_newer_version_is_refused_and_stays_the_same() {
     drop(changes);
     db.close().unwrap();
     let (code, shown) = verify(&folder.0);
-    assert!(code == 1 && !shown.contains("is right"), "{shown}");
+    assert!(code == 1 && !shown.contains("no damage"), "{shown}");
 }
 
 /// The interrupted removal of a namespace is not damage.

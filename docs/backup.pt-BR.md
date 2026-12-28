@@ -36,13 +36,13 @@ cargo run --release -p noether-server -- verify --dir my-copy
 Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um tem, e quantos usuários e mudanças existem. Nunca mostra chaves nem valores, e nunca cria um banco.
 
 - **Ele muda os arquivos.** Abrir um banco recupera o log, se preciso, e fechá-lo grava o resultado. O conteúdo continua o mesmo, exceto por um fim de log incompleto, que é cortado.
-- **Código de saída:** 0 se está tudo certo, 2 se o fim do log estava incompleto e foi cortado, e 1 para qualquer outra coisa, como dano, uma pasta sem banco, um banco em uso ou de uma versão mais nova.
+- **Código de saída:** 0 se nenhum dano foi encontrado, 2 se o fim do log estava incompleto e foi cortado, e 1 para qualquer outra coisa, como dano, uma pasta sem banco, um banco em uso ou de uma versão mais nova.
 - **Um fim incompleto** é normal depois de uma queda: é uma escrita que nunca foi confirmada. Também pode ser dano na última confirmada. Na cópia de um banco que foi fechado, nunca é normal: faça outra cópia. Ele é cortado na primeira vez, então o próximo `verify` não o mostra.
 
-**O que ele não sabe dizer:**
+**Nenhum dano encontrado não quer dizer que a cópia está certa.** Ele não confere:
 
-- se a cópia é recente, ou do banco certo: veja os namespaces e quantas chaves eles têm;
-- se todos os arquivos são da mesma cópia. Por exemplo, um `data` mais antigo com os outros arquivos de uma cópia mais nova pode ser aceito, sem o que foi gravado entre as duas.
+- se todos os arquivos são do mesmo momento. Um `data` mais antigo com os outros arquivos de uma cópia mais nova pode ser aceito, sem o que foi gravado entre as duas, mesmo que confirmado. Então copie sempre a pasta inteira de uma vez, com o servidor parado;
+- se a cópia é recente, ou do banco certo: veja os namespaces e quantas chaves eles têm.
 
 ## Restaurar
 

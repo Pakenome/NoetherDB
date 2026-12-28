@@ -82,9 +82,10 @@ list-changes            shows every change of users and access, from the oldest
 verify                  checks every page of a database, such as a copy, and shows its
                         namespaces and how many keys each one has. It never creates a
                         database, but opening one recovers its log, which changes the
-                        files. It cannot tell whether a copy is recent. The exit code
-                        is 0 if all is right, 2 if the end of the log was incomplete
-                        and was cut, and 1 for anything else";
+                        files. It cannot tell whether a copy is recent, nor always
+                        whether its files are from the same moment. The exit code is
+                        0 if no damage was found, 2 if the end of the log was
+                        incomplete and was cut, and 1 for anything else";
 
 const NO_DATABASE: &str = "there is no database in this directory, or part of it is missing";
 
