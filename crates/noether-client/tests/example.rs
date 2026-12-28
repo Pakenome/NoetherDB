@@ -117,6 +117,9 @@ async fn left(client: &Client) -> Vec<Vec<u8>> {
 async fn program(args: [&str; 4]) -> Output {
     let mut command = Command::new(env!("CARGO"));
     command.args(["run", "--quiet", "--locked", "--offline"]);
+    // Where this test was built, even if that was chosen in the command line.
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    command.arg("--target-dir").arg(target);
     command.args(["--package", "noether-client", "--example", "basics", "--"]);
     command.args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
     command.stdin(Stdio::null());
