@@ -47,7 +47,7 @@ pub struct Options {
     /// Pages of 4 KiB kept in memory.
     pub cache_pages: usize,
     /// Size of the log at which writes wait for a checkpoint. A checkpoint starts
-    /// at half of it. The log can pass it by a few batches.
+    /// at half of it. The log can pass it, more so with many writes at the same time.
     pub max_log_size: u64,
     /// Longest time that the confirmation of a write is held back, when the log is at
     /// its largest size. It is zero until three quarters of that size, and grows
