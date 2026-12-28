@@ -588,3 +588,79 @@ fn works_on_the_real_file_system() {
     }
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+/// Files on a real disk, whose errors are not the ones of the simulated one.
+#[test]
+fn a_damaged_data_file_is_still_told_as_damage() {
+    let folder = std::env::temp_dir().join(format!("noether-damage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let open = || Db::open(&folder, options());
+    let db = open().unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    let path = folder.join("data");
+    let good = std::fs::read(&path).unwrap();
+    let read = || match open() {
+        Ok(db) => {
+            let found = db
+                .namespace(b"a")
+                .and_then(|space| space.unwrap().get(b"k"));
+            db.close().unwrap();
+            found
+        }
+        Err(e) => Err(e),
+    };
+    for len in [0, 1, PAGE - 1, PAGE, PAGE + 1, 2 * PAGE, 2 * PAGE + 1] {
+        std::fs::write(&path, &good[..len]).unwrap();
+        assert!(is_corrupt(read()), "{len}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(is_corrupt(read()));
+    let used = good
+        .chunks(PAGE)
+        .take_while(|page| page.iter().any(|b| *b != 0));
+    for at in 1..used.count() {
+        let mut bytes = good.clone();
+        bytes[at * PAGE + 100] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(is_corrupt(read()), "page {at}");
+    }
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(read().unwrap().unwrap(), b"v");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Another program holds the file, which says nothing about what is in it.
+#[cfg(windows)]
+#[test]
+fn a_data_file_in_use_by_another_program_is_not_told_as_damage() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = std::env::temp_dir().join(format!("noether-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let open = || Db::open(&folder, options());
+    let db = open().unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"v").unwrap();
+    db.close().unwrap();
+    // It cannot be opened, and then it can be opened but not read.
+    for is_shared in [false, true] {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true);
+        if !is_shared {
+            how.share_mode(0);
+        }
+        let held = how.open(folder.join("data")).unwrap();
+        if is_shared {
+            held.lock().unwrap();
+        }
+        assert!(matches!(open(), Err(Error::Io(_))), "{is_shared}");
+        drop(held);
+        let db = open().unwrap();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        assert_eq!(space.get(b"k").unwrap().unwrap(), b"v");
+        db.close().unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
