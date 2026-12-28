@@ -111,10 +111,23 @@ pub enum Later {
     Record,
 }
 
+/// Limit of a quota, in pages.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    Exactly(u64),
+    /// This many more, or fewer, than the namespace needs.
+    Near(i64),
+}
+
 #[derive(Clone, Debug)]
 pub enum Step {
     Create(u8),
     Remove(u8),
+    /// Sets or changes the quota of a namespace, or takes it away.
+    Quota(u8, Option<Limit>),
+    /// One write at a time, looking at the quota after each one. In the end, it can
+    /// delete everything, and write once more.
+    Fill(Vec<Write>, bool),
     /// All of them start before any is waited for. The last ones may not be waited for.
     Write(Vec<Write>, usize),
     Get(u8, Key),
@@ -196,6 +209,13 @@ impl Plan {
             let step = maker.later();
             steps.insert(at.min(steps.len()), step);
         }
+        // The same here.
+        maker.rng = Rng(Rng(seed ^ QUOTAS).next());
+        for _ in 0..[0, 0, 1, 2][maker.rng.below(4)] {
+            let at = maker.params.spaces + 1 + maker.rng.below(count);
+            let at = at.min(steps.len());
+            steps.splice(at..at, maker.quotas());
+        }
         Plan {
             seed,
             params: maker.params,
@@ -203,6 +223,9 @@ impl Plan {
         }
     }
 }
+
+/// Tells its random numbers apart.
+const QUOTAS: u64 = 0x7175_6f74_6173;
 
 struct Maker {
     rng: Rng,
@@ -349,6 +372,64 @@ impl Maker {
                 _ => Failure::CutAtSync(1),
             }),
         }
+    }
+
+    fn limit(&mut self) -> Limit {
+        match self.rng.below(4) {
+            0 => Limit::Exactly(self.rng.below(40) as u64),
+            _ => Limit::Near(self.rng.below(40) as i64 - 10),
+        }
+    }
+
+    /// Writes to one namespace, large enough to use up a quota.
+    fn filling(&mut self, space: u8) -> Vec<Write> {
+        let mut writes = Vec::new();
+        for _ in 0..3 + self.rng.below(20) {
+            let len = match self.rng.below(8) {
+                0 => MAX_VALUE,
+                1 | 2 => self.rng.below(300),
+                3 => 900 + self.rng.below(150),
+                _ => self.rng.below(16_000),
+            };
+            self.tag += 1;
+            let tag = self.tag;
+            let key = self.key();
+            let value = (self.rng.below(5) > 0).then_some(Value { tag, len });
+            writes.push(Write { space, key, value });
+        }
+        writes
+    }
+
+    /// A namespace gets a quota, and several things happen to it.
+    fn quotas(&mut self) -> Vec<Step> {
+        let space = self.space();
+        let mut steps = vec![Step::Create(space), Step::Quota(space, Some(self.limit()))];
+        for _ in 0..2 + self.rng.below(7) {
+            if self.rng.below(4) == 0 {
+                let after = self.rng.below(8);
+                steps.push(Step::Fail(match self.rng.below(5) {
+                    0 | 1 => Failure::CutAtWrite(after),
+                    2 | 3 => Failure::CutAtSync(after),
+                    _ => self.failure(8),
+                }));
+            }
+            match self.rng.below(16) {
+                0..=4 => {
+                    let writes = self.filling(space);
+                    steps.push(Step::Fill(writes, self.rng.below(3) == 0));
+                }
+                5..=8 => {
+                    let left = [0, 1, 5][self.rng.below(3)];
+                    steps.push(Step::Write(self.filling(space), left));
+                }
+                9..=11 => steps.push(Step::Quota(space, Some(self.limit()))),
+                12 => steps.push(Step::Quota(space, None)),
+                13 => steps.push(Step::Close),
+                14 => steps.push(Step::Cut(self.rng.next())),
+                _ => steps.extend([Step::Remove(space), Step::Create(space)]),
+            }
+        }
+        steps
     }
 
     fn later(&mut self) -> Step {

@@ -11,6 +11,11 @@
 //! - `verify`: without damage, `verify` finds nothing, not even a lost page.
 //! - `damage`: with damage, it refuses to open, or tells which read is damaged, or tells
 //!   that the log was cut, and then only the last batch may be missing (D8).
+//! - `quotas`: the limit of a namespace is as durable as a write, and its count of pages is
+//!   the real one, also right after a recovery. A write is refused only if it needs more
+//!   pages than there are left, and then changes nothing. The count goes over the limit
+//!   only when the limit was set below it, and then it does not grow. A delete is never
+//!   refused.
 //! - `versions`: with something of a later version that it needs, it refuses to open with
 //!   an error of its own, and changes no file. Without that, `opens` and `durable` hold.
 
@@ -18,13 +23,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::time::Duration;
 
-use noether_storage::{Db, Error, MAX_KEY, MAX_VALUE, Namespace, Options};
+use noether_storage::{Db, Error, MAX_KEY, MAX_VALUE, Namespace, Options, PAGE_SIZE, Quota};
 
 use crate::common::{Disk, Rng};
 use crate::later;
 use crate::plan::{
-    Before, Damage, Failure, Key, Later, Plan, RESERVE, Range, Space, Step, Target, Value, Which,
-    Write,
+    Before, Damage, Failure, Key, Later, Limit, Plan, RESERVE, Range, Space, Step, Target, Value,
+    Which, Write,
 };
 
 /// Cases that a full run has to go through.
@@ -45,6 +50,16 @@ pub const EXPECTED: &[&str] = &[
     "power_cut_at_sync",
     "power_cut_at_write",
     "power_cut_between_operations",
+    "quota_change_kept",
+    "quota_change_lost",
+    "quota_changed",
+    "quota_counted_after_opening",
+    "quota_over_the_limit",
+    "quota_refused",
+    "quota_refused_in_empty_namespace",
+    "quota_set",
+    "quota_taken_away",
+    "quota_used_again",
     "read_failed",
     "refused_key",
     "refused_value",
@@ -92,17 +107,89 @@ impl From<Error> for Stop {
     }
 }
 
+/// What a namespace has.
+#[derive(Clone)]
+struct Held {
+    keys: BTreeMap<Vec<u8>, Value>,
+    /// Of its quota.
+    limit: Option<u64>,
+    /// The most pages that it can have in use with that limit.
+    most: u64,
+}
+
+impl Held {
+    fn new() -> Held {
+        Held {
+            keys: BTreeMap::new(),
+            limit: None,
+            most: u64::MAX,
+        }
+    }
+
+    /// Pages of the large values. The rest depends on how the tree was split.
+    fn large_pages(&self) -> u64 {
+        self.keys.iter().map(|(k, v)| large_pages(k, v.len)).sum()
+    }
+
+    fn set_limit(&mut self, limit: Option<u64>) {
+        self.most = match (self.limit, limit) {
+            // What was over the old limit can stay.
+            (Some(_), Some(limit)) => self.most.max(limit),
+            _ => u64::MAX,
+        };
+        self.limit = limit;
+    }
+
+    /// Whether it can have this many pages in use. From now on, it can only go down to
+    /// the limit.
+    fn check_use(&mut self, used: u64) -> Result<(), Stop> {
+        let least = 1 + self.large_pages();
+        let is_wrong = used < least || (self.keys.is_empty() && used != least);
+        if is_wrong {
+            return broken("quotas", format!("it counts {used} pages, not {least}"));
+        }
+        if used > self.most {
+            let most = self.most;
+            return broken("quotas", format!("{used} pages in use, and not {most}"));
+        }
+        if let Some(limit) = self.limit {
+            self.most = used.max(limit);
+        }
+        Ok(())
+    }
+}
+
+/// Pages that only this value uses, as in the format of the data file.
+fn large_pages(key: &[u8], len: usize) -> u64 {
+    // Up to here, it is with the keys.
+    if 6 + key.len() + len <= 1000 {
+        return 0;
+    }
+    let room = PAGE_SIZE - 40 - 16;
+    1 + len.saturating_sub(room).div_ceil(room - 8) as u64
+}
+
+/// A write can also split a page of each level, and add one.
+const SPLITS: u64 = 6;
+
 /// Namespaces, with their keys and values.
-type Contents = BTreeMap<u8, BTreeMap<Vec<u8>, Value>>;
+type Contents = BTreeMap<u8, Held>;
 /// The same, as read.
-type Found = BTreeMap<u8, BTreeMap<Vec<u8>, Vec<u8>>>;
+type Found = BTreeMap<u8, FoundSpace>;
+
+#[derive(Default)]
+struct FoundSpace {
+    keys: BTreeMap<Vec<u8>, Vec<u8>>,
+    quota: Option<Quota>,
+}
 
 fn is_same(found: &Found, contents: &Contents) -> bool {
     found.len() == contents.len()
         && found.iter().zip(contents).all(|(found, expected)| {
             found.0 == expected.0
-                && found.1.len() == expected.1.len()
-                && found.1.iter().zip(expected.1).all(is_same_item)
+                && found.1.quota.map(|quota| quota.limit) == expected.1.limit
+                && found.1.keys.len() == expected.1.keys.len()
+                && found.1.keys.iter().zip(&expected.1.keys).all(is_same_item)
         })
 }
 
@@ -120,6 +207,11 @@ fn difference(found: &Found, contents: &Contents) -> String {
             all.push(format!("namespace {name} {what}"));
             continue;
         };
+        if found.quota.map(|quota| quota.limit) != keys.limit {
+            let (found, limit) = (found.quota, keys.limit);
+            all.push(format!("{name}: found {found:?}, expected {limit:?}"));
+        }
+        let (found, keys) = (&found.keys, &keys.keys);
         for key in found.keys().chain(keys.keys()).collect::<BTreeSet<_>>() {
             let (found, expected) = (found.get(key), keys.get(key));
             if found.cloned() != expected.map(|value| value.bytes()) {
@@ -197,7 +289,9 @@ fn read_all(db: &Db<Disk>, limit: usize) -> Result<Found, Stop> {
         let Some(space) = db.namespace(&[name])? else {
             return broken("reads", "a namespace of the list does not exist");
         };
-        read_space(&space, limit, found.entry(name).or_default())?;
+        let found = found.entry(name).or_default();
+        read_space(&space, limit, &mut found.keys)?;
+        found.quota = space.quota()?;
     }
     Ok(found)
 }
@@ -227,6 +321,7 @@ pub fn run(plan: &Plan) -> Outcome {
         space: (Space::Enough, 0),
         counts: BTreeMap::new(),
         operations: 0,
+        refusals: 0,
     };
     let violation = match world.run() {
         Ok(()) => None,
@@ -266,6 +361,8 @@ struct World<'p> {
     space: (Space, u64),
     counts: BTreeMap<&'static str, u64>,
     operations: u64,
+    /// Writes that a quota refused.
+    refusals: u64,
 }
 
 impl World<'_> {
@@ -278,7 +375,8 @@ impl World<'_> {
     }
 
     fn value(&self, write: &Write) -> Option<Value> {
-        self.model().get(&write.space)?.get(&write.key.0).copied()
+        let held = self.model().get(&write.space)?;
+        held.keys.get(&write.key.0).copied()
     }
 
     fn batch(&self) -> u64 {
@@ -428,7 +526,18 @@ impl World<'_> {
                     self.syncs_at_opening = self.disks.1.syncs();
                     let cut = db.discarded().is_some();
                     let limit = 1 + self.rng.below(50);
-                    let found = read_all(&db, limit);
+                    let found = read_all(&db, limit).and_then(|found| {
+                        // Before anything else can change the counts.
+                        if found.values().any(|space| space.quota.is_some()) {
+                            match db.verify_shared() {
+                                Err(e) if is_damage(&e) => {
+                                    return broken("quotas", format!("after opening: {e}"));
+                                }
+                                report => _ = report?,
+                            }
+                        }
+                        Ok(found)
+                    });
                     self.db = Some(db);
                     if cut {
                         self.count("tail_cut");
@@ -474,8 +583,31 @@ impl World<'_> {
             });
         }
         // From now on it is durable, since it was read.
+        // Of the namespaces that are in both.
+        let has_other_limits = |one: usize, other: usize| {
+            let other = &self.possible[other];
+            let mut one = self.possible[one].iter();
+            one.any(|(name, held)| {
+                other
+                    .get(name)
+                    .is_some_and(|other| other.limit != held.limit)
+            })
+        };
+        let (is_lost, is_kept) = (has_other_limits(at, last), has_other_limits(0, at));
+        if is_lost {
+            self.count("quota_change_lost");
+        }
+        if is_kept {
+            self.count("quota_change_kept");
+        }
         self.settle(at);
         self.possible.truncate(1);
+        for (name, found) in found {
+            if let (Some(quota), Some(held)) = (found.quota, self.possible[0].get_mut(name)) {
+                held.check_use(quota.used)?;
+                self.count("quota_counted_after_opening");
+            }
+        }
         Ok(())
     }
 
@@ -531,14 +663,15 @@ impl World<'_> {
 
     fn check(&mut self, db: &Db<Disk>) -> Result<(), Stop> {
         let limit = 1 + self.rng.below(50);
-        if !is_same(&read_all(db, limit)?, self.model()) {
+        let found = read_all(db, limit)?;
+        if !is_same(&found, self.model()) {
             return broken("reads", "the contents are not the ones that were written");
         }
-        for (name, keys) in self.model() {
+        for (name, held) in self.model() {
             let Some(space) = db.namespace(&[*name])? else {
                 return broken("reads", "a namespace is missing");
             };
-            for (key, value) in keys {
+            for (key, value) in &held.keys {
                 if space.get(key)? != Some(value.bytes()) {
                     return broken("reads", "a value is not the one that was written");
                 }
@@ -548,11 +681,25 @@ impl World<'_> {
             Err(e) if is_damage(&e) => return broken("verify", e.to_string()),
             report => report?,
         };
-        let keys: usize = self.model().values().map(BTreeMap::len).sum();
-        if (report.keys, report.leaked) != (keys as u64, 0) {
+        let keys: usize = self.model().values().map(|held| held.keys.len()).sum();
+        if (report.keys, report.leaked, report.orphan_quotas) != (keys as u64, 0, 0) {
             return broken("verify", format!("{keys} keys, but {report:?}"));
         }
+        for (name, found) in &found {
+            if let Some(quota) = found.quota {
+                self.check_use(*name, quota)?;
+            }
+        }
         Ok(())
+    }
+
+    fn check_use(&mut self, name: u8, quota: Quota) -> Result<(), Stop> {
+        if quota.used > quota.limit {
+            self.count("quota_over_the_limit");
+        }
+        let last = self.possible.last_mut().expect("there is always one");
+        let held = last.get_mut(&name).expect("it was read");
+        held.check_use(quota.used)
     }
 
     fn step(&mut self, step: &Step) -> Result<(), Stop> {
@@ -562,6 +709,8 @@ impl World<'_> {
             Step::Write(writes, left) => self.write(&db, writes, *left),
             Step::Create(name) => self.create(&db, *name),
             Step::Remove(name) => self.remove(&db, *name),
+            Step::Quota(name, limit) => self.set_quota(&db, *name, *limit),
+            Step::Fill(writes, empties) => self.fill(&db, writes, *empties),
             Step::Get(name, key) => self.get(&db, *name, &key.0),
             Step::Scan(name, range, limit) => self.scan(&db, *name, range, *limit),
             Step::Checkpoint => db
@@ -624,6 +773,7 @@ impl World<'_> {
         self.operations += writes.len() as u64 - 1;
         // With the position of its state in `possible`.
         let mut started = Vec::new();
+        let mut refused = Vec::new();
         let mut result = Ok(());
         for write in writes {
             let space = match db.namespace(&[write.space]) {
@@ -644,9 +794,13 @@ impl World<'_> {
                 ),
                 None => (space.start_delete(&write.key.0), false),
             };
+            // The answer has to wait, but it is already decided.
+            let mut is_made = false;
+            let pending = pending.map(|pending| pending.map(|()| is_made = true));
             let is_bad_key = !(1..=MAX_KEY).contains(&write.key.0.len());
             let change = |contents: &mut Contents| {
-                let keys = contents.entry(write.space).or_default();
+                let held = contents.entry(write.space).or_insert_with(Held::new);
+                let keys = &mut held.keys;
                 match write.value {
                     Some(value) => keys.insert(write.key.0.clone(), value),
                     None => keys.remove(&write.key.0),
@@ -660,17 +814,22 @@ impl World<'_> {
                 Ok(_) if is_bad_key || is_large => {
                     return broken("answers", "it accepted a key or value of the wrong size");
                 }
+                Ok(pending) if !is_made => {
+                    self.may_refuse(write)?;
+                    refused.push((self.last_growth(write.space), pending));
+                }
                 // Nothing to delete, so nothing is written: the answer only tells that
                 // the key is durably absent, and nothing about the other writes.
                 Ok(pending) if write.value.is_none() && self.value(write).is_none() => {
                     let has_key = |state: &Contents| {
                         let keys = state.get(&write.space);
-                        keys.is_some_and(|keys| keys.contains_key(&write.key.0))
+                        keys.is_some_and(|held| held.keys.contains_key(&write.key.0))
                     };
                     let last = self.possible.iter().rposition(has_key);
                     started.push((last.map_or(0, |at| at + 1), pending));
                 }
                 Ok(pending) => {
+                    self.may_accept(write)?;
                     self.may_have(change);
                     started.push((self.possible.len() - 1, pending));
                 }
@@ -687,6 +846,21 @@ impl World<'_> {
         }
         started.truncate(started.len().saturating_sub(left));
         let mut durable = 0;
+        // First, so that what they depend on was not waited for.
+        for (at, pending) in refused {
+            match pending.wait() {
+                Err(Error::QuotaExceeded) => {
+                    self.refusals += 1;
+                    self.count("quota_refused");
+                    durable = durable.max(at);
+                }
+                Ok(()) => return broken("quotas", "a write that was not made is confirmed"),
+                Err(e) => {
+                    self.settle(durable);
+                    return Err(e.into());
+                }
+            }
+        }
         for (at, pending) in started {
             match pending.wait() {
                 Ok(()) => durable = durable.max(at),
@@ -700,9 +874,182 @@ impl World<'_> {
         result
     }
 
+    /// Whether a quota can refuse this write.
+    fn may_refuse(&mut self, write: &Write) -> Result<(), Stop> {
+        let held = &self.model()[&write.space];
+        let Some(new) = write.value else {
+            return broken("quotas", "it refused a delete");
+        };
+        let Some(limit) = held.limit else {
+            return broken("quotas", "it refused a write without a quota");
+        };
+        let key = &write.key.0;
+        let (needed, len) = (large_pages(key, new.len), new.len);
+        let old = held
+            .keys
+            .get(key)
+            .map(|old| (large_pages(key, old.len), old.len));
+        // An empty namespace has one page.
+        let fits = match old {
+            // In the same place, or the same pages.
+            Some((0, old)) => needed == 0 && len <= old,
+            Some((old, _)) => needed > 0 && needed <= old,
+            None => held.keys.is_empty() && (needed == 0 || needed < limit),
+        };
+        if fits {
+            return broken(
+                "quotas",
+                "it refused a write that needs no more than it has",
+            );
+        }
+        if held.keys.is_empty() {
+            self.count("quota_refused_in_empty_namespace");
+        }
+        Ok(())
+    }
+
+    fn may_accept(&mut self, write: &Write) -> Result<(), Stop> {
+        let held = &self.model()[&write.space];
+        let (Some(limit), Some(new)) = (held.limit, write.value) else {
+            return Ok(());
+        };
+        let needed = large_pages(&write.key.0, new.len);
+        if held.keys.is_empty() && needed > 0 && needed >= limit {
+            return broken("quotas", "it made a write that is over the limit");
+        }
+        Ok(())
+    }
+
+    /// The last state that certainly took pages for this namespace, or gave them back. A
+    /// refusal depends on it (D5).
+    fn last_growth(&self, name: u8) -> usize {
+        let size = |state: &Contents| {
+            let held = state.get(&name);
+            held.map(|held| (held.keys.len(), held.large_pages()))
+        };
+        let changed = self.possible.windows(2).rposition(|pair| {
+            let (Some(old), Some(new)) = (size(&pair[0]), size(&pair[1])) else {
+                return false;
+            };
+            // One that replaces a value by a smaller one can also need a page.
+            new.1 > old.1 || (new.0 < old.0 && new.1 < old.1)
+        });
+        changed.map_or(0, |at| at + 1)
+    }
+
+    fn set_quota(&mut self, db: &Db<Disk>, name: u8, limit: Option<Limit>) -> Result<(), Stop> {
+        let (Some(space), Some(held)) = (db.namespace(&[name])?, self.model().get(&name)) else {
+            return Ok(());
+        };
+        let inline = held.keys.iter().map(|(key, value)| match value.len {
+            len if large_pages(key, len) > 0 => key.len() + 32,
+            len => key.len() + len + 8,
+        });
+        let needed = 1 + held.large_pages() + inline.sum::<usize>() as u64 / 3000;
+        let limit = limit.map(|limit| match limit {
+            Limit::Exactly(pages) => pages,
+            Limit::Near(more) => needed.saturating_add_signed(more),
+        });
+        let what = match (held.limit, limit) {
+            (_, None) => "quota_taken_away",
+            (None, _) => "quota_set",
+            _ => "quota_changed",
+        };
+        let change = |contents: &mut Contents| {
+            contents
+                .entry(name)
+                .and_modify(|held| held.set_limit(limit));
+        };
+        match space.set_quota(limit) {
+            Ok(()) => {
+                self.may_have(change);
+                self.settle_all();
+                self.count(what);
+                self.look_at_quota(&space, name).map(drop)
+            }
+            Err(e) => self.unanswered(e, change),
+        }
+    }
+
+    /// Pages in use, if it has a quota.
+    fn look_at_quota(
+        &mut self,
+        space: &Namespace<'_, Disk>,
+        name: u8,
+    ) -> Result<Option<u64>, Stop> {
+        let quota = space.quota()?;
+        if quota.map(|quota| quota.limit) != self.model()[&name].limit {
+            return broken("quotas", format!("the limit is not the one set: {quota:?}"));
+        }
+        if let Some(quota) = quota {
+            self.check_use(name, quota)?;
+        }
+        Ok(quota.map(|quota| quota.used))
+    }
+
+    fn fill(&mut self, db: &Db<Disk>, writes: &[Write], empties: bool) -> Result<(), Stop> {
+        let mut last = None;
+        for write in writes {
+            if self.fill_one(db, write)? {
+                last = Some(write);
+            }
+        }
+        let Some(last) = last.filter(|_| empties) else {
+            return Ok(());
+        };
+        let keys: Vec<_> = self.model()[&last.space].keys.keys().cloned().collect();
+        for key in keys {
+            let delete = Write {
+                key: Key(key),
+                value: None,
+                ..*last
+            };
+            self.fill_one(db, &delete)?;
+        }
+        // Whether it fits now is known exactly.
+        if !self.fill_one(db, last)? && self.value(last).is_some() {
+            self.count("quota_used_again");
+        }
+        Ok(())
+    }
+
+    /// Returns whether it was refused.
+    fn fill_one(&mut self, db: &Db<Disk>, write: &Write) -> Result<bool, Stop> {
+        let name = write.space;
+        let (Some(space), true) = (db.namespace(&[name])?, self.model().contains_key(&name)) else {
+            return Ok(false);
+        };
+        let before = self.look_at_quota(&space, name)?;
+        let old = self.value(write);
+        let refusals = self.refusals;
+        self.write(db, std::slice::from_ref(write), 0)?;
+        let after = self.look_at_quota(&space, name)?;
+        let is_refused = self.refusals > refusals;
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(is_refused);
+        };
+        if write.value.is_none() && after > before {
+            return broken("quotas", "a delete took pages");
+        }
+        if is_refused {
+            let key = &write.key.0;
+            let pages = |value: Option<Value>| value.map_or(0, |v| large_pages(key, v.len));
+            let most = (before + pages(write.value) + SPLITS).saturating_sub(pages(old));
+            let limit = self.model()[&name].limit;
+            if after != before || limit.is_some_and(|limit| most <= limit) {
+                let details = format!("refused with {before} of {limit:?}, and then {after}");
+                return broken("quotas", details);
+            }
+            if space.get(key)? != old.map(Value::bytes) {
+                return broken("quotas", "a refused write changed the value");
+            }
+        }
+        Ok(is_refused)
+    }
+
     fn create(&mut self, db: &Db<Disk>, name: u8) -> Result<(), Stop> {
         let exists = self.model().contains_key(&name);
-        let create = |contents: &mut Contents| _ = contents.insert(name, BTreeMap::new());
+        let create = |contents: &mut Contents| _ = contents.insert(name, Held::new());
         match db.create_namespace(&[name]) {
             Ok(_) if !exists => {
                 self.may_have(create);
@@ -756,7 +1103,7 @@ impl World<'_> {
     fn get(&mut self, db: &Db<Disk>, name: u8, key: &[u8]) -> Result<(), Stop> {
         let space = db.namespace(&[name])?;
         let expected = self.model().get(&name);
-        let (Some(space), Some(keys)) = (&space, expected) else {
+        let (Some(space), Some(held)) = (&space, expected) else {
             return match space.is_some() == expected.is_some() {
                 true => Ok(()),
                 false => broken("reads", "a namespace is missing, or came back"),
@@ -771,14 +1118,14 @@ impl World<'_> {
                 _ => broken("answers", "it accepted a key of the wrong size"),
             };
         }
-        if space.get(key)? != keys.get(key).map(|value| value.bytes()) {
+        if space.get(key)? != held.keys.get(key).map(|value| value.bytes()) {
             return broken("reads", "a value is not the one that was written");
         }
         Ok(())
     }
 
     fn scan(&mut self, db: &Db<Disk>, name: u8, range: &Range, limit: usize) -> Result<(), Stop> {
-        let (Some(space), Some(keys)) = (db.namespace(&[name])?, self.model().get(&name)) else {
+        let (Some(space), Some(held)) = (db.namespace(&[name])?, self.model().get(&name)) else {
             return Ok(());
         };
         let (start, end) = (range.0.as_ref(), range.1.as_ref());
@@ -791,7 +1138,7 @@ impl World<'_> {
             Err(Error::InvalidKey) if is_long(range.0) || is_long(range.1) => return Ok(()),
             scan => scan?,
         };
-        let mut expected = keys.iter().filter(|(key, _)| range.contains(&key[..]));
+        let mut expected = held.keys.iter().filter(|(key, _)| range.contains(&key[..]));
         let is_right = scan.items.len() <= limit
             && scan.items.iter().all(|(key, value)| {
                 let expected = expected.next();
@@ -991,6 +1338,8 @@ struct SeenSpace {
     /// From the first key on.
     scanned: BTreeMap<Vec<u8>, Vec<u8>>,
     is_whole: bool,
+    /// The limit, if it was told.
+    limit: Option<Option<u64>>,
 }
 
 impl Seen {
@@ -1024,7 +1373,7 @@ impl Seen {
             };
             let mut found = SeenSpace::default();
             let keys = allowed.iter().filter_map(|contents| contents.get(&name));
-            let keys: BTreeSet<_> = keys.flat_map(BTreeMap::keys).collect();
+            let keys: BTreeSet<_> = keys.flat_map(|held| held.keys.keys()).collect();
             for key in keys {
                 if let Some(value) = seen.ask(space.get(key).map_err(Stop::Error))? {
                     found.values.insert(key.clone(), value);
@@ -1032,6 +1381,8 @@ impl Seen {
             }
             let scan = read_space(&space, 5, &mut found.scanned);
             found.is_whole = seen.ask(scan)?.is_some();
+            let quota = seen.ask(space.quota().map_err(Stop::Error))?;
+            found.limit = quota.map(|quota| quota.map(|quota| quota.limit));
             seen.spaces.insert(name, Some(found));
         }
         seen.ask(db.verify_shared().map_err(Stop::Error))?;
@@ -1042,13 +1393,15 @@ impl Seen {
         let is_right_name = |names: &BTreeSet<u8>| names.iter().eq(contents.keys());
         self.names.as_ref().is_none_or(is_right_name)
             && self.spaces.iter().all(|(name, found)| {
-                let (Some(found), Some(keys)) = (found, contents.get(name)) else {
+                let (Some(found), Some(held)) = (found, contents.get(name)) else {
                     return found.is_none() && !contents.contains_key(name);
                 };
+                let keys = &held.keys;
                 let is_right = |(key, value): (&Vec<u8>, &Option<Vec<u8>>)| {
                     *value == keys.get(key).map(|value| value.bytes())
                 };
                 found.values.iter().all(is_right)
+                    && found.limit.is_none_or(|limit| limit == held.limit)
                     && found.scanned.len() <= keys.len()
                     && (!found.is_whole || found.scanned.len() == keys.len())
                     && found.scanned.iter().zip(keys).all(is_same_item)
