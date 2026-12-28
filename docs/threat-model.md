@@ -44,14 +44,14 @@ Key names are treated as sensitive data, just like values.
 | Memory or CPU exhaustion | Bounded queues, connections, and Argon2 verifications (D10, D11, D13) | Volumetric denial of service |
 | Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can delay logins. By failing on purpose with the name of someone else, they can block the logins of that person while the attack lasts. To be rethought before accepting connections from outside |
 | One user fills the whole queue | Maximum queue share per user (D10) | Several accounts combined |
-| Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
+| Full disk | Quota per namespace, WAL cap, and space reserve (D2, D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
 | Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
 | Another user reads the data directory | Owner-only access, checked at startup (D12) | No check on Windows in phase 1 |
-| Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine. Today only local commands make changes, so it does not tell which person did it |
+| Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine. Today every change is by the local operator, so it does not tell which person did it |
 | Discovery of keys or namespaces by someone who cannot read | `delete` does not report whether the key existed; same error for a nonexistent or denied namespace (D11) | Timing differences |
 | Slow or idle connections | Login, read, write, and idle deadlines (D11) | Shared IPs may hit the limit together |
 | Abusive scan | Required `limit`, with a maximum (D11) | Many valid scans still consume I/O |
-| Leak through logs | Sensitive types without `Debug`; metadata only (D14) | Sizes and times reveal usage patterns |
+| Leak through logs | Sensitive types without a `Debug` that shows them; metadata only (D14) | Sizes and times reveal usage patterns |
 | Secret left in memory | `zeroize` (D14) | Swap, dumps, and copies made by the operating system |
 | Accidental disk corruption | CRC32 on pages and WAL; refusal to start (D1, D8) | Cases CRC32 does not detect; corruption in the last WAL batch loses that batch, or the last ones if all their headers are damaged, with a warning; a deleted end of the WAL may go unnoticed (D8) |
 | Vulnerable dependency | `Cargo.lock`, `cargo audit`, `cargo deny` | Flaw not yet disclosed |
@@ -69,12 +69,12 @@ CRC32 detects **accidents**, not attacks. Anyone who can write to the file can a
 
 ## Verifiable rules
 
-Each rule needs a test that fails if the rule stops holding:
+Each rule needs a test that fails if the rule stops holding. Rules 2 and 3 are about parts that do not exist yet: today only the operator of the computer gives and takes away access, and there is no flag to listen outside localhost.
 
 1. A user without permission receives an error on every operation, and no data is read or changed.
 2. Granting, revoking, or creating any access requires the corresponding administration role and leaves a record.
 3. The server does not start outside localhost without the explicit flag and without TLS.
-4. The server does not start without a credential nor, on Linux and macOS, with a data directory open to other users.
+4. The server does not start without a credential, except with `--no-login`, nor, on Linux and macOS, with a data directory open to other users.
 5. A frame above the limit is rejected before allocation; a key or value above the limit, before the copy.
 6. An empty key and a scan without `limit` are rejected.
 7. A full disk or a full queue returns an error, without losing acknowledged data.

@@ -20,7 +20,7 @@ Keys and values are uninterpreted bytes. An empty key is invalid.
 Rules for `range_scan`:
 
 - `start` and `end` are optional. Without `start`, it begins at the first key; without `end`, it runs to the last.
-- Each bound states whether it includes or excludes its own key. The default is to include `start` and exclude `end`.
+- Each bound states whether it includes or excludes its own key. There is no default.
 - A `limit` of zero or above the maximum is an error. An empty or inverted range returns an empty list.
 
 `delete` does not report whether the key existed, because that would reveal data to someone who only has write permission.
@@ -34,8 +34,10 @@ client ──TCP/TLS──> noether-server ──> noether-storage ──> noeth
                     protocol,          B+ tree, cache,     log, CRC32,
                     authentication,    checkpoint,         batched fsync
                     authorization      recovery
-noether-bench ────> (generates load over the network, like any client)
+noether-bench ────> (generates load)
 ```
+
+This is the goal. Today there is no TLS, and `noether-bench` uses the storage directly, without the server.
 
 Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree.
 
@@ -140,7 +142,7 @@ Recovery:
 
 - **Decision:** reading stops at the first invalid batch. The database refuses to start if anything shows that it is not a single interrupted write: another segment after it, more bytes than the batch would take, or the header of a later batch at one of the following multiples of 4 KiB.
 - **Reason:** a batch is written, and a segment created, only after everything before it is durable (D7). Anything after the invalid section therefore proves that it had already been acknowledged. Silent truncation would lose data.
-- **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded, with a warning in the log, before writes are accepted.
+- **Incomplete tail:** otherwise, the section is treated as a normal interruption. It is durably discarded before writes are accepted. The storage tells whoever opened the database (`Db::discarded`), and the server program and its commands print a warning.
 - **Limit:** corruption in the last acknowledged batch cannot be told apart from an incomplete tail, and that batch is lost with a warning. The same happens to the last batches, up to 4 MiB in total, if all their headers are damaged. If the end of the log disappears, such as a deleted last segment, the loss is noticed only when it reaches the redo point. An acknowledged batch with a damaged header is also lost with a warning if only the very start of the next batch reached the disk: up to the sequence number, which ends at byte 40, that start may not be enough to prove that there was another batch.
 - **Later versions:** a batch with the identifier of this database and another format version is never treated as an interrupted write, even if it is incomplete or comes after a damaged one. The database refuses to start with its own error (`UnsupportedVersion`), and no file changes. After a crash, the storage also checks the version of every record it is going to apply, before it changes its files. This reads that part of the log once more.
   - **Limit:** if less than the first 24 bytes of the batch reached the disk, nothing tells what it was, and it is discarded as an incomplete tail.
@@ -233,7 +235,7 @@ Required before accepting connections from outside:
 - Errors are codes without text, so they cannot leak data. A wrong user and a wrong password have the same code. New codes can be added without a new version: an older client reports an unknown error for that request.
 - **Quota used up:** a `put` that needs more space than the quota of the namespace has left (D2) gets `QUOTA_EXCEEDED`, and has no effect. The connection goes on, and reads and `delete` still work. This code was added later: an older client reports it as unknown. **Limit:** when the quota is almost used up, a user who can only write can find out whether a key exists, and about how large its value is: replacing a value can fit where a new key does not. The attempt replaces the value.
 - **Login:** the client sends nothing else until the answer arrives, and a connection logs in only once. After that, or with `--no-login`, any login is refused as a wrong password, without being checked. To change users, the client opens another connection. User names and passwords are UTF-8, compared byte by byte, and names have no control characters.
-- **Before the login,** every request that is not a login gets `LOGIN_REQUIRED`, whatever else is wrong with it. The deadline of 5 s only counts the time waiting for the client. It starts again after a wrong password, but not after other requests, so nobody stays connected without trying to log in.
+- **Before the login,** every request that is not a login gets `LOGIN_REQUIRED`, whatever else is wrong with it, except for the errors that close the connection. The deadline of 5 s only counts the time waiting for the client. It starts again after a wrong password, but not after other requests, so nobody stays connected without trying to log in.
 - **Several requests at once:** answers may come in any order, so the client does not reuse the identifier of a request still without an answer. The server refuses a repeated one and closes the connection.
 - **Memory:** each request reserves room for its largest possible answer before it goes to the queue, and gives back what it does not use. Without room, it gets `BUSY`. The frame of each connection still being received does not count: at most 128 KiB for each one.
 - **Limits per connection:** with 32 requests in flight, the server stops reading until one is answered. Connections above the limits are closed without an answer. All addresses of the computer itself count as one, so a single local program can use up the 64 connections and keep the others out.
@@ -244,6 +246,8 @@ Required before accepting connections from outside:
 | --- | --- |
 | Key | 512 bytes |
 | Value | 64 KiB |
+| Name of a namespace | 255 bytes |
+| Name of a user / password | 64 bytes / 1,024 bytes |
 | Frame before authentication | 4 KiB |
 | Frame after authentication | 128 KiB |
 | Scan `limit` | 1,000 items |
@@ -263,19 +267,19 @@ Required before accepting connections from outside:
 | Free space reserve | 256 MiB |
 | Page cache | 256 MiB |
 
-The key, value, frame, and scan limits are fixed in phase 1. The others are configurable, and none can be turned off. They are starting points, to be revised with measurements.
+The limits of keys, values, names, passwords, frames, and scans are fixed in phase 1. The others are configurable, today only from the library, and none can be turned off. They are starting points, to be revised with measurements.
 
 A scan response also respects the frame size and may carry fewer items than requested. It says whether there may be more, and the client continues after the last key it received. The 512-byte limit guarantees several separators per internal page.
 
 ### D12. Secure by default
 
-- The server listens on `127.0.0.1`. Any other interface requires an explicit flag **and** TLS configured. Without both, it does not start.
-- **TLS on localhost** is optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client sends a password without TLS only if its user explicitly asks for it.
-- There is no default user or password. An initialization command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
-- Without a credential, the server does not start and explains what is missing.
-- **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server says so at startup, and the default directory is inside the user's profile.
-- **Password file:** on Linux and macOS, `create-user` refuses one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
-- TLS uses rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
+- The server listens on `127.0.0.1`. Any other interface will require an explicit flag **and** TLS configured. Today there is neither, so it listens nowhere else.
+- **TLS on localhost** will be optional but recommended on shared machines: without it, the client cannot know whether it is talking to the real server. The client, which does not exist yet either, will send a password without TLS only if its user explicitly asks for it.
+- There is no default user or password. The `create-user` command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
+- Without a credential, the server does not start and explains what is missing. The only exception is `--no-login`, which has to be asked for and prints a warning.
+- **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server and the commands say so when they open the database. There is no default directory: `--dir` is always needed.
+- **Password file:** on Linux and macOS, `create-user` and `set-password` refuse one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
+- TLS will use rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
 ### D13. Authentication and authorization
 
@@ -301,6 +305,8 @@ Permissions:
 | Namespace administration | Grant and revoke read and write on that namespace |
 | Server administration | Create and remove users and namespaces, set quotas, and appoint namespace administrators |
 
+The two administration roles do not exist yet, as [listed above](#server-parts-still-missing). Until then, the local operator manages users, namespaces, quotas, and access.
+
 - The default is to deny. No administration role includes reading or writing data.
 - An administrator can grant access to themselves. Preventing this would be an illusion, because they could use another account. For this reason, every permission change is explicit and recorded: who made it, for whom, on which namespace, and when.
 - The first credential has server administration. The last server administrator cannot be removed.
@@ -315,7 +321,7 @@ Permissions:
   - a record with other rights, another user, or another action, if it still makes sense after the ones before it and the storage accepts its page: each page has a CRC32, but the record has no check of its own;
   - the whole database going back to an older state, because the count goes back with it. This happens with an old copy, or in the rare case of D8 in which a crash loses the last batches of the log. After restoring a copy, or after the warning that the log had an incomplete end, check the access with `list-users`. If whole files of the log disappear, there may be no warning.
 - **Versions from before permissions ignore them.** They open the same database, and any user who logs in can read and write everything. Do not run one of them on a database that depends on permissions.
-- **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only local commands add to it, and a command that changes nothing adds nothing.
+- **Limit:** the record is never trimmed, so it grows with each change, by less than 450 bytes, not counting unused space in the pages. Only the changes by the local operator add to it, by command or through the library, and giving or taking away what would change nothing adds nothing.
 - Creating a user, replacing a password, and removing a user are recorded in the same place, without the password or its hash, and before they are done. So a crash never leaves one of them without a record. **Limit:** if a command fails or is interrupted, its record of a creation or of a new password can be there without the change having been made. Repeating the command makes it, and leaves another record. Until then, the user of an interrupted password change cannot log in with either password.
 - Removing a user takes effect with its record: from then on, the user can do nothing and has no access. If a crash comes before the user is deleted, the next opening finishes it. A new user with the same name starts without access, and creating it again does not bring the old password back. The changes of the removed user stay in the record.
 - Removing a namespace is recorded twice: before anything else, with the end of every access to it, and when it is over. From the first record on, nobody can use it, and the next opening finishes what a crash interrupted, also without login. After the second one, a namespace with the same name is a new one: it starts empty and without access. So a crash never leaves the name free with old accesses, and no opening removes the new one by mistake.
@@ -348,9 +354,9 @@ Permissions:
 
 ### D14. Sensitive data in memory and logs
 
-- Passwords and keys use types with `zeroize`. This reduces exposure but does not reach copies made by the operating system, such as swap. The server wipes its own copies: the frames and buffers that a login goes through, and the password that `create-user` reads.
+- Passwords use types with `zeroize`, and so will the keys of TLS. This reduces exposure but does not reach copies made by the operating system, such as swap. The server wipes its own copies: the frames and buffers that a login goes through, and the password that `create-user` and `set-password` read.
   - **Not wiped:** the working memory of the `argon2` crate, 19 MiB derived from the password, and the memory that `rpassword` uses while the password is typed. Both go back to the system or to other uses of the program as they are.
-- Sensitive types do not implement a `Debug` that shows their contents. Logs record operation, size, duration, and result, never keys, values, or credentials.
+- Sensitive types do not implement a `Debug` that shows their contents. There is no log of requests yet: the server only prints warnings and errors. When there is one, it will record operation, size, duration, and result, never keys, values, or credentials.
 
 ### D15. Restricted `unsafe`
 
@@ -358,8 +364,9 @@ Permissions:
 
 ### D16. Replaceable parts for testing
 
-- **Decision:** disk access in the WAL and the storage goes through a dedicated interface. So does the clock used for deadlines. The protocol parser and configuration validation are functions without I/O.
+- **Decision:** disk access in the WAL and the storage goes through a dedicated interface. The protocol parser and configuration validation are functions without I/O.
 - **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
+- **Limit:** the clock is not replaceable. The tests of deadlines and delays use the real one, or give the time to the function that calculates them.
 - **Not for applications:** the disk interface (`Dir`, `LogFile`, `StdDir` and `Db::open_in`) is only visible because the tests of several packages need it. It is left out of the documentation and can change in any version. The errors of the WAL are not visible either: they become the errors of the storage.
 
 ## Testing and measurement
@@ -368,8 +375,7 @@ Permissions:
 - Crash tests interrupt writes at varied points and check recovery.
 - Authorization tests confirm denial for every operation.
 - Malicious input tests and `cargo-fuzz` cover the protocol parser.
-- `criterion` measures operations in isolation.
-- `noether-bench` generates load at a constant rate and counts latency from the **scheduled** send time. A server pause therefore shows up in the result instead of reducing the load. It reports p50, p99, and p99.9. Until the server exists, it measures the storage directly, in the same process.
+- `noether-bench` generates load at a constant rate and counts latency from the **scheduled** send time. A server pause therefore shows up in the result instead of reducing the load. It reports p50, p99, and p99.9. Today it measures the storage directly, in the same process. Measuring over the network is planned.
 
 No performance number will be published without a reproducible measurement.
 
