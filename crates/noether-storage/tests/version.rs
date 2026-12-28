@@ -72,3 +72,53 @@ fn a_malformed_record_of_this_version_is_still_damage() {
     append(&disks.1, &[&[1, 9, 9]]);
     assert!(matches!(open(&disks), Err(Error::Corrupt { .. })));
 }
+
+/// The log discards an incomplete batch at its end before the storage sees the records.
+/// That one was never acknowledged, and nothing else is lost.
+#[test]
+fn an_incomplete_end_after_a_later_record_loses_nothing_acknowledged() {
+    let disks = unclean();
+    append(&disks.1, &[&[2, 9, 9], &[2, 8, 8]]);
+    let acknowledged = all_contents(&disks);
+    let last = disks.1.names().pop().unwrap();
+    let whole = disks.1.contents(&last);
+    append(&disks.1, &[&[1; 5000]]);
+    let with_end = disks.1.contents(&last);
+    assert!(with_end.len() > whole.len(), "it went to another segment");
+    for cut in [whole.len() + 1, whole.len() + 100, with_end.len() - 1] {
+        let disks = (disks.0.snapshot(), disks.1.snapshot());
+        disks.1.set_contents(&last, with_end[..cut].to_vec());
+        for _ in 0..2 {
+            assert!(matches!(open(&disks), Err(Error::UnsupportedVersion)));
+            assert!(all_contents(&disks) == acknowledged, "cut at {cut}");
+        }
+    }
+}
+
+/// Even in one of its two copies, and even if the log has an end to discard.
+#[test]
+fn a_later_control_file_is_refused_before_the_log_is_touched() {
+    let start = unclean();
+    let last = start.1.names().pop().unwrap();
+    let mut log = start.1.contents(&last);
+    log.extend([7; 100]);
+    start.1.set_contents(&last, log);
+    let control = start.0.contents("control");
+    assert_eq!(control.len(), 2 * 4096);
+    for copy in 0..2 {
+        let disks = (start.0.snapshot(), start.1.snapshot());
+        let mut control = control.clone();
+        let slot = &mut control[copy * 4096..];
+        slot[6..8].copy_from_slice(&2u16.to_le_bytes());
+        let crc = crc32fast::hash(&slot[..44]);
+        slot[44..48].copy_from_slice(&crc.to_le_bytes());
+        disks.0.set_contents("control", control);
+        let before = all_contents(&disks);
+        assert!(matches!(open(&disks), Err(Error::UnsupportedVersion)));
+        assert!(all_contents(&disks) == before, "the disks changed");
+    }
+    // Without that, the end is discarded.
+    let before = all_contents(&start);
+    assert!(open(&start).unwrap().discarded().is_some());
+    assert!(all_contents(&start) != before);
+}
