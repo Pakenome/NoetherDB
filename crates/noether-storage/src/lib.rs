@@ -1,6 +1,24 @@
-//! B+ tree on 4 KiB pages, stored in a file, with a page cache.
+//! The storage of NoetherDB: an ordered key-value database in a directory, used from
+//! inside a Rust program, without a server.
 //!
-//! Each namespace has its own tree. Every change goes to the log before the data
+//! [`Db::open`] opens or creates the database, and a [`Namespace`] reads, writes and
+//! scans its keys in order. It has no users or permissions: whoever has the [`Db`] can
+//! do everything. The disk format can still change, so it is not for production yet.
+//!
+//! ```no_run
+//! use noether_storage::{Db, Options, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let db = Db::open("my-data", Options::default())?;
+//!     let users = db.create_namespace(b"users")?;
+//!     // Returns only after the data is durable.
+//!     users.put(b"ana", b"1")?;
+//!     assert_eq!(users.get(b"ana")?, Some(b"1".to_vec()));
+//!     db.close()
+//! }
+//! ```
+//!
+//! It is a B+ tree on 4 KiB pages, stored in a file, with a page cache. Each namespace has its own tree. Every change goes to the log before the data
 //! file, and is acknowledged only when it is durable. The reasons behind the
 //! structure are in `docs/design.md` (D1 to D9).
 //!

@@ -1,4 +1,7 @@
-//! Constant-rate (open-loop) load generator.
+//! Constant-rate (open-loop) load generator, to measure the latency of NoetherDB.
+//!
+//! [`run`] works with any operation. The program `noether-bench` uses it to measure the
+//! storage, without the server.
 //!
 //! Each operation has a planned time, set by the rate alone. Its latency counts from
 //! that time, not from when a thread was free to start it. So if the database stops

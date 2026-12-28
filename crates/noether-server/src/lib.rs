@@ -1,7 +1,13 @@
-//! Binary TCP protocol on Tokio, with TLS via rustls.
+//! Server of NoetherDB: gives access to a database of `noether-storage` through a binary
+//! TCP protocol, with login and permissions.
 //!
-//! So far, the [`Server`] accepts connections only from this computer, and has no TLS.
-//! Each user can only reach the namespaces that they were given. The decisions are in
+//! [`Server`] answers the clients, with the messages in [`protocol`]. The functions, such
+//! as [`create_user`] and [`grant`], manage users and namespaces of a database that no
+//! server is using, and [`UserChanges`] changes users while the server runs. The program
+//! `noether-server` does the same from the command line, except for [`UserChanges`].
+//!
+//! The [`Server`] accepts connections only from this computer, because there is no TLS
+//! yet. Each user can only reach the namespaces that they were given. The decisions are in
 //! `docs/design.md`.
 
 pub mod protocol;

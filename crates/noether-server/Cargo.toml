@@ -1,6 +1,6 @@
 [package]
 name = "noether-server"
-description = "NoetherDB TCP server, with TLS via rustls"
+description = "NoetherDB TCP server, with login and permissions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
