@@ -240,6 +240,16 @@ Obrigatório antes de aceitar conexões de fora:
 - **Parada:** o servidor para de aceitar e de ler, responde o que já recebeu e fecha o banco.
 - Quando uma conexão fecha, por qualquer motivo, as escritas ainda sem resposta têm resultado desconhecido (D7).
 
+A biblioteca cliente, `noether-client`, segue estas regras:
+
+- **Uma conexão para muitas tarefas.** Ela nunca tem mais de 32 requisições sem resposta. As outras esperam a vez, e isso conta no prazo que toda requisição tem.
+- **Escritas em dúvida têm um erro próprio,** `UnknownOutcome`: quando o prazo acaba ou a conexão se perde depois que a escrita começou a ser enviada, quando o servidor responde com um erro interno, ou com um código que o cliente não conhece. Qualquer outro erro quer dizer que a escrita não teve efeito. O cliente nunca repete uma requisição nem reconecta sozinho.
+  - O servidor fecha conexões ociosas, então uma escrita enviada nesse momento também fica em dúvida.
+  - Um erro que fecha a conexão deixa em dúvida toda escrita sem resposta.
+- **Desistir:** uma requisição cujo prazo acaba, ou que o programa abandona, não é enviada se ainda não tinha começado a ser. Se tinha, o frame vai inteiro, e ela ocupa a vaga e o identificador até a resposta chegar. Se o servidor nunca responder, as vagas podem acabar, e o programa precisa conectar de novo.
+- **O servidor também não é confiável:** o tamanho de uma resposta é conferido antes de reservar memória, até 4 KiB até o login e 128 KiB depois dele. Uma resposta a uma requisição que não existe, de outro tipo, ou com itens que o scan não pediu fecha a conexão. O mesmo vale para um frame que leva mais de 10 s para chegar depois de começar, ou para ser enviado.
+- **Limite:** o cliente só confere se uma resposta faz sentido. Um servidor falso ainda pode dar valores errados, ou confirmar uma escrita que não foi feita.
+
 | Limite | Padrão |
 | --- | --- |
 | Chave | 512 bytes |
@@ -270,7 +280,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 ### D12. Seguro por padrão
 
 - O servidor escuta em `127.0.0.1`. Outra interface exige uma flag explícita **e** TLS configurado. Sem os dois, ele não inicia.
-- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente.
+- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador. **Limite:** se essa porta for encaminhada, como por um túnel SSH, senhas e dados podem sair do computador, e o cliente não tem como perceber.
 - Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.

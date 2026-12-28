@@ -45,7 +45,8 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local pode atrasar logins. Errando de propósito com o nome de outra pessoa, pode barrar o login dela enquanto o ataque durar. A repensar antes de aceitar conexões de fora |
 | Um usuário ocupa toda a fila | Parte máxima da fila por usuário (D10) | Várias contas combinadas |
 | Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
-| Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto |
+| Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto, e hoje não há outro jeito: um programa que ocupa a porta com o servidor parado recebe as senhas, e uma porta encaminhada, como em um túnel SSH, pode levá-las para fora do computador |
+| Resposta maliciosa a um cliente | Limites antes de alocar, e toda resposta comparada com a requisição dela (D11) | Valores falsos, e confirmações de escritas que não foram feitas |
 | Outro usuário lê a pasta de dados | Acesso só do dono, verificado ao iniciar (D12) | No Windows não há verificação na fase 1 |
 | Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina. Hoje só comandos locais fazem mudanças, então ele não diz qual pessoa fez |
 | Descoberta de chaves ou namespaces por quem não pode ler | `delete` não informa se a chave existia; mesmo erro para namespace inexistente ou negado (D11) | Diferenças de tempo |

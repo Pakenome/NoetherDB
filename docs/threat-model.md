@@ -45,7 +45,8 @@ Key names are treated as sensitive data, just like values.
 | Fake logins to block legitimate ones | Cap on verifications per IP and a dedicated login queue (D13) | On localhost everyone shares the same IP, so a local user can delay logins. By failing on purpose with the name of someone else, they can block the logins of that person while the attack lasts. To be rethought before accepting connections from outside |
 | One user fills the whole queue | Maximum queue share per user (D10) | Several accounts combined |
 | Full disk | Quota per namespace, WAL cap, and space reserve (D9) | Namespace without a quota; other programs that use up the reserve, which stops the database |
-| Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed |
+| Fake server on localhost | Optional local TLS; the client does not send a password without TLS by default (D12) | Those who accept going without TLS remain exposed, and today there is no other way: a program that takes the port while the server is stopped receives the passwords, and a forwarded port, as in an SSH tunnel, can take them out of the computer |
+| Malicious answer to a client | Limits before allocation, and every answer compared with its request (D11) | False values, and confirmations of writes that were not made |
 | Another user reads the data directory | Owner-only access, checked at startup (D12) | No check on Windows in phase 1 |
 | Administrator abuses the role | Permission changes recorded (D13) | The record does not withstand someone who controls the machine. Today only local commands make changes, so it does not tell which person did it |
 | Discovery of keys or namespaces by someone who cannot read | `delete` does not report whether the key existed; same error for a nonexistent or denied namespace (D11) | Timing differences |
