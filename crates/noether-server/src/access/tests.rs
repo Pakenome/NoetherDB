@@ -244,6 +244,11 @@ fn set_count(db: &Db<Disk>, count: u64) {
     counts.put(COUNT_KEY, &count.to_le_bytes()).unwrap();
 }
 
+fn set_numbered(db: &Db<Disk>, value: &[u8]) {
+    let counts = db.namespace(COUNT).unwrap().unwrap();
+    counts.put(NUMBERED_KEY, value).unwrap();
+}
+
 /// How many changes there are, and the stored count, without repairing anything.
 fn counts(db: &Db<Disk>) -> (u64, Option<u64>) {
     let mut changes = 0;
@@ -271,6 +276,21 @@ fn before_permissions(db: &Db<Disk>, user: &str) {
 fn without_number(record: &[u8]) -> Vec<u8> {
     assert_eq!(record[0], 2);
     [&[1], &record[9..]].concat()
+}
+
+/// As the version before the numbers left it: the changes are there, and nothing tells
+/// which one made each password.
+fn before_numbers(db: &Db<Disk>) {
+    for name in user_names(db, &Permissions::load(db).unwrap()).unwrap() {
+        store(db, &name, &without_number(&stored(db, &name)));
+    }
+    let counts = db.namespace(COUNT).unwrap().unwrap();
+    counts.delete(NUMBERED_KEY).unwrap();
+}
+
+/// See [`NUMBERED_KEY`].
+fn numbered(db: &Db<Disk>) -> Option<u64> {
+    read_number(db, NUMBERED_KEY).unwrap()
 }
 
 /// Each page of the data goes back to what it was before the last change, one at a time.
@@ -339,7 +359,7 @@ fn a_change_without_its_count_is_kept_and_counted() {
 #[test]
 fn a_missing_or_strange_change_stops_everything() {
     type Damage = fn(&Db<Disk>);
-    let damages: [Damage; 13] = [
+    let damages: [Damage; 18] = [
         // The one that took the access away, in the middle and at the end.
         |db| delete(db, 3),
         |db| delete(db, 5),
@@ -370,6 +390,16 @@ fn a_missing_or_strange_change_stops_everything() {
         },
         |db| set_count(db, 7),
         |db| set_count(db, 4),
+        // From where the passwords have numbers: missing although one has it, with
+        // another size, and after the next change.
+        |db| {
+            let count = db.namespace(COUNT).unwrap().unwrap();
+            count.delete(NUMBERED_KEY).unwrap();
+        },
+        |db| set_numbered(db, &[]),
+        |db| set_numbered(db, &[0; 7]),
+        |db| set_numbered(db, &[0; 9]),
+        |db| set_numbered(db, &7_u64.to_le_bytes()),
     ];
     for damage in damages {
         let disks = new(|db| {
@@ -1837,6 +1867,7 @@ fn no_database_of_any_version_is_refused() {
                         // The first version replaced it without a record.
                         let record = match version {
                             Version::Now => {
+                                permissions.number_passwords(&db)?;
                                 let number = permissions.record(&db, user, Action::SetPassword)?;
                                 encode(number, &password(step))
                             }
@@ -2791,11 +2822,19 @@ fn a_password_change_cut_anywhere_is_finished_by_repeating_it() {
     const OLD: (bool, bool, bool) = (true, false, true);
     const NEW: (bool, bool, bool) = (false, true, true);
     const OUT: (bool, bool, bool) = (false, false, false);
-    for (user, other) in [("ana", "bia"), ("bia", "ana")] {
+    for (user, other, is_old) in [
+        ("ana", "bia", false),
+        ("bia", "ana", false),
+        ("ana", "bia", true),
+        ("bia", "ana", true),
+    ] {
         let disks = new(|db| {
             for name in ["ana", "bia"] {
                 create_user(db, name, "old").unwrap();
                 grant(db, name, b"app", READ_ONLY).unwrap();
+            }
+            if is_old {
+                before_numbers(db);
             }
         });
         let change = |db: &Db<Disk>| set_password(db, user, "new");
@@ -2811,10 +2850,16 @@ fn a_password_change_cut_anywhere_is_finished_by_repeating_it() {
             found
         };
         let before = counts(&disks.copy().open()).0;
-        let (mut half, mut again) = (0, 0);
+        let (mut half, mut again, mut only_numbered) = (0, 0, 0);
         each_cut(&disks, change, |crashed, done| {
             let db = crashed.open();
             let found = check(&db, before, OLD, done);
+            if is_old {
+                // Written before the change, or not at all.
+                let is_recorded = counts(&db).0 > before;
+                assert!(matches!(numbered(&db), Some(n) if n == before) || !is_recorded);
+                only_numbered += u32::from(numbered(&db).is_some() && !is_recorded);
+            }
             db.close().unwrap();
             if found != OUT {
                 return;
@@ -2830,6 +2875,7 @@ fn a_password_change_cut_anywhere_is_finished_by_repeating_it() {
             });
         });
         assert!(half > 0 && again > 0, "{user}: {half} {again}");
+        assert_eq!(only_numbered > 0, is_old, "{user}");
     }
 }
 
@@ -2843,7 +2889,20 @@ fn a_user_whose_creation_was_cut_is_created_by_repeating_it() {
         create_user(db, "bia", "old").unwrap();
         remove_user(db, "bia").unwrap();
     });
-    for (disks, user) in [(empty, "ana"), (one, "bia"), (removed, "bia")] {
+    let [old_one, old_removed] = [&one, &removed].map(|disks| {
+        let disks = disks.copy();
+        let db = disks.open();
+        before_numbers(&db);
+        db.close().unwrap();
+        disks
+    });
+    for (disks, user) in [
+        (empty, "ana"),
+        (one, "bia"),
+        (removed, "bia"),
+        (old_one, "bia"),
+        (old_removed, "bia"),
+    ] {
         let create = |db: &Db<Disk>| create_user(db, user, "new");
         let has_recorded = |db: &Db<Disk>| {
             let last = list_changes(db).unwrap().pop();
@@ -2858,6 +2917,7 @@ fn a_user_whose_creation_was_cut_is_created_by_repeating_it() {
                 create(&db).unwrap();
             }
             assert_eq!(passwords(&db, user), (false, true, true));
+            assert!(user == "ana" || passwords(&db, "ana") == (true, false, true));
             let users = list_users(&db).unwrap();
             assert!(
                 users
@@ -2905,6 +2965,8 @@ fn a_password_from_another_change_leaves_only_its_user_out() {
     // Without any change that made a password, no number is right.
     new(|db| {
         before_permissions(db, "ana");
+        Permissions::load(db).unwrap().number_passwords(db).unwrap();
+        assert_eq!(passwords(db, "ana"), (false, false, true));
         for number in [0, 1, u64::MAX] {
             store(db, "ana", &encode(number, hash));
             assert_eq!(passwords(db, "ana"), (false, false, false));
@@ -2912,26 +2974,70 @@ fn a_password_from_another_change_leaves_only_its_user_out() {
     });
 }
 
-/// It says nothing about which change it came from, so it is still accepted.
+/// It works as before until its password changes, and never again after that. Only a new
+/// password writes from where there are numbers, and only once.
 #[test]
 fn a_record_without_a_number_works_until_the_password_changes() {
     let disks = new(|db| {
         create_user(db, "ana", "old").unwrap();
-        store(db, "ana", &without_number(&stored(db, "ana")));
+        create_user(db, "bia", "old").unwrap();
+        before_numbers(db);
     });
     let db = disks.open();
+    let old = [stored(&db, "ana"), stored(&db, "bia")];
+    // None of these is about a password.
     assert_eq!(passwords(&db, "ana"), (true, false, true));
     grant(&db, "ana", b"app", BOTH).unwrap();
-    assert_eq!(stored(&db, "ana")[0], 1);
+    list_changes(&db).unwrap();
+    finish_removals(&db).unwrap();
+    assert!(matches!(
+        set_password(&db, "eva", "x"),
+        Err(UserError::NoSuchUser)
+    ));
+    assert!(matches!(
+        create_user(&db, "bia", "x"),
+        Err(UserError::AlreadyExists)
+    ));
+    assert_eq!(numbered(&db), None);
+
+    let next = counts(&db).0;
     set_password(&db, "ana", "new").unwrap();
-    assert_eq!(stored(&db, "ana")[0], 2);
+    assert_eq!((stored(&db, "ana")[0], numbered(&db)), (2, Some(next)));
     assert_eq!(passwords(&db, "ana"), (false, true, true));
+    assert_eq!(passwords(&db, "bia"), (true, false, true));
+    store(&db, "ana", &old[0]);
+    assert_eq!(passwords(&db, "ana"), (false, false, false));
+    set_password(&db, "ana", "new").unwrap();
+    assert_eq!(passwords(&db, "ana"), (false, true, true));
+
+    // An older version records the change, and stores the password without a number.
+    let mut permissions = Permissions::load(&db).unwrap();
+    permissions.record(&db, "bia", Action::SetPassword).unwrap();
+    store(&db, "bia", &old[1]);
+    assert_eq!(passwords(&db, "bia"), (false, false, false));
+    set_password(&db, "bia", "new").unwrap();
+    assert_eq!(passwords(&db, "bia"), (false, true, true));
+    create_user(&db, "eva", "new").unwrap();
+    remove_user(&db, "eva").unwrap();
+    assert_eq!(numbered(&db), Some(next));
 }
 
 /// A failure in the middle of a change made by a running server.
 #[test]
 fn a_password_change_that_fails_while_running_ends_only_that_user() {
-    let disks = with_bia();
+    let old = with_bia();
+    let db = old.open();
+    before_numbers(&db);
+    db.close().unwrap();
+    for disks in [with_bia(), old] {
+        for (user, password, other) in [("bia", "old", ("ana", "x")), ("ana", "x", ("bia", "old"))]
+        {
+            fail_while_running(&disks, user, password, other);
+        }
+    }
+}
+
+fn fail_while_running(disks: &Disks, user: &str, password: &str, other: (&str, &str)) {
     let mut half = 0;
     for n in 0.. {
         let disks = disks.copy();
@@ -2940,20 +3046,34 @@ fn a_password_change_that_fails_while_running_ends_only_that_user() {
         let logins = Arc::new(logins);
         let live = Live::new(Arc::clone(&db), Arc::clone(&logins));
         let users = &logins.users;
-        let (ana, bia) = (users.log_in("ana", "x"), users.log_in("bia", "old"));
+        let (stays, changes) = (users.log_in(other.0, other.1), users.log_in(user, password));
         let is_open =
             |session: &Option<Session>| session.as_ref().unwrap().with_access(|_| ()).is_some();
         disks.log.fail_write_after(n);
-        let result = live.change("bia", |db, user| set_password(db, user, "new"));
-        assert!(is_open(&ana) && users.verify("ana", "x").is_some());
-        let works = ["old", "new"].map(|password| users.verify("bia", password).is_some());
+        let result = live.change(user, |db, user| set_password(db, user, "new"));
+        assert!(is_open(&stays) && users.verify(other.0, other.1).is_some());
+        let works = [password, "new"].map(|password| users.verify(user, password).is_some());
         if result.is_ok() {
-            assert!(works == [false, true] && !is_open(&bia));
+            assert!(works == [false, true] && !is_open(&changes));
             break;
         }
         // Either nothing was recorded, or the user is out.
-        assert!(!works[1] && works[0] == is_open(&bia), "after {n} writes");
+        assert!(
+            !works[1] && works[0] == is_open(&changes),
+            "after {n} writes"
+        );
         half += u32::from(!works[0]);
+        // The next server finds the same, and repeating the command solves it.
+        disks.log.fail_write_after(0);
+        let crashed = disks.crash(&mut Rng(n as u64));
+        drop((live, db));
+        let db = crashed.open();
+        let users = Users::load(&db).unwrap();
+        assert!(users.verify(user, "new").is_none());
+        assert!(users.verify(other.0, other.1).is_some());
+        set_password(&db, user, "new").unwrap();
+        let users = Users::load(&db).unwrap();
+        assert!(users.verify(user, "new").is_some() && users.verify(user, password).is_none());
     }
     assert!(half > 0);
 }

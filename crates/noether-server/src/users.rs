@@ -149,6 +149,7 @@ pub(crate) fn store_new_user<D: Dir>(
     if names.iter().any(|name| name == user) {
         return Err(UserError::AlreadyExists);
     }
+    permissions.number_passwords(db)?;
     // Before the user, so that a crash never leaves two users and no way to tell which
     // one was the first.
     match &names[..] {
@@ -190,10 +191,11 @@ fn store_password<D: Dir>(
 /// until this is done again. The old one never works again once the change is recorded.
 pub fn set_password<D: Dir>(db: &Db<D>, user: &str, password: &str) -> Result<(), UserError> {
     let hash = new_hash(password)?;
-    let permissions = Permissions::load(db)?;
+    let mut permissions = Permissions::load(db)?;
     if !user_exists(db, user, &permissions)? {
         return Err(UserError::NoSuchUser);
     }
+    permissions.number_passwords(db)?;
     store_password(db, permissions, user, Action::SetPassword, &hash)
 }
 
@@ -258,6 +260,16 @@ fn decode(record: &[u8]) -> Option<(Option<u64>, &str)> {
         _ => return None,
     };
     Some((number, str::from_utf8(hash).ok()?))
+}
+
+/// Whether any stored password has the number of its change.
+pub(crate) fn has_numbers<D: Dir>(db: &Db<D>) -> Result<bool, UserError> {
+    let mut found = false;
+    for_each(db, USERS, |_, record| {
+        found |= record.first() == Some(&RECORD);
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Users whose stored password is not the one of their last change. They cannot log in.

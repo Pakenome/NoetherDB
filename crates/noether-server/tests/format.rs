@@ -5,6 +5,9 @@
 //! open, with the same contents. **Never write them again to make a test pass**: a new
 //! format needs a new version number, and new examples next to these.
 //!
+//! `closed-2` and `crashed-2` go on from `closed`, with version 2 of the record of a
+//! user. `ana` still has version 1, and in `crashed-2` a new password was interrupted.
+//!
 //! There is also a reader that knows only version 1 and accepts nothing else, besides
 //! version 2 of the record of a user. It reads the examples and a new database, so
 //! writing something different is noticed too, even if this version can read both. The
@@ -148,17 +151,38 @@ fn write_crashed(dir: &Path) {
     drop(db);
 }
 
+/// Goes on from `closed`, which has only version 1.
+fn write_closed_2(dir: &Path) {
+    let db = open(dir);
+    set_password(&db, "bia", PASSWORD).unwrap();
+    create_user(&db, "dan", NEW_PASSWORD).unwrap();
+    assert!(grant(&db, "dan", b"app", READ).unwrap());
+    db.close().unwrap();
+}
+
+/// Goes on from `closed-2`, and ends like a crash between the record of a new password
+/// and the password.
+fn write_crashed_2(dir: &Path) {
+    let db = open(dir);
+    let users = db.namespace(INTERNAL).unwrap().unwrap();
+    let before = users.get(b"dan").unwrap().unwrap();
+    set_password(&db, "dan", PASSWORD).unwrap();
+    users.put(b"dan", &before).unwrap();
+    drop(users);
+    drop(db);
+}
+
 /// Only for a new version of the format, into an empty directory:
 /// `NOETHER_EXAMPLES=<directory> cargo test --test format -- --ignored`
 #[test]
 #[ignore = "writes new examples"]
 fn write_examples() {
     let to = PathBuf::from(std::env::var_os("NOETHER_EXAMPLES").expect("no directory given"));
-    let (closed, crashed) = (Folder::new(), Folder::new());
-    write_closed(&closed.0);
+    let (closed, crashed) = (example("closed"), Folder::new());
+    write_closed_2(&closed.0);
     copy(&closed.0, &crashed.0);
-    write_crashed(&crashed.0);
-    for (from, name) in [(&closed, "closed"), (&crashed, "crashed")] {
+    write_crashed_2(&crashed.0);
+    for (from, name) in [(&closed, "closed-2"), (&crashed, "crashed-2")] {
         assert!(!to.join(name).exists(), "there is already an example");
         copy(&from.0, &to.join(name));
     }
@@ -409,6 +433,10 @@ impl Dump {
             assert_eq!((record[0], number(&record[1..9])), (2, *change), "{user}");
             record.splice(..9, [1]);
         }
+        // From which change on they have numbers.
+        let counts = self.namespaces.get_mut(COUNT).unwrap();
+        let first = counts.remove(&b"numbered-passwords"[..]);
+        assert_eq!(first, Some(vec![0; 8]));
         self
     }
 }
@@ -637,30 +665,75 @@ fn a_new_database_is_written_like_the_old_one() {
     assert!(new.without_random() == old.without_random());
 }
 
-/// The records from before stay as they are until the password changes.
+/// The records from before stay as they are until the password changes, and the others
+/// are not touched by opening.
 #[test]
-fn an_old_database_goes_on_with_the_new_record_of_users() {
-    let folder = example("closed");
-    let before = Dump::read(&folder.0);
-    let db = folder.open();
-    set_password(&db, "bia", PASSWORD).unwrap();
-    create_user(&db, "dan", NEW_PASSWORD).unwrap();
-    db.close().unwrap();
-    let after = Dump::read(&folder.0);
-    let [old, new] = [&before, &after].map(|dump| &dump.namespaces[INTERNAL]);
-    assert_eq!(old[&b"ana"[..]], new[&b"ana"[..]]);
-    assert_eq!(new[&b"ana"[..]][0], 1);
-    for (user, change) in [("bia", 14), ("dan", 15)] {
-        let record = &new[user.as_bytes()];
-        assert_eq!((record[0], number(&record[1..9])), (2, change));
+fn users_of_both_versions_are_in_the_same_database() {
+    let old = Dump::read(&example("closed").0);
+    for name in ["closed-2", "crashed-2"] {
+        let is_half = name == "crashed-2";
+        let folder = example(name);
+        if is_half {
+            let files = files(&folder.0);
+            let control = files.iter().find(|(name, _)| name == "control").unwrap();
+            assert!(!read_control(&control.1).clean);
+        }
+        let db = folder.open();
+        assert_eq!(db.discarded(), None);
+        let outdated: Vec<_> = list_users(&db)
+            .unwrap()
+            .into_iter()
+            .filter(|user| !user.has_current_password)
+            .map(|user| user.name)
+            .collect();
+        assert_eq!(outdated, ["dan"][..usize::from(is_half)]);
+        db.close().unwrap();
+        let dump = Dump::read(&folder.0);
+        let users = &dump.namespaces[INTERNAL];
+        assert_eq!(users.len(), 3);
+        // The same bytes as in the first example.
+        assert_eq!(users[&b"ana"[..]], old.namespaces[INTERNAL][&b"ana"[..]]);
+        for (user, change) in [("bia", 14), ("dan", 15)] {
+            let record = &users[user.as_bytes()];
+            assert_eq!((record[0], number(&record[1..9])), (2, change));
+        }
+        assert_eq!(dump.namespaces[CHANGES].len(), 17 + usize::from(is_half));
+        let first = &b"numbered-passwords"[..];
+        assert!(!old.namespaces[COUNT].contains_key(first));
+        assert_eq!(dump.namespaces[COUNT][first], 14_u64.to_le_bytes());
+
+        let server = serve(folder.open(), folder, Settings::default(), true);
+        let wrong = || error(ErrorCode::LoginFailed);
+        let dan = if is_half { wrong() } else { Response::Done };
+        for (user, password, answer) in [
+            ("ana", PASSWORD, Response::Done),
+            ("bia", PASSWORD, Response::Done),
+            ("bia", NEW_PASSWORD, wrong()),
+            ("dan", NEW_PASSWORD, dan),
+            ("dan", PASSWORD, wrong()),
+        ] {
+            server.connect().ask(login(user, password), answer);
+        }
+        let folder = server.stop();
+        let db = folder.open();
+        set_password(&db, "dan", PASSWORD).unwrap();
+        assert!(list_users(&db).unwrap()[2].has_current_password);
+        db.close().unwrap();
     }
-    assert_eq!(after.namespaces[CHANGES].len(), 16);
-    let server = serve(folder.open(), folder, Settings::default(), true);
-    for (user, password) in [("ana", PASSWORD), ("bia", PASSWORD), ("dan", NEW_PASSWORD)] {
-        server.connect().ask(login(user, password), Response::Done);
-    }
-    let wrong = error(ErrorCode::LoginFailed);
-    server.connect().ask(login("bia", NEW_PASSWORD), wrong);
+}
+
+#[test]
+fn an_old_database_goes_on_as_in_the_new_examples() {
+    let new = example("closed");
+    write_closed_2(&new.0);
+    let expected = Dump::read(&example("closed-2").0).without_random();
+    assert!(Dump::read(&new.0).without_random() == expected);
+    write_crashed_2(&new.0);
+    let [expected, new] = [example("crashed-2"), new].map(|folder| {
+        folder.open().close().unwrap();
+        Dump::read(&folder.0).without_random()
+    });
+    assert!(expected == new);
 }
 
 /// Changes a file.
