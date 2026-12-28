@@ -148,10 +148,17 @@ async fn change(
         // Any other error means that it was not made.
         result => return Ok(result?),
     }
-    // The connection may be lost, and is never opened again on its own.
-    *client = login.connect().await?;
     // Only once more. A program that goes on trying should wait longer each time.
-    Ok(change_once(client, namespace, key, value).await?)
+    let again = async {
+        // The connection may be lost, and is never opened again on its own.
+        *client = login.connect().await?;
+        change_once(client, namespace, key, value).await
+    };
+    Ok(again.await.map_err(|error| match error {
+        Error::UnknownOutcome(_) => error,
+        // This one was not made, but the first one may have been.
+        error => Error::UnknownOutcome(Box::new(error)),
+    })?)
 }
 
 async fn change_once(

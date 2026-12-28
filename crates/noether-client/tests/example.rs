@@ -1,15 +1,16 @@
 //! The example, with the real server.
 
 use std::net::SocketAddr;
+use std::ops::Bound::{Excluded, Included};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::{fs, process};
 
 use noether_client::Client;
 use noether_protocol::{LEN, MAX_FRAME, frame_len};
 use noether_server::{Rights, Server, Settings, create_namespace, create_user, grant};
 use noether_storage::{Db, Options};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
-use tokio::net::tcp::OwnedReadHalf;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -36,7 +37,15 @@ impl Drop for Folder {
     }
 }
 
-async fn frame(input: &mut OwnedReadHalf) -> Vec<u8> {
+/// What the first connection loses, right before it is lost too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loses {
+    Request,
+    /// The server did what was asked.
+    Answer,
+}
+
+async fn frame(input: &mut TcpStream) -> Vec<u8> {
     let mut frame = vec![0; LEN];
     input.read_exact(&mut frame).await.unwrap();
     let len = frame_len(frame[..].try_into().unwrap(), MAX_FRAME).unwrap();
@@ -45,28 +54,28 @@ async fn frame(input: &mut OwnedReadHalf) -> Vec<u8> {
     frame
 }
 
-/// Loses the first connection after `answers` answers. The next one was already on its way,
-/// so the server did what was asked. The other connections work.
-async fn loses_an_answer(to: SocketAddr, answers: usize) -> SocketAddr {
+/// Loses the first connection after `requests` of them, that go one at a time. After that,
+/// either everything works, or nothing accepts connections.
+async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, comes_back: bool) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let (near, _) = listener.accept().await.unwrap();
-        let far = TcpStream::connect(to).await.unwrap();
-        let ((mut from_client, mut to_client), (mut from_server, mut to_server)) =
-            (near.into_split(), far.into_split());
-        let passing = async {
-            for _ in 0..answers {
-                let answer = frame(&mut from_server).await;
-                to_client.write_all(&answer).await.unwrap();
-            }
-            frame(&mut from_server).await;
-        };
-        tokio::select! {
-            () = passing => {}
-            _ = copy(&mut from_client, &mut to_server) => panic!("the client left"),
+        let (mut near, _) = listener.accept().await.unwrap();
+        let mut far = TcpStream::connect(to).await.unwrap();
+        for _ in 0..requests {
+            far.write_all(&frame(&mut near).await).await.unwrap();
+            near.write_all(&frame(&mut far).await).await.unwrap();
         }
-        drop((from_client, to_client, from_server, to_server));
+        let request = frame(&mut near).await;
+        if loses == Loses::Answer {
+            far.write_all(&request).await.unwrap();
+            frame(&mut far).await;
+        }
+        if !comes_back {
+            drop(listener);
+            return;
+        }
+        drop((near, far));
         loop {
             let (mut near, _) = listener.accept().await.unwrap();
             let mut far = TcpStream::connect(to).await.unwrap();
@@ -74,6 +83,26 @@ async fn loses_an_answer(to: SocketAddr, answers: usize) -> SocketAddr {
         }
     });
     address
+}
+
+/// The keys of the example that are there.
+async fn left(client: &Client) -> Vec<Vec<u8>> {
+    let (start, end) = (&b"example/"[..], &b"example0"[..]);
+    let scan = client.scan(b"app", Included(start), Excluded(end), 100);
+    let items = scan.await.unwrap().items.into_iter();
+    items.map(|(key, _)| key).collect()
+}
+
+/// Runs the program itself. Cargo builds it, if it is not already, because the name of the
+/// file is not told to the tests.
+async fn program(args: [&str; 4]) -> Output {
+    let mut command = Command::new(env!("CARGO"));
+    command.args(["run", "--quiet", "--locked", "--offline"]);
+    command.args(["--package", "noether-client", "--example", "basics", "--"]);
+    command.args(args).current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.stdin(Stdio::null());
+    let running = tokio::task::spawn_blocking(move || command.output().unwrap());
+    running.await.unwrap()
 }
 
 /// Only its owner can read it, or the example refuses it.
@@ -132,22 +161,58 @@ async fn the_example_works() {
         assert_eq!(run(address, "ana", &file).await, (Ok(()), EXPECTED.into()));
     }
 
-    // The answer that is lost is of the second value written, or of the second removal.
-    let again = "nobody knows if the write was made (the connection is closed): again\n";
-    for (answers, before) in [(2, ""), (11, "wrote")] {
-        let through = loses_an_answer(address, answers).await;
-        let (result, shown) = run(through, "ana", &file).await;
-        assert_eq!(result, Ok(()), "{shown}");
-        assert_eq!(shown.replace(again, ""), EXPECTED);
-        assert!(shown.split(again).next().unwrap().starts_with(before));
-        assert_eq!(shown.matches(again).count(), 1, "{shown}");
-    }
-
-    // Someone else can write keys that a terminal would obey.
     let options = noether_client::Options::default();
     let password = noether_client::Password::new(PASSWORD.into());
     let client = Client::connect_with_password_without_tls(address, "ana", password, options);
     let client = client.await.unwrap();
+    assert_eq!(left(&client).await, [b""; 0]);
+
+    // Lost at the second value written, and at the last removal. There are a login, 5 values,
+    // a read, 3 pages and 5 removals.
+    let again = "nobody knows if the write was made (the connection is closed): again\n";
+    for (requests, before) in [(2, ""), (14, "wrote")] {
+        for loses in [Loses::Request, Loses::Answer] {
+            let through = unreliable(address, requests, loses, true).await;
+            let (result, shown) = run(through, "ana", &file).await;
+            assert_eq!(result, Ok(()), "{loses:?}: {shown}");
+            // With the request lost, only repeating it makes the change.
+            assert_eq!(shown.replace(again, ""), EXPECTED, "{loses:?}");
+            assert!(shown.split(again).next().unwrap().starts_with(before));
+            assert_eq!(shown.matches(again).count(), 1, "{shown}");
+            assert_eq!(left(&client).await, [b""; 0], "{loses:?}");
+
+            // If it cannot connect again, the first one can still have been made.
+            let through = unreliable(address, requests, loses, false).await;
+            let (result, _) = run(through, "ana", &file).await;
+            let error = result.unwrap_err();
+            let expected = "the write may or may not have been made: could not connect";
+            assert!(error.starts_with(expected), "{error}");
+            let made: &[&[u8]] = match (requests, loses) {
+                (2, Loses::Request) => &[b"example/1"],
+                (2, Loses::Answer) => &[b"example/1", b"example/2"],
+                (_, Loses::Request) => &[b"example/5"],
+                (_, Loses::Answer) => &[],
+            };
+            assert_eq!(left(&client).await, made, "{loses:?}");
+            for key in made {
+                client.delete(b"app", key).await.unwrap();
+            }
+        }
+    }
+
+    // The program itself.
+    let (to, path) = (address.to_string(), file.to_str().unwrap());
+    let output = program([&to, "ana", "app", path]).await;
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{errors}");
+    assert_eq!(shown.replace("\r\n", "\n"), EXPECTED);
+    let output = program([&to, "ana", "other", path]).await;
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(errors.contains("error: the server refused"), "{errors}");
+
+    // Someone else can write keys that a terminal would obey.
     client
         .put(b"app", b"example/\x1b[2J\n\xff", b"")
         .await
