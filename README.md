@@ -101,6 +101,6 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 
 Licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
 
-In plain words: you can use, change and sell NoetherDB. If you distribute it, changed or not, you have to offer its source code under this same license. If you change it and let other people use your version over a network, you have to offer them the source code of that version, also under this license.
+In plain words: you can use, change and sell NoetherDB. If you distribute it, changed or not, you have to offer its source code under this same license. If you change it and let other people use your version over a network, you have to offer them the source code of that version, also under this license. This may also apply to a program that includes the library, so check the license before you distribute one or offer it over a network.
 
 This is only a summary, not legal advice. What counts is the text of the [LICENSE](LICENSE) file.
