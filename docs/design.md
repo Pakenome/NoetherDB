@@ -186,7 +186,8 @@ None from phase 1.
 
 - TLS (D12). So the server only listens on `127.0.0.1`, and has no option to change that. Passwords cross the local connection in clear text.
 - Permissions do not apply with `--no-login`: any program on the computer can read and write every namespace.
-- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but today only local commands change users and access, with the server stopped.
+- Administration over the network, and with it the administration roles of D13. The server administrator is recorded, but the program only changes users and access by local commands, with the server stopped.
+- Using the changes with the server running (D13) from the program. Only the library has them.
 - Namespace administrators, and more than one server administrator.
 - Changing a quota of a namespace (D2) while the server runs, and a record of who changed it.
 - Options in the program for the limits of D11. Today they are only in the library.
@@ -194,7 +195,7 @@ None from phase 1.
 Required before accepting connections from outside:
 
 - From the list above: TLS.
-- Revoking an access, changing a password, and removing a user or a namespace while the server runs, with effect on connections that are already open.
+- Creating a user, and creating or removing a namespace, while the server runs. Giving and revoking access, changing a password, and removing a user already work (D13).
 - Recording which person made each change. Today every change is by the local operator.
 - A solution for the login block between users who share an IP (D13).
 
@@ -283,7 +284,7 @@ Passwords and login:
   - Whoever disconnects while waiting, or closes only their sending side, gets no answer, gives back the place of the connection at once, and finds the same wait when they return. If the client had already sent something after the login, the server only notices at the end of the wait.
   - The server remembers up to 10,000 pairs of user and IP, and forgets the oldest first.
 - A nonexistent user also goes through a verification, so that response time does not reveal which names exist.
-- The hashes are read once, when the server starts. It refuses to start if one is damaged or has other parameters, because those would take a different time.
+- The hashes are read when the server starts, and the one of a user again after a change of that user. The server refuses to start if one is damaged or has other parameters, because those would take a different time.
 
 Permissions:
 
@@ -300,7 +301,7 @@ Permissions:
 - The check lives in a single place, before the request reaches the storage. A namespace that is denied, internal, or that does not exist gets the same answer there.
 - Only the changes of access are stored, in an internal namespace, numbered from zero. The access of each user is the sum of them. So a change and its record are one write, and a crash cannot leave one without the other.
 - Each change has its own number inside, and the count of changes is stored in another internal namespace: zero before the first change, and updated after each one.
-- The changes are read once, when the server starts. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
+- The changes are read when the server starts, and again at each change made while it runs. It refuses to start if one is damaged, missing, copied or moved to another place, or if the count is missing or does not match, because an access that was taken away could be back. This includes the last change. The local commands refuse the same.
 - It also refuses changes that no command makes after the ones before them, such as removing the administrator, creating a user who already has changes, or changing one who was removed. Nothing is deleted before every change is accepted. **Limit:** the creation of older users was not recorded, so in their databases a change to a name that never existed is only noticed if it needs a stored user.
 - One change more than the count is what a crash between the two writes leaves, also after the first change. It is accepted, and the count is corrected before any other change. Until then, the loss of that change alone would not be noticed.
 - **Limits:** the server does not notice
@@ -320,7 +321,14 @@ Permissions:
 - If the creation of the server administrator was interrupted, and a version from before permissions then created another user, the commands refuse every other change of users and accesses until `create-user` finishes the administrator.
 - **Limit:** a stored user has only the hash, and not the number of its change. So if only the page of the users goes back to an older state, an old password works again, also the one of a removed user whose name was created again, and nothing shows it.
 - A server that has permissions, but is from before these records, refuses to start with a database that has them. The ones from before permissions open it and ignore everything, as said above.
-- A change made by a local command has "local operator" as its author, because the server does not know who is using the computer.
+- **Changes while the server runs:** the library can give and revoke access, replace a password, and remove a user, with effect on the connections already open. Each change is first stored, with the same rules and the same record as the local commands, and then the server reads that user again. They are made one at a time.
+  - **When it counts:** once the change returns, no request is accepted with the access from before. A request is accepted when its permission is checked, right after the whole request arrives. The check and the change use the same lock, so there is no moment between them.
+  - **Requests in progress when an access is revoked:** the ones already accepted go on and are answered, even if they are still in the queue. So a write accepted before can reach the disk after the change returned. Refusing them would not undo the ones already in the storage, and the client could not tell one case from the other. The limits of D11 bound how many there are.
+    - **Limit:** a `get` or `range_scan` accepted before can also end after the change returned, and give a value written after it. There is no deadline for this if the disk is slow. To cut the answers too, replace the password or remove the user.
+  - **A new password, or a removed user:** every connection of that user is closed, without waiting for the answers. The same password again also closes them. A request still in the queue is dropped when its turn comes, and one that a thread already took ends without an answer. Until then, it still counts in the part of the queue of that user (D10), also for new connections. So a write can have been made or not, as in any connection that breaks. A login that was being checked with the old password is refused, or its connection is closed.
+  - **If a change fails,** it can have been stored or not. The server reads the user again anyway, and applies what is stored. If it cannot read that, it closes the connections of the user, who stays out until a change of that user works or the server starts again.
+  - **Cost:** each change reads the whole record again, so it takes longer as the record grows. It does not hold back requests while it reads.
+- A change made by a local command, or by the library while the server runs, has "local operator" as its author, because the server does not know who is using the computer.
 - Users from before permissions keep their password, and start without access. If there is only one, it is the server administrator.
 - Credentials are kept in an internal area that the data API cannot reach: a namespace of the same database whose name starts with a zero byte. The server answers requests for any such name as if it did not exist, with or without login.
 

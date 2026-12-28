@@ -1373,7 +1373,8 @@ mod tests {
         let whole = db.verify_shared().unwrap();
         let check = |lsn: u64, is_there: bool| {
             db.core.pager.wal.wait_durable(Lsn(lsn)).unwrap();
-            let after = open(data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
+            let after = open(data, log);
             assert_eq!(after.verify_shared().unwrap().leaked, 0);
             assert_eq!(after.namespace(b"gone").unwrap().is_some(), is_there);
             if is_there {
@@ -1435,7 +1436,7 @@ mod tests {
         };
         let open = |data: Disk, log: Disk| Db::open_in(data, log, options.clone()).unwrap();
         let db = open(data.clone(), log.clone());
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(log);
         let leaked = db.verify_shared().unwrap().leaked;
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
@@ -1488,7 +1489,7 @@ mod tests {
             (control.1.database, Lsn(control.1.redo))
         };
         let check = |count: usize| {
-            let (data, log) = (data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
             let log_options = noether_wal::Options::default();
             let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
             assert_eq!(cut.next_lsn(), start);
@@ -1772,6 +1773,251 @@ mod tests {
     /// Bytes of a damaged quota that take two pages of their own.
     const LARGE_QUOTA: usize = 5000;
 
+    /// Puts the page of an entry of the catalog with other bytes, as damage would.
+    fn change_page(db: &Db<Disk>, id: PageId, change: impl Fn(&mut Page)) {
+        let pager = &db.core.pager;
+        let run = || {
+            let slot = pager.write(id)?;
+            let mut page = slot.page.clone();
+            change(&mut page);
+            pager.commit(vec![crate::pager::Change { slot, page }])
+        };
+        let lsn = pager.run(run).unwrap();
+        db.core.finish(Ok(((), lsn))).unwrap();
+    }
+
+    fn outcome(db: &Db<Disk>) -> std::result::Result<Report, &'static str> {
+        db.verify_shared().map_err(|e| match e {
+            Error::Corrupt { reason, .. } => reason,
+            e => panic!("{e}"),
+        })
+    }
+
+    /// Every other damage is told in the same way with orphans of any kind around it.
+    #[test]
+    fn orphan_quotas_hide_no_other_damage() {
+        type Damage = fn(&Db<Disk>, PageId, PageId);
+        let quota = |limit, used| Quota { limit, used }.encode();
+        let damages: [(&str, std::result::Result<u64, &str>, Damage); 13] = [
+            ("nothing", Ok(0), |_, _, _| {}),
+            ("a lost tree", Ok(4), |db, _, _| {
+                db.core.tree(CATALOG).delete(b"b").map(drop).unwrap();
+            }),
+            ("a tree used twice", Err("page used twice"), |db, a, _| {
+                put_in_catalog(db, b"c", &a.to_le_bytes());
+            }),
+            (
+                "a removed tree in the free pages",
+                Err("not a tree page"),
+                |db, a, _| {
+                    // The first page of a value of `a`.
+                    let page = reference(&db.core.tree(a), b"k").page;
+                    put_in_catalog(db, &removed_key(page), &page.to_le_bytes());
+                },
+            ),
+            (
+                "a root marked as free",
+                Err("page in use is marked as free"),
+                |db, a, _| {
+                    change_page(db, 0, |page| page.flip_bit(a as usize));
+                },
+            ),
+            ("a page marked as used", Ok(1), |db, _, _| {
+                change_page(db, 0, |page| page.flip_bit(5000));
+            }),
+            ("a lost value", Err("not the expected value"), |db, _, b| {
+                let id = reference(&db.core.tree(b), b"k").page;
+                change_page(db, id, |page| *page = Page::new(Kind::Leaf, page.id(), 0));
+            }),
+            (
+                "a quota with less",
+                Err("the quota has a wrong count"),
+                |_, _, _| {},
+            ),
+            (
+                "a quota with more",
+                Err("the quota has a wrong count"),
+                |_, _, _| {},
+            ),
+            ("a short quota", Err("bad quota"), |db, a, _| {
+                put_in_catalog(db, &quota_key(a), &[1; 15]);
+            }),
+            (
+                "a quota where there was none",
+                Err("the quota has a wrong count"),
+                |db, _, b| {
+                    leave_quota(db, b);
+                },
+            ),
+            ("an unknown entry", Err("unknown entry"), |db, a, _| {
+                put_in_catalog(db, &[255; 300], &a.to_le_bytes());
+            }),
+            ("a bad removed tree", Err("bad removed tree"), |db, a, _| {
+                put_in_catalog(db, &removed_key(77), &a.to_le_bytes());
+            }),
+        ];
+        for (name, expected, damage) in damages {
+            for orphans in 0..5 {
+                let context = format!("{name}, with orphans {orphans}");
+                let db = new();
+                for name in [b"a", b"b"] {
+                    let space = db.create_namespace(name).unwrap();
+                    space.put(b"k", &[name[0]; 9000]).unwrap();
+                }
+                let root = |name| db.namespace(name).unwrap().unwrap().live.root;
+                let (a, b) = (root(b"a"), root(b"b"));
+                let space = db.namespace(b"a").unwrap().unwrap();
+                space.set_quota(Some(50)).unwrap();
+                let used = space.quota().unwrap().unwrap().used;
+                // Before and after the quota of `a`, and some with pages of their own.
+                let count = match orphans {
+                    0 => 0,
+                    1..4 => {
+                        for root in [0, 1, 6000] {
+                            let bytes = [&quota(1, 1)[..], b"short", &[1; LARGE_QUOTA]];
+                            put_in_catalog(&db, &quota_key(root), bytes[orphans - 1]);
+                        }
+                        3
+                    }
+                    // More than one leaf of them.
+                    _ => {
+                        (6000..6100).for_each(|root| leave_quota(&db, root));
+                        100
+                    }
+                };
+                damage(&db, a, b);
+                match name {
+                    "a quota with less" => put_in_catalog(&db, &quota_key(a), &quota(50, used - 1)),
+                    "a quota with more" => put_in_catalog(&db, &quota_key(a), &quota(50, used + 1)),
+                    _ => {}
+                }
+                let found = outcome(&db);
+                let leaked = found.as_ref().map(|report| report.leaked);
+                assert_eq!(leaked.map_err(|why| *why), expected, "{context}");
+                if let Ok(report) = found {
+                    assert_eq!(report.orphan_quotas, count, "{context}");
+                }
+            }
+        }
+    }
+
+    /// The damaged orphan says that its value is in pages of something else. Whatever
+    /// moment the power goes out at, only the orphan goes away, and the other data stays,
+    /// also after the new namespace is filled and removed.
+    #[test]
+    fn creating_over_a_damaged_orphan_never_touches_other_pages() {
+        let options = Options {
+            cache_pages: MIN_CACHE_PAGES,
+            ..Options::default()
+        };
+        let open = |data: &Disk, log: &Disk| {
+            Db::open_in(data.snapshot(), log.snapshot(), options.clone()).unwrap()
+        };
+        let mut rng = Rng(5);
+        let (mut before, mut after) = (0, 0);
+        for names in [1, 60_u8] {
+            for kind in 0..6 {
+                let (data, log) = <(Disk, Disk)>::default();
+                let db = Db::open_in(data.clone(), log.clone(), options.clone()).unwrap();
+                for i in 0..names {
+                    db.create_namespace(&[&[i; 200][..], &[i]].concat())
+                        .unwrap();
+                }
+                let kept = db.create_namespace(b"kept").unwrap();
+                kept.put(b"k", &[7; 9000]).unwrap();
+                let theirs = reference(&db.core.tree(kept.live.root), b"k");
+                let next_root = {
+                    let copy = open(&data, &log);
+                    copy.create_namespace(b"new").unwrap().live.root
+                };
+                let key = quota_key(next_root);
+                leave_quota(&db, next_root);
+                // The catalog could have taken that page for itself.
+                let copy = open(&data, &log);
+                assert_eq!(copy.create_namespace(b"new").unwrap().live.root, next_root);
+                drop(copy);
+                let at = |page, identity| Reference {
+                    len: 9000,
+                    page,
+                    identity,
+                };
+                let forged = match kind {
+                    0 => theirs,
+                    1 => at(theirs.page, theirs.identity.wrapping_add(1)),
+                    2 => at(kept.live.root, 0),
+                    3 => at(next_root, 0),
+                    4 => at(0, 0),
+                    _ => at(1 << 40, 9),
+                };
+                let mut leaf = CATALOG;
+                let pager = &db.core.pager;
+                loop {
+                    let page = pager.run(|| Ok(pager.read(leaf)?.page.clone())).unwrap();
+                    if page.is_leaf() {
+                        break;
+                    }
+                    leaf = page.child(page.child_index(&key));
+                }
+                change_page(&db, leaf, |page| {
+                    let i = page.find(&key).unwrap();
+                    page.remove_cell(i);
+                    let cell = crate::page::leaf_cell(&key, &Value::Overflow(forged));
+                    assert!(page.insert_cell(i, &cell));
+                });
+                db.verify_shared().unwrap_err();
+                let (data, log) = (data.snapshot(), log.snapshot());
+                drop(db);
+                for n in 0.. {
+                    let context = format!("{names} names, kind {kind}, write {n}");
+                    let (data, log) = (data.snapshot(), log.snapshot());
+                    let db = Db::open_in(data.clone(), log.clone(), options.clone()).unwrap();
+                    log.fail_write_after(n);
+                    let created = db.create_namespace(b"new").map(drop).is_ok();
+                    for disk in [&log, &data] {
+                        disk.fail_write_after(0);
+                        disk.fail_sync_after(0);
+                    }
+                    let (data, log) = data.crash_both(&log, &mut rng);
+                    drop(db);
+                    let db = open(&data, &log);
+                    let is_there = db.namespace(b"new").unwrap().is_some();
+                    assert!(is_there || !created, "{context}");
+                    let new = match is_there {
+                        true => db.namespace(b"new").unwrap().unwrap(),
+                        false => db.create_namespace(b"new").unwrap(),
+                    };
+                    before += u32::from(!is_there);
+                    after += u32::from(is_there);
+                    assert_eq!(new.live.root, next_root, "{context}");
+                    assert_eq!(new.quota().unwrap(), None, "{context}");
+                    let check = |orphans| {
+                        let report = db.verify_shared().unwrap();
+                        let found = (report.leaked, report.orphan_quotas);
+                        assert_eq!(found, (0, orphans), "{context}");
+                        let kept = db.namespace(b"kept").unwrap().unwrap();
+                        let value = kept.get(b"k").unwrap();
+                        assert!(value.as_deref() == Some(&[7; 9000][..]), "{context}");
+                        report.pages
+                    };
+                    let empty = check(0);
+                    // It takes the next free pages, which must not be of `kept`.
+                    for i in 0..8 {
+                        new.put(&[i], &[8; 9000]).unwrap();
+                    }
+                    assert!(check(0) > empty + 16, "{context}");
+                    assert!(db.remove_namespace(b"new").unwrap());
+                    while check(0) >= empty {
+                        thread::yield_now();
+                    }
+                    if created {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(before > 0 && after > 0, "{before} {after}");
+    }
+
     /// What a version that does not know quotas leaves when it frees a root.
     fn leave_quota(db: &Db<Disk>, root: PageId) {
         let quota = Quota { limit: 1, used: 1 };
@@ -1842,7 +2088,7 @@ mod tests {
                 }
             }
         }
-        let (data, log) = (data.snapshot(), log.snapshot());
+        let (data, log) = data.snapshot_both(&log);
         let wal = &db.core.pager.wal;
         let start = wal.next_lsn();
         // Before and after the names that are not names, which begin with 0xff too.
@@ -1875,9 +2121,12 @@ mod tests {
             db.core.visit_catalog(Bound::Unbounded, visit).unwrap();
             (roots, quotas)
         };
-        let before = quotas_of(&open(data.snapshot(), log.snapshot())).1;
+        let before = {
+            let (data, log) = data.snapshot_both(&log);
+            quotas_of(&open(data, log)).1
+        };
         for count in 0..=records.len() {
-            let (data, log) = (data.snapshot(), log.snapshot());
+            let (data, log) = data.snapshot_both(&log);
             let log_options = noether_wal::Options::default();
             let cut = Wal::open(log.clone(), database, redo, log_options).unwrap();
             assert_eq!(cut.next_lsn(), start);
@@ -1975,7 +2224,8 @@ mod tests {
                 (data, log) = crashed;
                 cut += u32::from(result.is_err());
 
-                let db = Db::open_in(data.snapshot(), log.snapshot(), options.clone()).unwrap();
+                let (copy, log_copy) = data.snapshot_both(&log);
+                let db = Db::open_in(copy, log_copy, options.clone()).unwrap();
                 let mut found = BTreeMap::new();
                 let (mut roots, mut quotas) = (HashSet::new(), HashSet::new());
                 let mut names = Vec::new();
