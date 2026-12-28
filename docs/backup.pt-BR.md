@@ -39,6 +39,7 @@ Ele lê todas as páginas em uso e mostra os namespaces, quantas chaves cada um 
 
 - **Ele muda os arquivos.** Abrir um banco recupera o log, se preciso, e fechá-lo grava o resultado. O conteúdo continua o mesmo, exceto por um fim de log incompleto, que é cortado.
 - **Ele recusa links,** simbólicos ou hard links, e junctions, porque mudaria o original por meio deles. A pasta indicada pode ser um link. **No Windows ele não vê hard links,** então nunca confira uma cópia que os tenha.
+- **Ele recusa outros nomes no log,** como `… - Copy.wal`, que alguns programas dão a cópias, porque o banco ignoraria esses arquivos. Copie de novo, sem mudar os nomes.
 - **Só confira pastas de uma origem em que você confia.** Quem pode escrever em uma ainda consegue trocar um arquivo entre essa checagem e a abertura.
 - **Código de saída:** 0 se nenhum dano foi encontrado, 2 se o fim do log estava incompleto e foi cortado, e 1 para qualquer outra coisa, como dano, uma pasta sem banco, um banco em uso ou de uma versão mais nova.
 - **Um fim incompleto** é normal depois de uma queda: é uma escrita que nunca foi confirmada. Também pode ser dano na última confirmada. Na cópia de um banco que foi fechado, nunca é normal: faça outra cópia. Ele é cortado na primeira vez, então o próximo `verify` não o mostra.

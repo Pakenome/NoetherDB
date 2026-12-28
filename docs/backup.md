@@ -39,6 +39,7 @@ It reads every page in use, and shows the namespaces, how many keys each one has
 
 - **It changes the files.** Opening a database recovers its log, if needed, and closing it writes the result. The contents stay the same, except for an incomplete end of the log, which is cut.
 - **It refuses links,** symbolic or hard, and junctions, because it would change the original through them. The directory given can be a link. **On Windows it does not see hard links,** so never check a copy that has them.
+- **It refuses other names in the log,** such as `… - Copy.wal`, that some programs give to copies, because the database would ignore those files. Copy again, without changing the names.
 - **Only check directories from a source that you trust.** Someone who can write in one can still replace a file between this check and the opening.
 - **Exit code:** 0 if no damage was found, 2 if the end of the log was incomplete and was cut, and 1 for anything else, such as damage, a directory without a database, one in use, or one of a newer version.
 - **An incomplete end** is normal after a crash: it is a write that was never confirmed. It can also be damage to the last confirmed one. In a copy of a database that was closed, it is never normal: make another copy. It is cut the first time, so the next `verify` does not show it.

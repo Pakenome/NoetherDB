@@ -162,7 +162,7 @@ fn a_directory_without_a_database_stays_as_it_is() {
                     fs::rename(copied.0.join("wal"), folder.0.join("wal")).unwrap();
                 }
                 "empty wal" => fs::create_dir(folder.0.join("wal")).unwrap(),
-                "empty log" => fs::write(folder.0.join("wal/00.wal"), b"").unwrap(),
+                "empty log" => fs::write(folder.0.join("wal/0000000000000001.wal"), b"").unwrap(),
                 "empty control" => fs::write(folder.0.join("control"), b"").unwrap(),
                 "empty data" => fs::write(folder.0.join("data"), b"").unwrap(),
                 "other control" => fs::write(folder.0.join("control"), [7; 5000]).unwrap(),
@@ -341,6 +341,47 @@ fn a_log_with_a_part_missing_is_refused_unless_it_is_the_last() {
         let mut after = files(&folder.0);
         after.retain(|path, _| path.file_name().unwrap() != "lock");
         assert!(after == before, "{missing:?}: changed");
+    }
+}
+
+/// Windows gives such names to copies. The log ignores them, so the database could open
+/// without what is in them.
+#[test]
+fn a_file_of_the_log_with_another_name_is_refused_without_changes() {
+    let original = crashed();
+    let last = last_segment(&original.0);
+    let digits = last.file_stem().unwrap().to_str().unwrap();
+    for name in [
+        format!("{digits} - Copy.wal"),
+        format!("{digits} (1).wal"),
+        format!("0{digits}.wal"),
+        "1.wal".into(),
+        "0000000000000000.wal".into(),
+        "000000000000000A.wal".into(),
+        "000000000000000g.wal".into(),
+        "00000000000000ff.WAL".into(),
+        ".wal".into(),
+    ] {
+        // In place of the right one, and beside it.
+        for beside in [false, true] {
+            let copied = copy(&original.0);
+            let log = copied.0.join("wal");
+            let right = log.join(last.file_name().unwrap());
+            if beside {
+                fs::copy(&right, log.join(&name)).unwrap();
+            } else {
+                fs::rename(&right, log.join(&name)).unwrap();
+            }
+            let before = files(&copied.0);
+            let (code, shown) = verify(&copied.0);
+            let expected = format!("{:?} does not have the name", Path::new("wal").join(&name));
+            assert!(code == 1 && shown.contains(&expected), "{shown}");
+            assert!(!shown.contains("changes the files"), "{shown}");
+            assert!(
+                files(&copied.0) == before,
+                "{name} beside {beside}: changed"
+            );
+        }
     }
 }
 
