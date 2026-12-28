@@ -37,7 +37,8 @@ pub enum Error {
     InvalidKey,
     /// The value is larger than [`crate::MAX_VALUE`].
     ValueTooLarge,
-    /// The scan limit is zero or above [`crate::MAX_SCAN`].
+    /// The limit of a scan or of a list of namespaces is zero or above
+    /// [`crate::MAX_SCAN`].
     InvalidLimit,
     /// The name is empty or larger than [`crate::MAX_NAME`].
     InvalidName,
@@ -92,7 +93,9 @@ impl fmt::Display for Error {
             Error::UnsupportedVersion => f.write_str("unsupported data format version"),
             Error::InvalidKey => f.write_str("the key is empty or too large"),
             Error::ValueTooLarge => f.write_str("the value is too large"),
-            Error::InvalidLimit => f.write_str("the scan limit is zero or too large"),
+            Error::InvalidLimit => {
+                f.write_str("the limit of the scan or list is zero or too large")
+            }
             Error::InvalidName => f.write_str("the namespace name is empty or too large"),
             Error::NamespaceExists => f.write_str("the namespace already exists"),
             Error::NamespaceRemoved => f.write_str("the namespace was removed"),
