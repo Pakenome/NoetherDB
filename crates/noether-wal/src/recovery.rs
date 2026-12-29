@@ -129,7 +129,11 @@ fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {
                 Parsed::Valid(batch) => batch,
                 Parsed::Foreign => return Err(Error::WrongDatabase),
                 Parsed::OtherVersion => return Err(Error::UnsupportedVersion),
-                _ => {
+                // An interrupted write would not have the right checksum.
+                Parsed::LsnTooLarge => {
+                    return Err(corrupt(number, offset, "position is too large"));
+                }
+                Parsed::Invalid => {
                     scan.segments.push(segment);
                     scan.broken = Some((index, offset));
                     return Ok(scan);
