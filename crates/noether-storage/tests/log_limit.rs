@@ -6,7 +6,7 @@ mod common;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Disk, Rng};
 use noether_storage::{Db, Options};
@@ -277,11 +277,25 @@ fn writes_wait_at_the_limit() {
                 space.put(&i.to_be_bytes(), &[7; 60_000]).unwrap();
             }
         });
+        let start = Instant::now();
         while size() < LIMIT && !writer.is_finished() {
+            assert!(start.elapsed() < PATIENCE, "never got to the limit");
             thread::sleep(Duration::from_millis(5));
         }
-        // Enough for many more writes, if they did not wait.
-        thread::sleep(Duration::from_secs(1));
+        // The same writes in another database, where nothing waits. By the end, the writer
+        // had its turns too, however slow the computer is, and would be far past the limit.
+        let other = Disks::default();
+        let free = open(&other, 1024 * MIB);
+        let space = free.create_namespace(b"a").unwrap();
+        let start = Instant::now();
+        for i in 0.. {
+            if i >= 200 && start.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+            space
+                .put(&(i % 400u32).to_be_bytes(), &[7; 60_000])
+                .unwrap();
+        }
         let (size, ended) = (size(), writer.is_finished());
         disks.0.release_syncs();
         writer.join().unwrap();
