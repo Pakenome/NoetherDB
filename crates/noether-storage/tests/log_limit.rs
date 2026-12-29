@@ -264,6 +264,10 @@ fn a_crash_while_leaving_the_large_segment_loses_nothing() {
 /// Without a checkpoint that ends, writes wait at the limit, and go on after it.
 #[test]
 fn writes_wait_at_the_limit() {
+    must_end("at the limit", wait_at_the_limit);
+}
+
+fn wait_at_the_limit() {
     const LIMIT: u64 = 2 * MIB;
     let disks = Disks::default();
     let db = open(&disks, LIMIT);
@@ -277,9 +281,7 @@ fn writes_wait_at_the_limit() {
                 space.put(&i.to_be_bytes(), &[7; 60_000]).unwrap();
             }
         });
-        let start = Instant::now();
         while size() < LIMIT && !writer.is_finished() {
-            assert!(start.elapsed() < PATIENCE, "never got to the limit");
             thread::sleep(Duration::from_millis(5));
         }
         // The same writes in another database, where nothing waits. By the end, the writer
