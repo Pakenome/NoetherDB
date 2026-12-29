@@ -12,7 +12,8 @@ use noether_client::{Client, Error};
 use noether_protocol::{ErrorCode, LEN, MAX_FRAME, Response, frame_len};
 use noether_server::{Rights, Server, Settings, create_namespace, create_user, grant};
 use noether_storage::{Db, Options};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -69,6 +70,13 @@ async fn frame(input: &mut TcpStream) -> Vec<u8> {
     frame
 }
 
+/// Passes on what comes, and then the end of it.
+async fn pass_on(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
+    if copy(&mut from, &mut to).await.is_ok() {
+        let _ = to.shutdown().await;
+    }
+}
+
 /// Loses the first connection after `requests` of them, that go one at a time.
 async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -103,7 +111,14 @@ async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -
                 refused.encode(id, &mut answer).unwrap();
                 near.write_all(&answer).await.unwrap();
             }
-            let _ = copy_bidirectional(&mut near, &mut far).await;
+            // A task for each direction. With a single one, in `copy_bidirectional`, a write
+            // was seen to wait until the deadline, on Windows with a busy processor. The
+            // reads of the other side probably held it back.
+            let (from_near, to_near) = near.into_split();
+            let (from_far, to_far) = far.into_split();
+            let there = tokio::spawn(pass_on(from_near, to_far));
+            pass_on(from_far, to_near).await;
+            there.await.unwrap();
         }
     });
     address
