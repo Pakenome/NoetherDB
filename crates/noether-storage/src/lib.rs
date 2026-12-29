@@ -5,8 +5,8 @@
 //! scans its keys in order. It has no users or permissions: whoever has the [`Db`] can
 //! do everything. The disk format is frozen: a future version may require converting
 //! the databases written in it. That version will include the tool, which does not exist
-//! yet, and no data will be lost. The project is still under development, so do not use it
-//! in production.
+//! yet, and it has to keep all their contents. The project is still under development,
+//! so do not use it in production.
 //!
 //! ```no_run
 //! use noether_storage::{Db, Options, Result};
