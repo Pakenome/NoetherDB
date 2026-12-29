@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Only for tests: a database that takes time and random bytes from a seed, and has no
+# threads of its own.
+simulation = ["noether-wal/simulation"]
+
 [dependencies]
 crc32fast.workspace = true
 getrandom.workspace = true
@@ -22,3 +27,7 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+[[test]]
+name = "simulation"
+required-features = ["simulation"]

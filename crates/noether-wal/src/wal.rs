@@ -30,6 +30,9 @@ impl Default for Options {
 pub struct Wal<D: Dir> {
     shared: Arc<Shared<D>>,
     writer: Option<JoinHandle<()>>,
+    /// In place of the thread.
+    #[cfg(feature = "simulation")]
+    inline: Option<Mutex<Writer<D>>>,
     discarded: Option<Discarded>,
 }
 
@@ -95,6 +98,27 @@ impl<D: Dir> Wal<D> {
     /// If the log lost whole batches or segments at its end and `redo` still fits,
     /// nothing in it shows the loss.
     pub fn open(dir: D, database: [u8; 16], redo: Lsn, options: Options) -> Result<Self> {
+        let (mut wal, writer) = Self::prepare(dir, database, redo, options)?;
+        let thread = thread::Builder::new().name("noether-wal".into());
+        wal.writer = Some(thread.spawn(move || writer.run())?);
+        Ok(wal)
+    }
+
+    /// Like [`Wal::open`], but without a thread. Whoever waits for a record, or for
+    /// room, writes what was added so far, and so does [`Wal::write_pending`].
+    #[cfg(feature = "simulation")]
+    pub fn open_inline(dir: D, database: [u8; 16], redo: Lsn, options: Options) -> Result<Self> {
+        let (mut wal, writer) = Self::prepare(dir, database, redo, options)?;
+        wal.inline = Some(Mutex::new(writer));
+        Ok(wal)
+    }
+
+    fn prepare(
+        dir: D,
+        database: [u8; 16],
+        redo: Lsn,
+        options: Options,
+    ) -> Result<(Self, Writer<D>)> {
         if options.segment_size < format::ALIGNMENT {
             return Err(Error::InvalidOption("segment_size is too small"));
         }
@@ -127,15 +151,36 @@ impl<D: Dir> Wal<D> {
             sequence: recovered.next_sequence,
             segment_size: options.segment_size,
         };
-        let writer = thread::Builder::new()
-            .name("noether-wal".into())
-            .spawn(move || writer.run())?;
-        Ok(Wal {
+        let wal = Wal {
             shared,
-            writer: Some(writer),
+            writer: None,
+            #[cfg(feature = "simulation")]
+            inline: None,
             discarded: recovered.discarded,
-        })
+        };
+        Ok((wal, writer))
     }
+
+    /// Writes what was added so far, if the log has no thread for that.
+    #[cfg(feature = "simulation")]
+    pub fn write_pending(&self) {
+        if let Some(writer) = &self.inline {
+            let mut writer = lock(writer);
+            let mut buf = Vec::new();
+            loop {
+                {
+                    let queue = lock(&self.shared.queue);
+                    if queue.records == 0 || queue.failed.is_some() {
+                        return;
+                    }
+                }
+                writer.write_next(&mut buf);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "simulation"))]
+    fn write_pending(&self) {}
 
     /// Incomplete end of the log that was cut when it was opened, if any.
     ///
@@ -184,6 +229,7 @@ impl<D: Dir> Wal<D> {
     /// Waits until a record of `len` bytes fits. Another thread may take the room.
     pub fn wait_for_room(&self, len: usize) -> Result<()> {
         let needed = needed(len)?;
+        self.write_pending();
         let mut queue = lock(&self.shared.queue);
         loop {
             if let Some(kind) = queue.failed {
@@ -201,6 +247,7 @@ impl<D: Dir> Wal<D> {
         if self.is_durable(lsn) {
             return Ok(());
         }
+        self.write_pending();
         let mut queue = lock(&self.shared.queue);
         if lsn.0 >= queue.next_lsn {
             return Err(Error::UnknownLsn(lsn));
@@ -358,6 +405,7 @@ impl<D: Dir> Wal<D> {
             // A panic there was already recorded as a failure.
             let _ = writer.join();
         }
+        self.write_pending();
     }
 }
 
@@ -380,26 +428,33 @@ impl<D: Dir> Writer<D> {
         let shared = Arc::clone(&self.shared);
         let _guard = FailOnPanic(&shared);
         let mut buf = vec![0; HEADER];
-        while let Some((first_lsn, records)) = self.next_batch(&mut buf) {
-            if let Err(e) = self.commit(&mut buf, first_lsn, records) {
-                // Never retried: after a failed sync the system may have dropped
-                // the data and report success the next time.
-                self.shared.fail(e.kind());
-                return;
-            }
-            let end = first_lsn + u64::from(records);
-            let ready: Vec<_> = {
-                let mut queue = lock(&self.shared.queue);
-                self.shared.durable_end.store(end, Ordering::Release);
-                queue.writing = 0;
-                let is_ready = |(lsn, _): &mut (u64, Waiter)| *lsn < end;
-                queue.waiters.extract_if(.., is_ready).collect()
-            };
-            self.shared.progress.notify_all();
-            for (_, waiter) in ready {
-                tell(waiter, Ok(()));
-            }
+        while self.write_next(&mut buf) {}
+    }
+
+    /// Writes one batch and tells who waits for it. Returns whether there can be more.
+    fn write_next(&mut self, buf: &mut Vec<u8>) -> bool {
+        let Some((first_lsn, records)) = self.next_batch(buf) else {
+            return false;
+        };
+        if let Err(e) = self.commit(buf, first_lsn, records) {
+            // Never retried: after a failed sync the system may have dropped the data
+            // and report success the next time.
+            self.shared.fail(e.kind());
+            return false;
         }
+        let end = first_lsn + u64::from(records);
+        let ready: Vec<_> = {
+            let mut queue = lock(&self.shared.queue);
+            self.shared.durable_end.store(end, Ordering::Release);
+            queue.writing = 0;
+            let is_ready = |(lsn, _): &mut (u64, Waiter)| *lsn < end;
+            queue.waiters.extract_if(.., is_ready).collect()
+        };
+        self.shared.progress.notify_all();
+        for (_, waiter) in ready {
+            tell(waiter, Ok(()));
+        }
+        true
     }
 
     /// Takes everything queued. Returns `None` when closing with nothing left.

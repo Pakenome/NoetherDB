@@ -24,7 +24,11 @@ fn every_record_gets_one_true_answer() {
     const THREADS: usize = 4;
     const RECORDS: usize = 150;
     let mut failures = 0;
-    for seed in 0..40u64 {
+    for seed in 0..400u64 {
+        // How many failures are reached depends on the computer.
+        if seed >= 40 && failures > 5 {
+            break;
+        }
         let disk = Disk::default();
         let wal = open(&disk);
         disk.fail_sync_after(Rng(seed).below(8));

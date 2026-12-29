@@ -10,6 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::env::Env;
 use crate::pager::lock;
 
 /// Size of the log from which writes are held, and checkpoints do not pause.
@@ -39,6 +40,7 @@ pub(crate) struct Hold {
 pub(crate) struct Brake {
     max_log_size: u64,
     longest: Duration,
+    env: Env,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -55,16 +57,17 @@ struct State {
 }
 
 impl State {
-    fn is_over(&self, hold: Hold) -> bool {
-        self.closed || self.releases != hold.releases || hold.until <= Instant::now()
+    fn is_over(&self, hold: Hold, now: Instant) -> bool {
+        self.closed || self.releases != hold.releases || hold.until <= now
     }
 }
 
 impl Brake {
-    pub fn new(max_log_size: u64, longest: Duration) -> Self {
+    pub fn new(max_log_size: u64, longest: Duration, env: Env) -> Self {
         Brake {
             max_log_size,
             longest,
+            env,
             state: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -84,19 +87,27 @@ impl Brake {
             return None;
         }
         Some(Hold {
-            until: Instant::now() + delay,
+            until: self.env.now() + delay,
             releases,
         })
     }
 
     pub fn is_over(&self, hold: Hold) -> bool {
-        lock(&self.state).is_over(hold)
+        lock(&self.state).is_over(hold, self.env.now())
     }
 
     pub fn wait(&self, hold: Hold) {
         let mut state = lock(&self.state);
-        while !state.is_over(hold) {
-            let left = hold.until.saturating_duration_since(Instant::now());
+        loop {
+            let now = self.env.now();
+            if state.is_over(hold, now) {
+                return;
+            }
+            let left = hold.until.saturating_duration_since(now);
+            if self.env.is_simulated() {
+                self.env.sleep(left);
+                continue;
+            }
             let wait = self.changed.wait_timeout(state, left);
             state = wait.unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -105,7 +116,7 @@ impl Brake {
     /// Calls `done` when the hold is over, here if it already is.
     pub fn then(&self, hold: Hold, done: impl FnOnce() + Send + 'static) {
         let mut state = lock(&self.state);
-        if state.is_over(hold) {
+        if state.is_over(hold, self.env.now()) {
             drop(state);
             return done();
         }
@@ -142,23 +153,29 @@ impl Brake {
         self.changed.notify_all();
     }
 
+    fn take_ready(&self, state: &mut State) -> BTreeMap<(Instant, u64), Done> {
+        if state.closed || state.released {
+            state.released = false;
+            return std::mem::take(&mut state.held);
+        }
+        let later = state.held.split_off(&(self.env.now(), u64::MAX));
+        std::mem::replace(&mut state.held, later)
+    }
+
+    /// Calls what is held and ready now.
+    pub fn run_once(&self) {
+        let ready = self.take_ready(&mut lock(&self.state));
+        call(ready);
+    }
+
     /// Calls what is held, each at its time, until this is closed.
     pub fn run(&self) {
         let mut state = lock(&self.state);
         loop {
-            let ready = if state.closed || state.released {
-                state.released = false;
-                std::mem::take(&mut state.held)
-            } else {
-                let later = state.held.split_off(&(Instant::now(), u64::MAX));
-                std::mem::replace(&mut state.held, later)
-            };
+            let ready = self.take_ready(&mut state);
             if !ready.is_empty() {
                 drop(state);
-                for done in ready.into_values() {
-                    // A panic in one must not keep the others waiting.
-                    let _ = catch_unwind(AssertUnwindSafe(done));
-                }
+                call(ready);
                 state = lock(&self.state);
                 continue;
             }
@@ -167,7 +184,7 @@ impl Brake {
             }
             state = match state.held.first_key_value() {
                 Some((&(until, _), _)) => {
-                    let left = until.saturating_duration_since(Instant::now());
+                    let left = until.saturating_duration_since(self.env.now());
                     let wait = self.changed.wait_timeout(state, left);
                     wait.unwrap_or_else(PoisonError::into_inner).0
                 }
@@ -177,6 +194,13 @@ impl Brake {
                 }
             };
         }
+    }
+}
+
+fn call(ready: BTreeMap<(Instant, u64), Done>) {
+    for done in ready.into_values() {
+        // A panic in one must not keep the others waiting.
+        let _ = catch_unwind(AssertUnwindSafe(done));
     }
 }
 
@@ -234,7 +258,7 @@ mod tests {
         const THREADS: usize = 4;
         const EACH: usize = 2000;
         for longest in [Duration::from_micros(200), Duration::from_secs(3600)] {
-            let brake = Brake::new(1 << 20, longest);
+            let brake = Brake::new(1 << 20, longest, Env::default());
             let calls: std::sync::Arc<Vec<_>> =
                 std::sync::Arc::new((0..THREADS * EACH).map(|_| AtomicUsize::new(0)).collect());
             std::thread::scope(|scope| {
@@ -279,7 +303,7 @@ mod tests {
     /// A checkpoint can end just after the size of the log is read.
     #[test]
     fn a_release_while_a_write_starts_to_be_held_is_not_missed() {
-        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600), Env::default());
         let hold = brake.hold(|| {
             brake.release();
             1 << 20
@@ -292,7 +316,7 @@ mod tests {
     /// The thread is already waiting for a write when one that ends earlier comes.
     #[test]
     fn a_write_that_ends_first_does_not_wait_for_an_earlier_one() {
-        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600), Env::default());
         let (tell, told) = std::sync::mpsc::channel();
         let give = |name, after| {
             let hold = Hold {
@@ -320,7 +344,7 @@ mod tests {
     /// All of them are already over when the thread starts, so no time is involved.
     #[test]
     fn writes_are_let_go_in_the_order_of_their_ends() {
-        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600), Env::default());
         let (tell, told) = std::sync::mpsc::channel();
         let now = Instant::now();
         for (n, end) in [3, 1, 2].into_iter().enumerate() {
@@ -340,7 +364,7 @@ mod tests {
     /// A release is only for what came before it, and only when the log is small again.
     #[test]
     fn writes_are_held_again_after_a_release() {
-        let brake = Brake::new(1 << 20, Duration::from_secs(3600));
+        let brake = Brake::new(1 << 20, Duration::from_secs(3600), Env::default());
         let (tell, told) = std::sync::mpsc::channel();
         let until = Instant::now() + Duration::from_secs(3600);
         std::thread::scope(|scope| {

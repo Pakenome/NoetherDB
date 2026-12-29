@@ -27,6 +27,7 @@ use std::time::Duration;
 use noether_wal::{Dir, LogFile, Lsn, Wal};
 
 use crate::brake::Brake;
+use crate::env::Env;
 use crate::error::{Error, Result, corrupt, from_log};
 use crate::page::{Kind, PAGE_SIZE, Page, PageId};
 use crate::record;
@@ -152,7 +153,14 @@ impl Health {
 
 impl<D: Dir> Pager<D> {
     /// There is no reserve at first, since recovery has to finish if it can.
-    pub fn new(data: D, file: D::File, wal: Wal<D>, redo: Lsn, frames: usize) -> Result<Self> {
+    pub fn new(
+        data: D,
+        file: D::File,
+        wal: Wal<D>,
+        redo: Lsn,
+        frames: usize,
+        env: Env,
+    ) -> Result<Self> {
         let frame = || Frame {
             slot: RwLock::new(Slot {
                 id: NO_PAGE,
@@ -169,7 +177,7 @@ impl<D: Dir> Pager<D> {
         Ok(Pager {
             size: AtomicU64::new(file.size()? / PAGE_SIZE as u64),
             growth: Mutex::new(()),
-            space: Space::new(data),
+            space: Space::new(data, env),
             reserve: AtomicU64::new(0),
             frames: (0..frames).map(|_| frame()).collect(),
             shards: (0..SHARDS).map(|_| Default::default()).collect(),
@@ -566,7 +574,7 @@ mod tests {
                 .unwrap();
         }
         let wal = Wal::open(disk.clone(), [1; 16], Lsn::FIRST, Default::default()).unwrap();
-        let pager = Pager::new(disk, file, wal, Lsn::FIRST, 4).unwrap();
+        let pager = Pager::new(disk, file, wal, Lsn::FIRST, 4, Env::default()).unwrap();
         pager.load(0).unwrap();
         let waiting = pager.frame_of(0).unwrap();
         (1..10).for_each(|id| pager.load(id).unwrap());
