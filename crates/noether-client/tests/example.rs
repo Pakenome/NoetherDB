@@ -77,6 +77,29 @@ async fn pass_on(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
     }
 }
 
+/// One of the connections after the one that was lost.
+async fn later(mut near: TcpStream, to: SocketAddr, then: Then) {
+    let mut far = TcpStream::connect(to).await.unwrap();
+    if then == Then::Refuses {
+        far.write_all(&frame(&mut near).await).await.unwrap();
+        near.write_all(&frame(&mut far).await).await.unwrap();
+        let request = frame(&mut near).await;
+        // After the length, the version and the kind.
+        let id = u64::from_le_bytes(request[6..14].try_into().unwrap());
+        let mut answer = Vec::new();
+        let refused = Response::Error(ErrorCode::Busy);
+        refused.encode(id, &mut answer).unwrap();
+        near.write_all(&answer).await.unwrap();
+    }
+    // A task for each direction. With a single one, in `copy_bidirectional`, a write was seen
+    // to wait until the deadline, on Windows with a busy processor. The reads of the other
+    // side probably held it back.
+    let (from_near, to_near) = near.into_split();
+    let (from_far, to_far) = far.into_split();
+    tokio::spawn(pass_on(from_near, to_far));
+    pass_on(from_far, to_near).await;
+}
+
 /// Loses the first connection after `requests` of them, that go one at a time.
 async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,30 +118,12 @@ async fn unreliable(to: SocketAddr, requests: usize, loses: Loses, then: Then) -
         }
         drop((near, far));
         loop {
-            let (mut near, _) = listener.accept().await.unwrap();
-            if then == Then::Closed {
-                continue;
+            let (near, _) = listener.accept().await.unwrap();
+            // Each one in its own task: the example only drops a connection that stopped
+            // answering after it has the next one.
+            if then != Then::Closed {
+                tokio::spawn(later(near, to, then));
             }
-            let mut far = TcpStream::connect(to).await.unwrap();
-            if then == Then::Refuses {
-                far.write_all(&frame(&mut near).await).await.unwrap();
-                near.write_all(&frame(&mut far).await).await.unwrap();
-                let request = frame(&mut near).await;
-                // After the length, the version and the kind.
-                let id = u64::from_le_bytes(request[6..14].try_into().unwrap());
-                let mut answer = Vec::new();
-                let refused = Response::Error(ErrorCode::Busy);
-                refused.encode(id, &mut answer).unwrap();
-                near.write_all(&answer).await.unwrap();
-            }
-            // A task for each direction. With a single one, in `copy_bidirectional`, a write
-            // was seen to wait until the deadline, on Windows with a busy processor. The
-            // reads of the other side probably held it back.
-            let (from_near, to_near) = near.into_split();
-            let (from_far, to_far) = far.into_split();
-            let there = tokio::spawn(pass_on(from_near, to_far));
-            pass_on(from_far, to_near).await;
-            there.await.unwrap();
         }
     });
     address
