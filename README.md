@@ -13,7 +13,7 @@
 <p align="center"><b>English</b> · <a href="README.pt-BR.md">Português</a></p>
 
 > **Status: under development, do not use in production.**
-> The storage works as a Rust library, and there is a first server with login, that only accepts connections from the same computer. Each user has permissions per namespace. There is no TLS yet. The disk format can still change.
+> The storage works as a Rust library, and there is a first server with login, that only accepts connections from the same computer. Each user has permissions per namespace. There is no TLS yet. The disk format is frozen: a future version may require converting the databases written in it. That version will include the tool, which does not exist yet, and it has to keep all their contents ([rules and limits](docs/design.md#d17-frozen-disk-format)).
 
 ## What works today
 
@@ -68,12 +68,12 @@ Create a user, which asks for a password, and a namespace. Let the user read and
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
-cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace app
+cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace app --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
 
-It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing until you grant it, and that includes the first one and users created by older versions. The other commands are `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` and `list-changes`: `--help` explains them, and all of them need the server to be stopped. **Versions from before permissions ignore them**, so do not open this database with one of them: any user would be able to use all the data. To read the password from a file, use `--password-file`. On Linux and macOS, only you can have permission to read it (`chmod 600`); on Windows, this is not checked. With `--no-login`, the server needs no user, and any program on the computer can use all the data. For Rust programs, there is a first client library, [noether-client](crates/noether-client/src/lib.rs). For other languages, the messages are in [noether-protocol](crates/noether-protocol/src/lib.rs). The [design](docs/design.md#server-parts-still-missing) lists what is missing.
+It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing until you grant it, and that includes the first one and users created by older versions. The other commands are `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces`, `list-changes` and `verify`: `--help` explains them, and all of them need the server to be stopped. **Versions from before permissions ignore them**, so do not open this database with one of them: any user would be able to use all the data. To read the password from a file, use `--password-file`. On Linux and macOS, only you can have permission to read it (`chmod 600`); on Windows, this is not checked. With `--no-login`, the server needs no user, and any program on the computer can use all the data. For Rust programs, there is a first client library, [noether-client](crates/noether-client/src/lib.rs). For other languages, the messages are in [noether-protocol](crates/noether-protocol/src/lib.rs). The [design](docs/design.md#server-parts-still-missing) lists what is missing.
 
 ## Next steps
 
@@ -85,6 +85,7 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 
 - [Design](docs/design.md): architecture decisions and the reasons behind them
 - [Threat model](docs/threat-model.md): what we protect and what is out of scope
+- [Copying and restoring](docs/backup.md): how to copy a database with the server stopped, check the copy and restore it
 - [Security](SECURITY.md): how to report a vulnerability
 - [Contributing](CONTRIBUTING.md)
 
@@ -94,7 +95,7 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 | --- | --- | --- |
 | `noether-storage` | File-backed paged B+ tree with a page cache | Implemented |
 | `noether-wal` | Write-ahead log with CRC32 and batched fsync | Implemented |
-| `noether-server` | Binary TCP protocol and TLS via rustls | Works only on the same computer, with [parts missing](docs/design.md#server-parts-still-missing) |
+| `noether-server` | Binary TCP protocol, with login and permissions per namespace | Works only on the same computer, with [parts missing](docs/design.md#server-parts-still-missing) |
 | `noether-protocol` | Messages between client and server | Done |
 | `noether-client` | Client library for Rust, with Tokio | Connects only to the same computer, without TLS. If the port is forwarded, as by an SSH tunnel, passwords and data can leave it |
 | `noether-bench` | Constant-rate load generator | Measures the storage; over the network is planned |
@@ -102,3 +103,7 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 ## License
 
 Licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+
+In plain words: you can use, change and sell NoetherDB. If you distribute it, changed or not, you have to offer its source code under this same license. If you change it and let other people use your version over a network, you have to offer them the source code of that version, also under this license. This may also apply to a program that includes the library, so check the license before you distribute one or offer it over a network.
+
+This is only a summary, not legal advice. What counts is the text of the [LICENSE](LICENSE) file.

@@ -47,7 +47,7 @@ pub struct Options {
     /// Pages of 4 KiB kept in memory.
     pub cache_pages: usize,
     /// Size of the log at which writes wait for a checkpoint. A checkpoint starts
-    /// at half of it. The log can pass it by a few batches.
+    /// at half of it. The log can pass it, more so with many writes at the same time.
     pub max_log_size: u64,
     /// Longest time that the confirmation of a write is held back, when the log is at
     /// its largest size. It is zero until three quarters of that size, and grows
@@ -1153,8 +1153,11 @@ impl<D: Dir> Core<D> {
             signal.requested = true;
             self.changed.notify_all();
         }
-        // When closing, no checkpoint will come, and only `purge` can be here.
-        while self.pager.wal.disk_size() >= self.max_log_size && !signal.closing {
+        // When closing, no checkpoint will come, and only `purge` can be here. The segment
+        // in use cannot be removed. If it alone is this large, after a large batch or with
+        // a smaller limit than before, only another write makes the log leave it.
+        let wal = &self.pager.wal;
+        while wal.disk_size() >= self.max_log_size && wal.has_old_segments() && !signal.closing {
             self.pager.check_health()?;
             signal.requested = true;
             signal = self.wait_for_checkpoint(signal);
