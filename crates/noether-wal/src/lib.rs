@@ -1,4 +1,8 @@
-//! Write-ahead log with CRC32 checksums and batched fsync.
+//! Write-ahead log of NoetherDB, with CRC32 checksums and batched fsync.
+//!
+//! It keeps the changes that the storage makes, so that the confirmed ones can be
+//! recovered after a crash. It is an internal part of `noether-storage`, which is what
+//! programs should use: this interface can change in any version.
 //!
 //! A record is durable once [`Wal::wait_durable`] returns for its [`Lsn`], or
 //! [`Wal::on_durable`] tells so without a waiting thread.
