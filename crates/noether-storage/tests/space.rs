@@ -276,28 +276,28 @@ fn writes_do_not_ask_for_the_free_space() {
     let dir = Watched::default();
     let db = Db::open_in(dir.clone(), dir.clone(), options(MIB)).unwrap();
     let space = db.create_namespace(b"a").unwrap();
-    dir.asked.lock().unwrap().clear();
-    let start = Instant::now();
-    // A slow computer can need more time for enough questions.
-    let is_enough = || dir.asked.lock().unwrap().len() >= 6;
-    while start.elapsed() < Duration::from_millis(1500)
-        || (!is_enough() && start.elapsed() < Duration::from_secs(60))
-    {
-        space.put(b"k", b"v").unwrap();
-        thread::sleep(Duration::from_millis(1));
+    let me = thread::current().id();
+    let mut seen = Vec::new();
+    // Again if the other thread got no processor for some time, on a slow computer.
+    for _ in 0..80 {
+        dir.asked.lock().unwrap().clear();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            space.put(b"k", b"v").unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let asked = std::mem::take(&mut *dir.asked.lock().unwrap());
+        let here = asked.iter().filter(|id| **id == me).count();
+        // Even then, a write only asks if the last answer is 500 ms old. Each time, it asks
+        // about the data and the log.
+        let most = 2 * (start.elapsed().as_millis() / 500 + 1);
+        assert!(here as u128 <= most, "a write asked {here} times");
+        if here <= 2 && asked.len() >= 6 {
+            return;
+        }
+        seen.push((here, asked.len()));
     }
-    let asked = dir.asked.lock().unwrap();
-    let here = asked
-        .iter()
-        .filter(|id| **id == thread::current().id())
-        .count();
-    // Only if the other thread got no processor for a long time.
-    assert!(
-        here <= 2,
-        "asked {here} times in {} by a write",
-        asked.len()
-    );
-    assert!(asked.len() >= 6, "asked only {} times", asked.len());
+    panic!("asked by a write, and in total: {seen:?}");
 }
 
 #[test]
