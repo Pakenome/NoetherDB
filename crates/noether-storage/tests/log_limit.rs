@@ -6,13 +6,14 @@ mod common;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Disk, Rng};
 use noether_storage::{Db, Options};
 
 const MIB: u64 = 1 << 20;
-const PATIENCE: Duration = Duration::from_secs(120);
+/// Only what never ends takes this long, even with one slow processor.
+const PATIENCE: Duration = Duration::from_secs(240);
 /// Of the log, with the header and the end of the last page.
 const BATCH: u64 = 4 * MIB + 8192;
 
@@ -80,8 +81,9 @@ fn put(db: &Db<Disk>, size: usize, i: u32) {
 /// Each one fills what the larger ones could not.
 const SIZES: [usize; 3] = [60_000, 3000, 10];
 
-/// How many writes of each size fit in one batch.
-fn how_many_fit() -> [u32; 3] {
+/// How many writes of each size fit in one batch. Nothing tells when a write started to wait
+/// for room, so the ones that take longer than `quiet` are taken as waiting.
+fn how_many_fit(quiet: Duration) -> [u32; 3] {
     let disks = Disks::default();
     let db = open(&disks, 1024 * MIB);
     db.create_namespace(b"a").unwrap();
@@ -103,7 +105,7 @@ fn how_many_fit() -> [u32; 3] {
             });
             let mut last = 0;
             loop {
-                thread::sleep(Duration::from_millis(300));
+                thread::sleep(quiet);
                 let now = started.load(SeqCst);
                 if now == last && now > 0 {
                     break;
@@ -117,28 +119,41 @@ fn how_many_fit() -> [u32; 3] {
     started.map(AtomicU32::into_inner)
 }
 
+/// A database whose last batch has these writes, and nothing after it.
+fn after_a_batch(limit: u64, fit: [u32; 3]) -> (Disks, Db<Disk>) {
+    let disks = Disks::default();
+    let db = open(&disks, limit);
+    db.create_namespace(b"a").unwrap();
+    hold(&db, &disks.1);
+    for (size, count) in fit.into_iter().enumerate() {
+        (0..count).for_each(|i| put(&db, size, i));
+    }
+    disks.1.release_syncs();
+    // Returns once the batch is durable.
+    let space = db.namespace(b"a").unwrap().unwrap();
+    space.get(&[0; 5]).unwrap().unwrap();
+    drop(space);
+    (disks, db)
+}
+
+fn is_full(disks: &Disks) -> bool {
+    *segments(&disks.1).last().unwrap() >= 4 * MIB
+}
+
 /// Nothing else waits when the batch ends, so nothing else makes the log leave it.
 #[test]
 fn a_full_batch_does_not_stop_the_writes() {
-    let fit = how_many_fit();
+    // With a busy processor, a write can seem to wait too early.
+    let quiet = [300, 1000, 4000, 16_000].map(Duration::from_millis);
+    let mut tries = quiet.into_iter().map(how_many_fit);
+    let fit = tries.find(|fit| is_full(&after_a_batch(MIB, *fit).0));
+    let fit = fit.expect("the batch was never full");
     println!("{fit:?} writes");
     for limit in [1, 2, 4, 8].map(|mib| mib * MIB) {
         let context = format!("limit {limit}");
-        let disks = Disks::default();
-        let db = open(&disks, limit);
-        db.create_namespace(b"a").unwrap();
-        hold(&db, &disks.1);
-        for (size, count) in fit.into_iter().enumerate() {
-            (0..count).for_each(|i| put(&db, size, i));
-        }
-        disks.1.release_syncs();
-        // Returns once the batch is durable.
-        let space = db.namespace(b"a").unwrap().unwrap();
-        space.get(&[0; 5]).unwrap().unwrap();
-        drop(space);
-        let lens = segments(&disks.1);
-        println!("{context}: {lens:?}");
-        assert!(*lens.last().unwrap() >= 4 * MIB, "{context}: {lens:?}");
+        let (disks, db) = after_a_batch(limit, fit);
+        println!("{context}: {:?}", segments(&disks.1));
+        assert!(is_full(&disks), "{context}");
         must_end(&context, move || {
             let space = db.namespace(b"a").unwrap().unwrap();
             for i in 0..100u8 {
@@ -179,10 +194,12 @@ fn a_smaller_limit_later_does_not_stop_the_writes() {
 #[test]
 fn a_crash_while_leaving_the_large_segment_loses_nothing() {
     const WRITES: u8 = 6;
+    // A little more than the limit.
+    const OLD: u8 = 20;
     let start = Disks::default();
     let db = open(&start, 1024 * MIB);
     let space = db.create_namespace(b"a").unwrap();
-    for i in 0..30u8 {
+    for i in 0..OLD {
         space.put(&[b'o', i], &[i; 60_000]).unwrap();
     }
     let start = start.0.snapshot_both(&start.1);
@@ -215,7 +232,7 @@ fn a_crash_while_leaving_the_large_segment_loses_nothing() {
                 let db = open(&crashed, MIB);
                 db.verify_shared().unwrap();
                 let space = db.namespace(b"a").unwrap().unwrap();
-                let old = (0..30u8).map(|i| (b'o', i));
+                let old = (0..OLD).map(|i| (b'o', i));
                 for (kind, i) in old.chain((0..confirmed).map(|i| (b'n', i))) {
                     let value = space.get(&[kind, i]).unwrap();
                     assert!(value == Some(vec![i; 60_000]), "{context}: lost {i}");
@@ -242,4 +259,49 @@ fn a_crash_while_leaving_the_large_segment_loses_nothing() {
     let [cuts, left, removed] = counts.map(AtomicU32::into_inner);
     println!("{cuts} cuts, {left} between the segments, {removed} after the removal");
     assert!(cuts > 20 && left > 0 && removed > 0);
+}
+
+/// Without a checkpoint that ends, writes wait at the limit, and go on after it.
+#[test]
+fn writes_wait_at_the_limit() {
+    must_end("at the limit", wait_at_the_limit);
+}
+
+fn wait_at_the_limit() {
+    const LIMIT: u64 = 2 * MIB;
+    let disks = Disks::default();
+    let db = open(&disks, LIMIT);
+    db.create_namespace(b"a").unwrap();
+    disks.0.hold_syncs();
+    let size = || segments(&disks.1).iter().sum::<u64>();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let space = db.namespace(b"a").unwrap().unwrap();
+            for i in 0..400u32 {
+                space.put(&i.to_be_bytes(), &[7; 60_000]).unwrap();
+            }
+        });
+        while size() < LIMIT && !writer.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The same writes in another database, where nothing waits. By the end, the writer
+        // had its turns too, however slow the computer is, and would be far past the limit.
+        let other = Disks::default();
+        let free = open(&other, 1024 * MIB);
+        let space = free.create_namespace(b"a").unwrap();
+        let start = Instant::now();
+        for i in 0.. {
+            if i >= 200 && start.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+            space
+                .put(&(i % 400u32).to_be_bytes(), &[7; 60_000])
+                .unwrap();
+        }
+        let (size, ended) = (size(), writer.is_finished());
+        disks.0.release_syncs();
+        writer.join().unwrap();
+        // There is only one write at a time.
+        assert!(!ended && size < LIMIT + MIB, "{size} bytes, ended: {ended}");
+    });
 }
