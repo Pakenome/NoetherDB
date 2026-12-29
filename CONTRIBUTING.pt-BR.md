@@ -12,7 +12,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-O CI também roda `cargo audit` e `cargo deny check`.
+O CI roda isso no Linux e no Windows. Ele também roda `cargo audit`, `cargo deny check` e um fuzzing curto do protocolo.
 
 ## Abrir um PR
 
@@ -23,7 +23,7 @@ O CI também roda `cargo audit` e `cargo deny check`.
 
 Issues e PRs são bem-vindos nos dois idiomas.
 
-Todo bloco `unsafe` precisa de um comentário `SAFETY` com a justificativa e a invariante. Mudanças de arquitetura devem atualizar [docs/design.md](docs/design.pt-BR.md).
+As crates proíbem `unsafe`, e [D15](docs/design.pt-BR.md#d15-unsafe-restrito) diz o que seria preciso para permitir. Mudanças de arquitetura devem atualizar [docs/design.md](docs/design.pt-BR.md).
 
 Vulnerabilidades não vão em issue nem em PR: siga o [SECURITY.md](SECURITY.pt-BR.md).
 

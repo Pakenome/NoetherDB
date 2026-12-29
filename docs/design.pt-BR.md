@@ -20,7 +20,7 @@ Chaves e valores são bytes sem interpretação. Chave vazia é inválida.
 Regras do `range_scan`:
 
 - `start` e `end` são opcionais. Sem `start`, começa na primeira chave; sem `end`, vai até a última.
-- Cada limite informa se inclui ou exclui a própria chave. O padrão é incluir `start` e excluir `end`.
+- Cada limite informa se inclui ou exclui a própria chave. Não há padrão.
 - `limit` igual a zero ou acima do teto é erro. Intervalo vazio ou invertido devolve uma lista vazia.
 
 `delete` não informa se a chave existia porque isso revelaria dados a quem só tem permissão de escrita.
@@ -34,8 +34,10 @@ cliente ──TCP/TLS──> noether-server ──> noether-storage ──> noet
                      protocolo,         B+ tree, cache,     log, CRC32,
                      autenticação,      checkpoint,         fsync em lote
                      autorização        recuperação
-noether-bench ─────> (gera carga pela rede, como um cliente comum)
+noether-bench ─────> (gera carga)
 ```
+
+Esse é o objetivo. Hoje não há TLS, e o `noether-bench` usa o storage direto, sem o servidor.
 
 As dependências seguem um só sentido. O storage não conhece rede nem usuários, e o WAL não conhece a árvore.
 
@@ -143,13 +145,13 @@ Recuperação:
 
 - **Decisão:** a leitura para no primeiro lote inválido. O banco se recusa a iniciar se algo mostrar que não foi uma única escrita interrompida: outro segmento depois dele, mais bytes do que o lote ocuparia ou o cabeçalho de um lote posterior em um dos próximos múltiplos de 4 KiB.
 - **Motivo:** um lote só é gravado, e um segmento só é criado, depois que tudo antes dele está durável (D7). Portanto, qualquer coisa depois do trecho inválido prova que ele já tinha sido confirmado. Truncar em silêncio perderia dados.
-- **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável, com aviso no log, antes de aceitar escritas.
+- **Final incompleto:** fora desses casos, o trecho é tratado como interrupção normal. Ele é descartado de forma durável antes de aceitar escritas. O storage informa quem abriu o banco (`Db::discarded`), e o programa do servidor e os comandos dele mostram um aviso.
 - **Limite:** corrupção no último lote confirmado é indistinguível de um final incompleto e perde esse lote, com aviso. O mesmo acontece com os últimos lotes, até 4 MiB no total, se todos os cabeçalhos deles estiverem danificados. Se o fim do log sumir, como um último segmento apagado, a perda só é percebida quando alcança o ponto de redo. Um lote confirmado com o cabeçalho danificado também é perdido, com aviso, se só o comecinho do lote seguinte chegou ao disco: até o número de sequência, que termina no byte 40, esse começo pode não bastar para provar que havia outro lote.
 - **Versões posteriores:** um lote com o identificador deste banco e outra versão do formato nunca é tratado como escrita interrompida, mesmo incompleto ou depois de um lote danificado. O banco se recusa a iniciar, com um erro próprio (`UnsupportedVersion`), e nenhum arquivo muda. Depois de uma queda, o storage também confere a versão de cada registro que vai aplicar, antes de mudar os arquivos dele. Isso lê essa parte do log mais uma vez.
   - **Limite:** se menos que os primeiros 24 bytes do lote chegaram ao disco, nada diz o que ele era, e ele é descartado como final incompleto.
   - **Limite:** o mesmo erro também pode ser dano. Um bit trocado na versão de um lote parece outra versão, e recusar é o lado seguro.
   - **Limite:** o log é aberto antes de o storage ver os registros. Se ele termina em um lote incompleto desta versão, esse final é descartado mesmo quando um registro anterior é recusado em seguida. Ele nunca foi confirmado, e todos os registros confirmados ficam como estavam.
-  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado.
+  - **Regra para formatos novos:** uma mudança que versões antigas não possam ignorar também aumenta a versão do arquivo `control`, que é recusado antes de o log ser tocado (D17).
 - **Verificação no storage:** depois de um corte, as posições (LSNs) são reutilizadas. Antes de aceitar escritas, o storage verifica que nenhuma página tem LSN além do fim do log. Se tiver, o lote cortado já tinha sido confirmado, e o banco se recusa a iniciar. Isso lê o arquivo de dados inteiro, então só acontece depois de uma queda: um desligamento normal registra onde o log termina. Com o banco aberto, cada página lida do disco passa pela mesma verificação, e uma com posição que o log não tem é informada como dano. Uma página que já está na memória não é verificada de novo.
 
 - **Identificador secreto:** o identificador do banco nunca sai do servidor. Sem ele, um usuário não consegue guardar bytes que a recuperação confundiria com um lote.
@@ -166,7 +168,7 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 
 Limites de espaço:
 
-- O WAL tem um tamanho máximo. Um checkpoint começa na metade dele. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
+- O WAL tem um tamanho máximo. Um checkpoint começa na metade dele, ou antes, se o espaço livre, sem o que as escritas em andamento vão usar, ficar abaixo da reserva descrita adiante e o WAL tiver segmentos antigos para remover e ocupar pelo menos 1/8 dessa reserva. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
   - **Exceção:** o segmento em uso não pode ser removido. Ele sozinho pode chegar ao limite, depois de um lote grande, já que um lote vai até 4 MiB, ou quando o banco abre com um limite menor que o anterior. Nesse caso as escritas continuam, para o WAL passar a um segmento novo e o próximo checkpoint remover o grande.
   - **O limite não é exato:** cada escrita o confere uma vez, antes de entrar no WAL, então as que já passaram ainda entram. O excesso cresce com a quantidade de escritas ao mesmo tempo e com o tamanho delas. O maior visto em um teste foi de cerca de 30 MiB, com 512 threads e valores de 60 KB, mas esse não é um máximo provado.
 - **Como as escritas são desaceleradas:** a escrita entra no WAL normalmente, mas a confirmação dela é segurada. O atraso começa em zero nos três quartos e cresce com o quadrado da distância a partir dali, até 100 ms no limite.
@@ -238,7 +240,7 @@ Obrigatório antes de aceitar conexões de fora:
 - Os erros são códigos sem texto, então não vazam dados. Usuário errado e senha errada têm o mesmo código. Dá para criar códigos novos sem mudar a versão: um cliente antigo informa um erro desconhecido para aquela requisição.
 - **Cota esgotada:** um `put` que precisa de mais espaço do que resta na cota do namespace (D2) recebe `QUOTA_EXCEEDED` e não tem efeito. A conexão continua, e leituras e `delete` ainda funcionam. Esse código foi acrescentado depois: um cliente anterior o mostra como desconhecido. **Limite:** com a cota quase esgotada, um usuário que só pode escrever consegue descobrir se uma chave existe e o tamanho aproximado do valor: trocar um valor pode caber onde uma chave nova não cabe. A tentativa substitui o valor.
 - **Login:** o cliente não envia mais nada até a resposta chegar, e cada conexão faz login uma única vez. Depois disso, ou com `--no-login`, qualquer login é recusado como senha errada, sem ser verificado. Para trocar de usuário, o cliente abre outra conexão. Nomes de usuário e senhas são UTF-8, comparados byte a byte, e os nomes não têm caracteres de controle.
-- **Antes do login,** toda requisição que não é login recebe `LOGIN_REQUIRED`, seja qual for o outro erro nela. O prazo de 5 s só conta o tempo de espera pelo cliente. Ele recomeça depois de uma senha errada, mas não depois de outras requisições, então ninguém fica conectado sem tentar fazer login.
+- **Antes do login,** toda requisição que não é login recebe `LOGIN_REQUIRED`, seja qual for o outro erro nela, exceto os erros que fecham a conexão. O prazo de 5 s só conta o tempo de espera pelo cliente. Ele recomeça depois de uma senha errada, mas não depois de outras requisições, então ninguém fica conectado sem tentar fazer login.
 - **Várias requisições ao mesmo tempo:** as respostas podem chegar em qualquer ordem, então o cliente não reutiliza o identificador de uma requisição ainda sem resposta. O servidor recusa um repetido e fecha a conexão.
 - **Memória:** cada requisição reserva espaço para a maior resposta possível antes de ir para a fila, e devolve o que não usar. Sem espaço, recebe `BUSY`. O frame que cada conexão ainda está recebendo não conta: no máximo 128 KiB para cada uma.
 - **Limites por conexão:** com 32 requisições em andamento, o servidor para de ler até responder uma. Conexões acima dos limites são fechadas sem resposta. Todos os endereços do próprio computador contam como um só, então um único programa local pode ocupar as 64 conexões e deixar os outros de fora.
@@ -259,6 +261,8 @@ A biblioteca cliente, `noether-client`, segue estas regras:
 | --- | --- |
 | Chave | 512 bytes |
 | Valor | 64 KiB |
+| Nome de um namespace | 255 bytes |
+| Nome de usuário / senha | 64 bytes / 1.024 bytes |
 | Frame antes da autenticação | 4 KiB |
 | Frame depois da autenticação | 128 KiB |
 | `limit` do scan | 1.000 itens |
@@ -278,19 +282,19 @@ A biblioteca cliente, `noether-client`, segue estas regras:
 | Reserva de espaço livre | 256 MiB |
 | Cache de páginas | 256 MiB |
 
-Os limites de chave, valor, frame e scan são fixos na fase 1. Os demais são configuráveis, e nenhum pode ser desligado. São pontos de partida, a rever com medições.
+Os limites de chaves, valores, nomes, senhas, frames e scans são fixos na fase 1. Os demais são configuráveis, hoje só pela biblioteca, e nenhum pode ser desligado. São pontos de partida, a rever com medições.
 
 A resposta de um scan também respeita o tamanho do frame e pode trazer menos itens que o pedido. Ela diz se pode haver mais, e o cliente continua depois da última chave recebida. O limite de 512 bytes garante vários separadores por página interna.
 
 ### D12. Seguro por padrão
 
-- O servidor escuta em `127.0.0.1`. Outra interface exige uma flag explícita **e** TLS configurado. Sem os dois, ele não inicia.
-- **TLS em localhost** é opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador. **Limite:** se essa porta for encaminhada, como por um túnel SSH, senhas e dados podem sair do computador, e o cliente não tem como perceber.
-- Não há usuário ou senha padrão. Um comando de inicialização cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
-- Sem credencial criada, o servidor não inicia e explica o que falta.
-- **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor avisa isso ao iniciar, e a pasta padrão fica dentro do perfil do usuário.
-- **Arquivo de senha:** no Linux e no macOS, o `create-user` recusa um que grupo ou outros possam ler. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
-- TLS usa rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
+- O servidor escuta em `127.0.0.1`. Outra interface vai exigir uma flag explícita **e** TLS configurado. Hoje não há nenhum dos dois, então ele não escuta em outro lugar.
+- **TLS em localhost** será opcional, mas recomendado em máquinas compartilhadas: sem ele, o cliente não tem como saber se fala com o servidor verdadeiro. O cliente só envia senha sem TLS se quem o usa pedir isso explicitamente: hoje, chamando `connect_with_password_without_tls`. Ele ainda não tem TLS, então só aceita endereços do próprio computador. **Limite:** se essa porta for encaminhada, como por um túnel SSH, senhas e dados podem sair do computador, e o cliente não tem como perceber.
+- Não há usuário ou senha padrão. O comando `create-user` cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
+- Sem credencial criada, o servidor não inicia e explica o que falta. A única exceção é `--no-login`, que precisa ser pedido e mostra um aviso.
+- **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor e os comandos avisam isso ao abrir o banco. Não há pasta padrão: `--dir` é sempre necessário.
+- **Arquivo de senha:** no Linux e no macOS, o `create-user` e o `set-password` recusam um que grupo ou outros possam ler. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
+- TLS vai usar rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
 
 ### D13. Autenticação e autorização
 
@@ -316,6 +320,8 @@ Permissões:
 | Administração de um namespace | Conceder e retirar leitura e escrita naquele namespace |
 | Administração do servidor | Criar e remover usuários e namespaces, definir cotas e nomear administradores de namespace |
 
+Os dois papéis de administração ainda não existem, como [listado acima](#partes-do-servidor-que-ainda-faltam). Até lá, o operador local cuida de usuários, namespaces, cotas e acessos.
+
 - O padrão é negar. Nenhum papel de administração inclui ler ou escrever dados.
 - Um administrador pode conceder acesso a si mesmo. Impedir isso seria ilusório, porque ele poderia usar outra conta. Por isso, toda mudança de permissão é explícita e registrada: quem fez, para quem, em qual namespace e quando.
 - A primeira credencial é de administração do servidor. O último administrador do servidor não pode ser removido.
@@ -330,7 +336,7 @@ Permissões:
   - um registro com outros direitos, outro usuário ou outra ação, se ele ainda fizer sentido depois dos anteriores e o storage aceitar a página dele: cada página tem um CRC32, mas o registro não tem uma verificação própria;
   - a volta do banco inteiro a um estado anterior, porque a contagem volta junto. Isso acontece com uma cópia antiga, ou no caso raro de D8 em que uma queda perde os últimos lotes do log. Depois de restaurar uma cópia, ou depois do aviso de que o log tinha um final incompleto, confira os acessos com `list-users`. Se arquivos inteiros do log sumirem, pode não haver aviso.
 - **Versões de antes das permissões as ignoram.** Elas abrem o mesmo banco, e qualquer usuário que faça login pode ler e gravar tudo. Não use uma delas em um banco que depende das permissões.
-- **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só comandos locais acrescentam algo, e um comando que não muda nada não acrescenta nada.
+- **Limite:** o registro nunca é cortado, então cresce a cada mudança, em menos de 450 bytes, sem contar o espaço não usado das páginas. Só as mudanças do operador local acrescentam algo, por comando ou pela biblioteca, e dar ou retirar o que não mudaria nada não acrescenta nada.
 - Criar um usuário, trocar uma senha e remover um usuário ficam registrados no mesmo lugar, sem a senha nem o hash, e antes de serem feitos. Assim, uma queda nunca deixa um deles sem registro. **Limite:** se um comando falhar ou for interrompido, o registro de uma criação ou de uma senha nova pode existir sem que a mudança tenha sido feita. Repetir o comando faz a mudança e deixa outro registro. Até lá, o usuário de uma troca de senha interrompida não entra com nenhuma das duas senhas.
 - Remover um usuário vale a partir do registro: daí em diante, ele não pode fazer nada e não tem acesso. Se uma queda vier antes de o usuário ser apagado, a próxima abertura termina. Um novo usuário com o mesmo nome começa sem acesso, e criá-lo de novo não traz a senha antiga de volta. As mudanças do usuário removido continuam no registro.
 - Remover um namespace é registrado duas vezes: antes de tudo, com o fim de todos os acessos a ele, e quando termina. A partir do primeiro registro, ninguém pode usá-lo, e a próxima abertura termina o que uma queda interrompeu, também sem login. Depois do segundo, um namespace com o mesmo nome é outro: começa vazio e sem acessos. Assim, uma queda nunca deixa o nome livre com acessos antigos, e nenhuma abertura remove o novo por engano.
@@ -363,19 +369,49 @@ Permissões:
 
 ### D14. Dados sensíveis em memória e nos logs
 
-- Senhas e chaves usam tipos com `zeroize`. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap. O servidor zera as próprias cópias: os frames e buffers por onde passa um login, e a senha que o `create-user` lê.
+- Senhas usam tipos com `zeroize`, e as chaves de TLS também vão usar. Isso reduz a exposição, mas não alcança cópias feitas pelo sistema operacional, como swap. O servidor zera as próprias cópias: os frames e buffers por onde passa um login, e a senha que o `create-user` e o `set-password` leem.
   - **Não são zeradas:** a memória de trabalho da crate `argon2`, 19 MiB derivados da senha, e a memória que a `rpassword` usa enquanto a senha é digitada. As duas voltam para o sistema ou para outros usos do programa como estão.
-- Os tipos sensíveis não implementam `Debug` com conteúdo. Logs registram operação, tamanho, duração e resultado, nunca chaves, valores ou credenciais.
+- Os tipos sensíveis não implementam `Debug` com conteúdo. Ainda não há log de requisições: o servidor só mostra avisos e erros. Quando houver, ele vai registrar operação, tamanho, duração e resultado, nunca chaves, valores ou credenciais.
 
 ### D15. `unsafe` restrito
 
-- Todos os crates proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Se uma medição um dia justificar, só `noether-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
+- Todas as crates proíbem `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Se uma medição um dia justificar, só `noether-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
 
 ### D16. Partes substituíveis para teste
 
-- **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O relógio usado em prazos também. O parser do protocolo e a validação da configuração são funções sem I/O.
+- **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O parser do protocolo e a validação da configuração são funções sem I/O.
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
+- **Relógio:** com a feature `simulation`, que é só para testes, o storage tira a hora e os bytes aleatórios de uma semente, então as mesmas chamadas sempre fazem o mesmo.
+- **Limite:** o relógio do servidor não é substituível. Os testes de prazos dele usam o verdadeiro, ou passam a hora para a função que os calcula.
 - **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
+
+### D17. Formato em disco congelado
+
+- **Decisão:** o formato em disco está congelado: os nomes e o conteúdo do arquivo de dados, do arquivo `control` e do log, e os registros que o servidor guarda de usuários, acessos e mudanças. Também vale para os arquivos `lock`. O protocolo de rede e as interfaces das bibliotecas não fazem parte disso, nem as escolhas que toda versão lê do mesmo jeito: o tamanho dos segmentos do log, quanto o arquivo de dados cresce por vez, qual página livre é usada primeiro e quando um checkpoint acontece.
+- **Motivo:** quem guarda dados precisa conseguir usá-los com uma versão posterior.
+
+Regras para mudá-lo:
+
+1. **Uma versão nova abre os bancos deste formato, ou inclui uma ferramenta que os converte.** Nos dois casos, o conteúdo continua o mesmo, tenham os bancos sido fechados ou precisem ser recuperados pelo log, e uma conversão interrompida não perde dados. Uma versão que precisa da conversão se recusa a abrir o banco, não muda nenhum arquivo e diz como convertê-lo. Hoje nenhuma versão precisa disso, então essa ferramenta ainda não existe.
+2. **O que uma versão antiga não pode ignorar ganha um número de versão novo.** Ela só pode ignorar algo se continua lendo e gravando todo o resto corretamente, e se a versão nova sabe lidar com o que ela deixa para trás.
+   - **No storage,** a versão do arquivo `control` aumenta. A versão antiga então se recusa a abrir o banco, com `UnsupportedVersion`, e não muda nenhum arquivo. Páginas e entradas do catálogo não têm versão própria, então esse é o único jeito de protegê-las. Se o log mudar, a versão do lote ou a do registro, a que mudou, também aumenta (D8).
+   - **Em um banco que já existe,** as duas cópias no arquivo `control` recebem a versão nova antes de qualquer outra coisa ser gravada no formato novo. A ordem é: gravar de novo a cópia atual com os mesmos bytes, gravar a versão nova na outra cópia, e depois por cima da atual, com um `fsync` depois de cada escrita. A cópia atual pode ser a única boa, então uma queda nunca pode encontrar as duas danificadas. Esta é uma regra para o futuro: nenhum código faz isso hoje, e nenhum teste cobriu uma queda no meio. Em um banco novo, o arquivo `control` continua sendo o último a ser gravado.
+   - **No servidor,** a versão do registro aumenta.
+   - **Aumentar um limite também é mudar o formato,** mesmo que nenhum byte mude de lugar: o tamanho de um lote (4 MiB), de um registro do log (1 MiB), do nome de um namespace (255 bytes), de uma chave (512 bytes), de um valor (64 KiB) ou do nome de um usuário (64 bytes). Uma versão antiga pode confundir o que for maior com dano.
+3. **O que torna a recusa possível nunca muda de lugar:** o nome `control`, direto na pasta do banco, e as duas cópias dele, nos bytes 0 e 4096; em cada cópia, a marca e a versão (bytes 0 a 7) e o CRC32 dos bytes 0 a 43 (bytes 44 a 47); o nome `wal`, da pasta do log; no log, o que D8 lista; em cada registro de usuário ou de mudança, a versão no primeiro byte.
+4. **As travas continuam iguais:** os arquivos chamados `lock`, na pasta do banco e em `wal`, e o tipo de trava usado neles. Só eles impedem uma versão antiga e uma nova de usar o banco ao mesmo tempo, porque o arquivo `control` só é lido na abertura.
+5. **Todo formato novo ganha bancos de exemplo,** em `crates/noether-server/tests/format/`. Os que já estão lá nunca são gravados de novo.
+
+Os testes abrem uma cópia de cada exemplo e comparam o conteúdo. Um leitor separado, que não divide código com o banco, também confere que bancos novos continuam sendo gravados neste formato. Outros testes aumentam cada versão e conferem a recusa. Que ninguém troque um exemplo antigo, nem esqueça de aumentar uma versão, depende da revisão de cada mudança.
+
+Limites:
+
+- **Sem volta:** depois que uma versão com formato mais novo, ou uma conversão, muda o arquivo `control`, a antiga não abre mais o banco. Para voltar, é preciso uma cópia de antes.
+- **Registros do servidor:** o storage abre antes de o servidor lê-los, então os arquivos dele podem mudar, como em qualquer abertura, antes da recusa. Os usuários, os acessos e as mudanças ficam iguais. Só quem lê um registro o recusa: o `--no-login` ignora usuários e acessos, os comandos locais não recusam um usuário por causa da versão da senha guardada, e um programa que usa o storage direto não lê nenhum dos dois. Se só essa versão for mais nova, o `set-password` substitui a senha por uma no próprio formato.
+- **Versões antigas de desenvolvimento:** as de antes da checagem de versões posteriores recusam um arquivo `control` mais novo, mas podem confundir um lote mais novo no meio do log com uma escrita interrompida, e cortá-lo. Por isso, a regra 2 não depende só da versão do log. Versões de antes das permissões ou das cotas as ignoram (D2, D13).
+- **Bancos antigos:** os de antes das marcas atuais dos arquivos, `NTRCTL` e `NTRWAL`, não abrem. Os que têm essas marcas, mas são de antes dos exemplos, usam os mesmos números de versão, mas nenhum exemplo os cobre.
+- **Exemplos:** eles são pequenos e não têm todos os casos. Por exemplo, nenhum tem um arquivo de dados grande o bastante para uma segunda página de bitmap.
+- **Dano:** um formato congelado não protege os dados de um erro no programa nem de um disco com defeito. Guarde cópias.
 
 ## Testes e medição
 
@@ -383,8 +419,7 @@ Permissões:
 - Testes de queda interrompem a escrita em pontos variados e verificam a recuperação.
 - Testes de autorização confirmam a negação para cada operação.
 - Testes com entradas maliciosas e `cargo-fuzz` cobrem o parser do protocolo.
-- `criterion` mede as operações isoladas.
-- `noether-bench` gera carga em taxa constante e conta a latência a partir do horário **planejado** de envio. Assim, uma pausa do servidor aparece no resultado em vez de reduzir a carga. Reporta p50, p99 e p99.9. Enquanto o servidor não existe, ele mede o storage direto, no mesmo processo.
+- `noether-bench` gera carga em taxa constante e conta a latência a partir do horário **planejado** de envio. Assim, uma pausa do servidor aparece no resultado em vez de reduzir a carga. Reporta p50, p99 e p99.9. Hoje ele mede o storage direto, no mesmo processo. Medir pela rede está planejado.
 
 Nenhum número de desempenho será publicado sem medição reproduzível.
 
