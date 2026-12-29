@@ -215,12 +215,16 @@ impl<D: Dir> Wal<D> {
             return Ok(None);
         }
         let lsn = queue.next_lsn;
+        // Otherwise the next opening would refuse the batch with this record. Those
+        // before it are not affected.
+        let next_lsn = lsn.checked_add(1);
+        let next_lsn = next_lsn.ok_or(Error::Failed(io::ErrorKind::InvalidData))?;
         queue
             .buf
             .extend_from_slice(&(record.len() as u32).to_le_bytes());
         queue.buf.extend_from_slice(record);
         queue.records += 1;
-        queue.next_lsn += 1;
+        queue.next_lsn = next_lsn;
         drop(queue);
         self.shared.work.notify_one();
         Ok(Some(Lsn(lsn)))
@@ -485,8 +489,10 @@ impl<D: Dir> Writer<D> {
         let mut segment = self.active();
         let len = size_on_disk(buf);
         if segment.size > 0 && segment.size + len > self.segment_size {
+            // Before the file is created.
+            let number = segment.number.checked_add(1);
             segment = Segment {
-                number: segment.number + 1,
+                number: number.ok_or(io::ErrorKind::InvalidData)?,
                 first_lsn: None,
                 size: 0,
             };

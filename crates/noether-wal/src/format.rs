@@ -60,6 +60,7 @@ impl Batch {
     }
 
     pub fn next_lsn(&self) -> u64 {
+        // `read_batch` checked that this fits.
         self.header.first_lsn + u64::from(self.header.records)
     }
 
@@ -80,6 +81,8 @@ pub(crate) enum Parsed {
     Foreign,
     /// Header of a format version this code does not know. Its batch may be incomplete.
     OtherVersion,
+    /// Intact, but the position after its last record does not fit in a number.
+    LsnTooLarge,
     Invalid,
 }
 
@@ -181,10 +184,15 @@ pub(crate) fn read_batch(
         },
         payload,
     };
-    Ok(if well_formed(&batch) {
-        Parsed::Valid(batch)
-    } else {
+    let Header {
+        first_lsn, records, ..
+    } = batch.header;
+    Ok(if !well_formed(&batch) {
         Parsed::Invalid
+    } else if first_lsn.checked_add(records.into()).is_none() {
+        Parsed::LsnTooLarge
+    } else {
+        Parsed::Valid(batch)
     })
 }
 
@@ -243,7 +251,7 @@ fn well_formed(batch: &Batch) -> bool {
     let Header {
         first_lsn, records, ..
     } = batch.header;
-    if first_lsn == 0 || records == 0 || first_lsn.checked_add(records.into()).is_none() {
+    if first_lsn == 0 || records == 0 {
         return false;
     }
     let mut rest = &batch.payload[..];
