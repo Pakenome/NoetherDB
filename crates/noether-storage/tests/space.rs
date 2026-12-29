@@ -288,8 +288,9 @@ fn writes_do_not_ask_for_the_free_space() {
         });
         let asked = std::mem::take(&mut *dir.asked.lock().unwrap());
         // The other thread was probably late too, so this measured nothing. Without this
-        // proof, a second chance would hide a thread that asks too rarely.
-        if late > Duration::from_millis(200) {
+        // proof, a second chance would hide a thread that asks too rarely. With the 100 ms
+        // between two questions, this stays below the 500 ms after which a write asks.
+        if late > Duration::from_millis(350) {
             assert!(start.elapsed() < PATIENCE, "never had enough processor");
             continue;
         }
