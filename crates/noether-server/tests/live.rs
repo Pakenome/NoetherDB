@@ -4,6 +4,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,14 @@ const WRITE: Rights = Rights {
     read: false,
     write: true,
 };
+
+/// The tests that keep every processor busy run one at a time on Windows. With all of them
+/// busy, it prefers threads that just woke up, and others can wait for seconds.
+fn alone() -> Option<MutexGuard<'static, ()>> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    // A test that failed does not make the others fail.
+    cfg!(windows).then(|| ALONE.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 /// `ana` is the administrator, and both can use `app`. There is also `two`.
 fn start_both() -> Running {
@@ -133,6 +142,7 @@ fn access_changes_in_open_connections() {
 
 #[test]
 fn a_new_password_closes_every_connection_of_the_user() {
+    let _alone = alone();
     let server = start_both();
     let changes = server.changes.clone().unwrap();
     let runtime = Runtime::new().unwrap();
@@ -273,6 +283,7 @@ fn changes_end_with_the_server() {
 #[test]
 fn no_request_uses_an_access_from_before_a_change() {
     const ROUNDS: u64 = 60;
+    let _alone = alone();
     let server = start_both();
     let changes = server.changes.clone().unwrap();
     let runtime = Runtime::new().unwrap();
@@ -344,6 +355,7 @@ fn no_request_uses_an_access_from_before_a_change() {
 #[test]
 fn no_login_survives_a_new_password() {
     const ROUNDS: u64 = 12;
+    let _alone = alone();
     let server = start_both();
     let changes = server.changes.clone().unwrap();
     let runtime = Runtime::new().unwrap();

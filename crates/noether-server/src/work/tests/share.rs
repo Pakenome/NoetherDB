@@ -54,9 +54,37 @@ impl Running {
 
     fn wait_for_places(&self, user: &str, places: u64) {
         let start = Instant::now();
-        while self.free_places(user) != places {
-            assert!(start.elapsed() < PATIENCE, "the places never came back");
+        loop {
+            let free = self.free_places(user);
+            if free == places {
+                return;
+            }
+            let waited = start.elapsed();
+            assert!(
+                waited < PATIENCE,
+                "{free} places are free, and not {places}"
+            );
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until an answer to the only connection of `user` cannot be sent. That answer
+    /// already gave its place back, and with every slot of the connection taken, no other
+    /// request uses it. So one place can stay free.
+    fn wait_until_stuck(&self, user: &str) {
+        const STEADY: Duration = Duration::from_millis(300);
+        let start = Instant::now();
+        let (mut last, mut since) = (self.free_places(user), start);
+        while last > 1 || since.elapsed() < STEADY {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "the answers never stopped, with {last} places free"
+            );
+            thread::sleep(Duration::from_millis(1));
+            let free = self.free_places(user);
+            if free != last {
+                (last, since) = (free, Instant::now());
+            }
         }
     }
 }
@@ -833,7 +861,7 @@ fn a_client_that_never_receives_is_closed_too() {
             }
         }
     });
-    server.wait_for_places("ana", 0);
+    server.wait_until_stuck("ana");
     live.change("ana", |db, user| set_password(db, user, PASSWORD))
         .unwrap();
     server.wait_for_places("ana", SHARE);
