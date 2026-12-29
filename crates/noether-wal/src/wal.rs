@@ -479,6 +479,9 @@ impl<D: Dir> Writer<D> {
     }
 
     fn commit(&mut self, buf: &mut Vec<u8>, first_lsn: u64, records: u32) -> io::Result<()> {
+        // Before anything is written, because the next opening would refuse this batch.
+        let next_sequence = self.sequence.checked_add(1);
+        let next_sequence = next_sequence.ok_or(io::ErrorKind::InvalidData)?;
         let mut segment = self.active();
         let len = size_on_disk(buf);
         if segment.size > 0 && segment.size + len > self.segment_size {
@@ -503,7 +506,7 @@ impl<D: Dir> Writer<D> {
         format::seal(buf, &self.shared.database, header);
         self.file.write_all_at(buf, segment.size)?;
         self.file.sync()?;
-        self.sequence += 1;
+        self.sequence = next_sequence;
         let len = buf.len() as u64;
         self.shared.written.fetch_add(len, Ordering::Release);
         if let Some(active) = lock(&self.shared.segments).last_mut() {
