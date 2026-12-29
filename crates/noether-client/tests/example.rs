@@ -240,15 +240,20 @@ async fn the_example_works() {
                 (_, Loses::Request) => &[b"example/5"],
                 (_, Loses::Answer) => &[],
             };
-            for (then, cause) in [
-                (Then::Closed, "the connection is closed"),
-                (Then::Refuses, "the server refused: the server is busy"),
+            for (then, cause, step) in [
+                (Then::Closed, "the connection is closed", "connecting again"),
+                (
+                    Then::Refuses,
+                    "the server refused: the server is busy",
+                    "repeating the write",
+                ),
             ] {
                 let through = unreliable(address, requests, loses, then).await;
                 let (result, _) = run(through, "ana", &file).await;
                 let error = result.unwrap_err();
                 let expected = format!("the write may or may not have been made: {cause}");
                 assert!(error.starts_with(&expected), "{error}");
+                assert!(error.ends_with(&format!("({step})")), "{error}");
                 assert_eq!(left(&client).await, made, "{loses:?} {then:?}");
                 for key in made {
                     client.delete(b"app", key).await.unwrap();

@@ -152,12 +152,16 @@ async fn change(
         result => return Ok(result?),
     }
     // Only once more. A program that goes on trying should wait longer each time.
-    let again = async {
-        // The connection may be lost, and is never opened again on its own.
-        *client = login.connect().await?;
-        change_once(client, namespace, key, value).await
+    // The connection may be lost, and is never opened again on its own.
+    let (step, result) = match login.connect().await {
+        Ok(connected) => {
+            *client = connected;
+            let result = change_once(client, namespace, key, value).await;
+            ("repeating the write", result)
+        }
+        Err(e) => ("connecting again", Err(e)),
     };
-    Ok(again.await.map_err(still_in_doubt)?)
+    Ok(result.map_err(|e| format!("{} ({step})", still_in_doubt(e)))?)
 }
 
 /// What to say when the second try fails too. That one may not have been made, but the first
