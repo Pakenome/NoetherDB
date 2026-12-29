@@ -85,6 +85,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 
 - [Design](docs/design.pt-BR.md): decisões de arquitetura e seus motivos
 - [Modelo de ameaças](docs/threat-model.pt-BR.md): o que protegemos e o que fica fora do escopo
+- [Copiar e restaurar](docs/backup.pt-BR.md): como copiar um banco com o servidor parado, conferir a cópia e restaurá-la
 - [Segurança](SECURITY.pt-BR.md): como reportar uma vulnerabilidade
 - [Como contribuir](CONTRIBUTING.pt-BR.md)
 

@@ -168,7 +168,7 @@ The alignment makes it possible to find the next batch even when the length is c
 
 Space limits:
 
-- The WAL has a maximum size. A checkpoint starts at half of it. From three quarters on, the checkpoint speeds up and writes are slowed down. At the limit, new writes stop until the checkpoint finishes.
+- The WAL has a maximum size. A checkpoint starts at half of it, or earlier if the free space, without what the writes in progress will use, falls below the reserve described below, and the WAL has old segments to remove and takes at least 1/8 of that reserve. From three quarters on, the checkpoint speeds up and writes are slowed down. At the limit, new writes stop until the checkpoint finishes.
   - **Exception:** the segment in use cannot be removed. It alone can reach the limit, after a large batch, since a batch goes up to 4 MiB, or when the database opens with a smaller limit than before. Then writes go on, so that the WAL moves to a new segment and the next checkpoint removes the large one.
   - **The limit is not exact:** each write checks it once, before entering the WAL, so the ones that already did still enter. The excess grows with how many writes happen at the same time and with their size. The largest seen in a test was about 30 MiB, with 512 threads and values of 60 KB, but that is not a proven maximum.
 - **How writes are slowed down:** the write enters the WAL as usual, but its confirmation is held back. The delay starts at zero at three quarters and grows with the square of the distance from there, up to 100 ms at the limit.
@@ -381,7 +381,8 @@ The two administration roles do not exist yet, as [listed above](#server-parts-s
 
 - **Decision:** disk access in the WAL and the storage goes through a dedicated interface. The protocol parser and configuration validation are functions without I/O.
 - **Reason:** this is the only way to simulate a cut in the middle of a write, an `fsync` failure, a full disk, and the loss of data that was not yet durable. Adding it later would be expensive.
-- **Limit:** the clock is not replaceable. The tests of deadlines and delays use the real one, or give the time to the function that calculates them.
+- **Clock:** with the `simulation` feature, which is only for tests, the storage takes the time and the random bytes from a seed, so the same calls always do the same.
+- **Limit:** the clock of the server is not replaceable. Its tests of deadlines use the real one, or give the time to the function that calculates them.
 - **Not for applications:** the disk interface (`Dir`, `LogFile`, `StdDir` and `Db::open_in`) is only visible because the tests of several packages need it. It is left out of the documentation and can change in any version. The errors of the WAL are not visible either: they become the errors of the storage.
 
 ### D17. Frozen disk format

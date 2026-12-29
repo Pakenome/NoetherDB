@@ -168,7 +168,7 @@ O alinhamento permite achar o próximo lote mesmo com o tamanho corrompido. O cu
 
 Limites de espaço:
 
-- O WAL tem um tamanho máximo. Um checkpoint começa na metade dele. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
+- O WAL tem um tamanho máximo. Um checkpoint começa na metade dele, ou antes, se o espaço livre, sem o que as escritas em andamento vão usar, ficar abaixo da reserva descrita adiante e o WAL tiver segmentos antigos para remover e ocupar pelo menos 1/8 dessa reserva. A partir de três quartos, o checkpoint acelera e as escritas são desaceleradas. No limite, as escritas novas param até o checkpoint terminar.
   - **Exceção:** o segmento em uso não pode ser removido. Ele sozinho pode chegar ao limite, depois de um lote grande, já que um lote vai até 4 MiB, ou quando o banco abre com um limite menor que o anterior. Nesse caso as escritas continuam, para o WAL passar a um segmento novo e o próximo checkpoint remover o grande.
   - **O limite não é exato:** cada escrita o confere uma vez, antes de entrar no WAL, então as que já passaram ainda entram. O excesso cresce com a quantidade de escritas ao mesmo tempo e com o tamanho delas. O maior visto em um teste foi de cerca de 30 MiB, com 512 threads e valores de 60 KB, mas esse não é um máximo provado.
 - **Como as escritas são desaceleradas:** a escrita entra no WAL normalmente, mas a confirmação dela é segurada. O atraso começa em zero nos três quartos e cresce com o quadrado da distância a partir dali, até 100 ms no limite.
@@ -381,7 +381,8 @@ Os dois papéis de administração ainda não existem, como [listado acima](#par
 
 - **Decisão:** o acesso a disco do WAL e do storage passa por uma interface própria. O parser do protocolo e a validação da configuração são funções sem I/O.
 - **Motivo:** só assim é possível simular corte no meio de uma escrita, falha de `fsync`, disco cheio e perda do que ainda não era durável. Incluir isso depois seria caro.
-- **Limite:** o relógio não é substituível. Os testes de prazos e atrasos usam o verdadeiro, ou passam a hora para a função que os calcula.
+- **Relógio:** com a feature `simulation`, que é só para testes, o storage tira a hora e os bytes aleatórios de uma semente, então as mesmas chamadas sempre fazem o mesmo.
+- **Limite:** o relógio do servidor não é substituível. Os testes de prazos dele usam o verdadeiro, ou passam a hora para a função que os calcula.
 - **Não é para aplicações:** a interface de disco (`Dir`, `LogFile`, `StdDir` e `Db::open_in`) só é visível porque os testes de vários pacotes precisam dela. Ela fica fora da documentação e pode mudar em qualquer versão. Os erros do WAL também não são visíveis: eles viram erros do storage.
 
 ### D17. Formato em disco congelado

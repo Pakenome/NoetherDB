@@ -85,6 +85,7 @@ It listens on `127.0.0.1:18820` until you press Ctrl+C. A user can do nothing un
 
 - [Design](docs/design.md): architecture decisions and the reasons behind them
 - [Threat model](docs/threat-model.md): what we protect and what is out of scope
+- [Copying and restoring](docs/backup.md): how to copy a database with the server stopped, check the copy and restore it
 - [Security](SECURITY.md): how to report a vulnerability
 - [Contributing](CONTRIBUTING.md)
 
