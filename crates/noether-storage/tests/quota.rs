@@ -430,11 +430,12 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
             true => log.fail_write_after(5 + rng.below(150)),
             false => log.fail_sync_after(5 + rng.below(150)),
         }
+        let tried = AtomicUsize::new(0);
         // Each thread tells what it knows.
         let told: Vec<Told> = thread::scope(|scope| {
             let threads: Vec<_> = (0..4u8)
                 .map(|t| {
-                    let (a, cut, refused) = (&a, &cut, &refused);
+                    let (a, cut, refused, tried) = (&a, &cut, &refused, &tried);
                     scope.spawn(move || {
                         let mut rng = Rng(seed * 10 + u64::from(t));
                         let mut mine = Told::new();
@@ -450,6 +451,7 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
                                 Some(value) => a.put(&key, value),
                                 None => a.delete(&key),
                             };
+                            tried.fetch_add(1, SeqCst);
                             match result {
                                 Ok(()) => *old = vec![new],
                                 Err(Error::QuotaExceeded) => {
@@ -468,6 +470,12 @@ fn a_crash_while_many_write_never_goes_over_the_limit() {
                 })
                 .collect();
             for limit in LIMITS.iter().cycle() {
+                // Otherwise the new limits alone could take the disk to its failure, on a
+                // computer that runs few threads at once.
+                let before = tried.load(SeqCst);
+                while tried.load(SeqCst) < before + 4 && !threads.iter().all(|t| t.is_finished()) {
+                    thread::yield_now();
+                }
                 if a.set_quota(Some(*limit)).is_err() || threads.iter().all(|t| t.is_finished()) {
                     break;
                 }

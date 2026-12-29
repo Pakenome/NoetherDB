@@ -24,6 +24,7 @@ tokio = { workspace = true, features = [
 zeroize.workspace = true
 
 [dev-dependencies]
+noether-client.workspace = true
 noether-wal.workspace = true
 proptest.workspace = true
 

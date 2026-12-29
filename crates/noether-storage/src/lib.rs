@@ -42,6 +42,7 @@ mod catalog;
 mod common;
 mod control;
 mod db;
+mod env;
 mod error;
 mod page;
 mod pager;

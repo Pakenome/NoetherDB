@@ -23,6 +23,7 @@ fs4 = "0.13"
 getrandom = "0.4"
 hdrhistogram = { version = "7", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
+noether-client = { path = "crates/noether-client", version = "0.0.0" }
 noether-protocol = { path = "crates/noether-protocol", version = "0.0.0" }
 noether-server = { path = "crates/noether-server", version = "0.0.0" }
 noether-storage = { path = "crates/noether-storage", version = "0.0.0" }
