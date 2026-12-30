@@ -28,6 +28,16 @@ enum Answer {
     Panic,
 }
 
+/// One answer about the free space. The database asks for two each time it wants to know.
+#[derive(Clone, Copy)]
+struct Asked {
+    is_second: bool,
+    begin: Instant,
+    end: Instant,
+    /// How long the pause asked for with `delay` really took.
+    pause: Duration,
+}
+
 /// How to answer in the thread of the database that asks, and in all others.
 #[derive(Default)]
 struct Plan {
@@ -40,6 +50,8 @@ struct Plan {
     /// Milliseconds that a sync of the log takes.
     sync: AtomicU64,
     questions: AtomicUsize,
+    /// Only to tell what happened.
+    asked: Mutex<Vec<Asked>>,
     background_questions: AtomicUsize,
     /// Least free space seen after any write.
     lowest: AtomicU64,
@@ -80,6 +92,79 @@ impl Slow {
         Arc::strong_count(&self.plan) == 1
     }
 
+    /// When each question began, and when its answer arrived. They come in order, because
+    /// only one thread asks at a time.
+    fn questions(&self) -> Vec<(Instant, Instant)> {
+        let mut first = None;
+        let mut questions = Vec::new();
+        for asked in &*self.plan.asked.lock().unwrap() {
+            if !asked.is_second {
+                first = Some(asked.begin);
+            } else if let Some(begin) = first.take() {
+                questions.push((begin, asked.end));
+            }
+        }
+        questions
+    }
+
+    /// Prints how long the pauses really took, and the greatest age that an answer
+    /// reached before the next one arrived.
+    fn print_pauses(&self) {
+        let asked = self.plan.asked.lock().unwrap();
+        let mut pauses: Vec<_> = asked.iter().map(|a| a.pause).collect();
+        drop(asked);
+        pauses.sort_unstable();
+        let questions = self.questions();
+        let oldest = questions.windows(2).map(|pair| pair[1].1 - pair[0].0).max();
+        println!(
+            "  {} pauses of {} ms: p50 {:.1?}, max {:.1?}; oldest answer {:.1?}",
+            pauses.len(),
+            self.plan.delay.load(Relaxed),
+            pauses.get(pauses.len() / 2).unwrap_or(&Duration::ZERO),
+            pauses.last().unwrap_or(&Duration::ZERO),
+            oldest.unwrap_or_default(),
+        );
+    }
+
+    /// Prints the writes that waited, the age of the last answer when each began, and how
+    /// long after the end of a question each one ended.
+    ///
+    /// An answer lasts 500 ms, and a write is slow from 45 ms on. So a write that began with
+    /// an answer of 455 ms or more may have had to ask. Long pauses explain that only if the
+    /// oldest answer is near 100 ms plus four pauses (the measured p50): two of its own
+    /// question, the time between questions, and two of the next. If it is more than 100 ms
+    /// above that, the database is a suspect. This is no proof, because the 100 ms between
+    /// questions may also stretch, and nothing measures them.
+    ///
+    /// With a younger answer, a write had no reason to wait for a question. But a question
+    /// is in progress about half of the time, so a write that waits for something else often
+    /// falls on one by chance. This is a suspicion, not a proof: a strong one if almost all
+    /// of these writes end together with a question, and none waits with pauses of 0 ms.
+    /// Ends far apart, or as many waits with pauses of 0 ms, point to another cause.
+    fn print_waits(&self, mut waits: Vec<(Instant, Instant)>) {
+        waits.sort_unstable();
+        let questions = self.questions();
+        for (begin, end) in waits {
+            let last = questions.iter().rfind(|question| question.1 <= begin);
+            let age = last.map(|question| begin - question.0);
+            let ended = questions.iter().rfind(|question| question.1 <= end);
+            let after = ended.map(|question| end - question.1);
+            println!(
+                "  waited {:.1?}, {:.1?} of it during questions; the answer was {age:.1?} old; \
+                 ended {after:.1?} after a question",
+                end - begin,
+                self.time_asking(begin, end),
+            );
+        }
+    }
+
+    /// How much of this time the database was waiting for an answer.
+    fn time_asking(&self, begin: Instant, end: Instant) -> Duration {
+        let asked = self.plan.asked.lock().unwrap();
+        let both = |a: &Asked| a.end.min(end).saturating_duration_since(a.begin.max(begin));
+        asked.iter().map(both).sum()
+    }
+
     fn leave(&self, free: u64) {
         self.disk.set_free_space(Some(free));
         thread::sleep(NOTICE);
@@ -110,9 +195,10 @@ impl Dir for Slow {
     }
 
     fn free_space(&self) -> io::Result<u64> {
+        let begin = Instant::now();
         let answer = self.disk.free_space();
         let plan = &self.plan;
-        plan.questions.fetch_add(1, Relaxed);
+        let is_second = plan.questions.fetch_add(1, Relaxed) % 2 == 1;
         let how = if thread::current().name() == Some("noether-space") {
             if plan.background_questions.fetch_add(1, Relaxed) % 2 == 1 {
                 thread::sleep(Duration::from_millis(plan.late.load(Relaxed)));
@@ -121,7 +207,15 @@ impl Dir for Slow {
         } else {
             *plan.others.lock().unwrap()
         };
+        let pause = Instant::now();
         thread::sleep(Duration::from_millis(plan.delay.load(Relaxed)));
+        let asked = Asked {
+            is_second,
+            begin,
+            end: Instant::now(),
+            pause: pause.elapsed(),
+        };
+        plan.asked.lock().unwrap().push(asked);
         match how {
             Answer::Right => answer,
             Answer::Fail => Err(io::Error::other("injected failure")),
@@ -312,13 +406,15 @@ fn an_answer_older_than_the_writes_does_not_bring_space_back() {
 
 /// How many of the writes of four threads took long, while each question takes `delay` ms.
 fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
+    dir.plan.asked.lock().unwrap().clear();
     dir.plan.delay.store(delay, Relaxed);
     thread::sleep(NOTICE);
     space.put(b"k", b"v").unwrap();
+    let waits = Mutex::new(Vec::new());
     let (slow, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
     thread::scope(|scope| {
         for t in 0..4u8 {
-            let (slow, total) = (&slow, &total);
+            let (slow, total, waits) = (&slow, &total, &waits);
             scope.spawn(move || {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(2) {
@@ -327,6 +423,9 @@ fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
                     space.put(&[t, 1], &[1; 20_000]).unwrap();
                     space.delete(&[t, 1]).unwrap();
                     let waited = write.elapsed() > Duration::from_millis(45);
+                    if waited {
+                        waits.lock().unwrap().push((write, Instant::now()));
+                    }
                     slow.fetch_add(usize::from(waited), Relaxed);
                     total.fetch_add(1, Relaxed);
                     thread::sleep(Duration::from_millis(1));
@@ -336,6 +435,8 @@ fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
     });
     let (slow, total) = (slow.into_inner(), total.into_inner());
     println!("delay {delay}: {slow} of {total} waited");
+    dir.print_pauses();
+    dir.print_waits(waits.into_inner().unwrap());
     slow
 }
 
@@ -589,6 +690,7 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
     }
     dir.plan.delay.store(delay, Relaxed);
     dir.leave(free);
+    dir.plan.asked.lock().unwrap().clear();
     let refused = AtomicUsize::new(0);
     let times = Mutex::new(Vec::new());
     thread::scope(|scope| {
@@ -609,6 +711,7 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
             });
         }
     });
+    dir.print_pauses();
     let mut times = times.into_inner().unwrap();
     times.sort_unstable();
     (times, refused.into_inner())
