@@ -25,11 +25,19 @@ exceptions = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-# TLS only through rustls.
 deny = [
+    # TLS only through rustls.
     { crate = "openssl" },
     { crate = "openssl-sys" },
     { crate = "native-tls" },
+    # Dependencies point in one direction only (docs/design.md). Only the crates in
+    # `wrappers` may depend directly on each one, tests included.
+    { crate = "noether-wal", wrappers = ["noether-storage", "noether-server"] },
+    { crate = "noether-storage", wrappers = ["noether-server", "noether-client", "noether-bench"] },
+    { crate = "noether-server", wrappers = ["noether-client"] },
+    { crate = "noether-protocol", wrappers = ["noether-server", "noether-client"] },
+    # The storage and the log know nothing about the network.
+    { crate = "tokio", wrappers = ["noether-server", "noether-client"] },
 ]
 
 [sources]
