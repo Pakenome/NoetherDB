@@ -126,36 +126,49 @@ impl Slow {
         );
     }
 
-    /// Prints the writes that waited, the age of the last answer when each began, and how
-    /// long after the end of a question each one ended.
+    /// Prints the writes that waited, and returns how many had no reason to.
     ///
     /// An answer lasts 500 ms, and a write is slow from 45 ms on. So a write that began with
-    /// an answer of 455 ms or more may have had to ask. Long pauses explain that only if the
-    /// oldest answer is near 100 ms plus four pauses (the measured p50): two of its own
-    /// question, the time between questions, and two of the next. If it is more than 100 ms
-    /// above that, the database is a suspect. This is no proof, because the 100 ms between
-    /// questions may also stretch, and nothing measures them.
+    /// a younger answer than 455 ms had no reason to wait for a question. If it ended
+    /// together with one, it did. Otherwise it waited for something else, which can happen
+    /// during a question by chance, as one is in progress about half of the time.
     ///
-    /// With a younger answer, a write had no reason to wait for a question. But a question
-    /// is in progress about half of the time, so a write that waits for something else often
-    /// falls on one by chance. This is a suspicion, not a proof: a strong one if almost all
-    /// of these writes end together with a question, and none waits with pauses of 0 ms.
-    /// Ends far apart, or as many waits with pauses of 0 ms, point to another cause.
-    fn print_waits(&self, mut waits: Vec<(Instant, Instant)>) {
+    /// With an older answer it had to ask, which is only right if the next question began in
+    /// time, about 100 ms after the last one ended. Then the pauses made the answer old.
+    fn wrong_waits(&self, mut waits: Vec<(Instant, Instant)>) -> usize {
         waits.sort_unstable();
         let questions = self.questions();
+        let mut wrong = 0;
         for (begin, end) in waits {
-            let last = questions.iter().rfind(|question| question.1 <= begin);
-            let age = last.map(|question| begin - question.0);
+            let last = questions.iter().rposition(|question| question.1 <= begin);
+            let age = last.map_or(Duration::ZERO, |i| begin - questions[i].0);
+            let next = last.and_then(|i| questions.get(i + 1));
+            let next = next.map_or(end, |question| question.0);
+            let interval = last.map_or(Duration::ZERO, |i| next - questions[i].1);
             let ended = questions.iter().rfind(|question| question.1 <= end);
-            let after = ended.map(|question| end - question.1);
+            let after = ended.map_or(Duration::MAX, |question| end - question.1);
+            let is_wrong = match age < Duration::from_millis(455) {
+                true => after < Duration::from_millis(10),
+                false => interval > LATE,
+            };
+            wrong += usize::from(is_wrong);
             println!(
-                "  waited {:.1?}, {:.1?} of it during questions; the answer was {age:.1?} old; \
-                 ended {after:.1?} after a question",
+                "  waited {:.1?}, {:.1?} of it during questions; the answer was {age:.1?} old, \
+                 the next question began {interval:.1?} after it; ended {after:.1?} after a \
+                 question; wrong: {is_wrong}",
                 end - begin,
                 self.time_asking(begin, end),
             );
         }
+        wrong
+    }
+
+    /// Usual time from the end of a question to the beginning of the next one.
+    fn interval(&self) -> Duration {
+        let questions = self.questions();
+        let mut intervals: Vec<_> = questions.windows(2).map(|q| q[1].0 - q[0].1).collect();
+        intervals.sort_unstable();
+        intervals[intervals.len() / 2]
     }
 
     /// How much of this time the database was waiting for an answer.
@@ -286,6 +299,10 @@ fn open_with_cache(dir: &Slow, pages: usize) -> Result<Db<Slow>, Error> {
     Db::open_in(dir.clone(), dir.clone(), options)
 }
 
+/// The database asks 100 ms after the last answer. This leaves as much again for the
+/// computer.
+const LATE: Duration = Duration::from_millis(200);
+
 /// Fails a whole test instead of blocking forever.
 fn within(seconds: u64, test: impl FnOnce() + Send + 'static) {
     let (sender, finished) = mpsc::channel();
@@ -404,8 +421,9 @@ fn an_answer_older_than_the_writes_does_not_bring_space_back() {
     assert!(spare >= 0, "{} KiB below the limit", -spare);
 }
 
-/// How many of the writes of four threads took long, while each question takes `delay` ms.
-fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
+/// How many of the writes of four threads took long, while each pause takes `delay` ms, and
+/// how many of these had no reason to.
+fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> (usize, usize) {
     dir.plan.asked.lock().unwrap().clear();
     dir.plan.delay.store(delay, Relaxed);
     thread::sleep(NOTICE);
@@ -436,11 +454,11 @@ fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
     let (slow, total) = (slow.into_inner(), total.into_inner());
     println!("delay {delay}: {slow} of {total} waited");
     dir.print_pauses();
-    dir.print_waits(waits.into_inner().unwrap());
-    slow
+    (slow, dir.wrong_waits(waits.into_inner().unwrap()))
 }
 
-/// With space to spare, only the first write can wait for an answer.
+/// With space to spare, a write only waits for an answer if the last one is too old, and
+/// only a slow system makes it so.
 #[test]
 fn writes_do_not_wait_for_a_slow_answer() {
     let _alone = alone();
@@ -449,11 +467,26 @@ fn writes_do_not_wait_for_a_slow_answer() {
         let db = open(&dir).unwrap();
         let space = db.create_namespace(b"a").unwrap();
         dir.disk.set_free_space(Some(1024 * MIB));
+        // On a slow computer, pauses of 50 ms can take so long that every answer is too old
+        // when the next question begins, which excuses all waits. Shorter ones do not.
+        for delay in [50, 25] {
+            check(
+                "writes waited for the answers",
+                || slow_writes(&dir, &space, delay).1 <= 4,
+                // Answers that come at once hold nobody back.
+                || slow_writes(&dir, &space, 0).0 > 4,
+            );
+        }
+        // Long pauses hide a database that asks too seldom, because then the writes ask
+        // before it does. So this looks at it with no pauses, when no write has to.
         check(
-            "writes waited for the answers",
-            || slow_writes(&dir, &space, 50) <= 4,
-            // Answers that come at once hold nobody back.
-            || slow_writes(&dir, &space, 0) > 4,
+            "the database asked too seldom",
+            || {
+                slow_writes(&dir, &space, 0);
+                println!("  {:.1?} between questions", dir.interval());
+                dir.interval() < LATE
+            },
+            || false,
         );
         for delay in [90, 150, 300] {
             slow_writes(&dir, &space, delay);
@@ -680,8 +713,16 @@ fn small_writes_do_not_get_a_growth_refused() {
     });
 }
 
-/// Times of 64 threads with little space, in microseconds, and how many were refused.
-fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
+/// What the longest write waited for.
+struct Longest {
+    questions: usize,
+    /// Time when no question was in progress.
+    other: Duration,
+}
+
+/// Times of 64 threads with little space, in microseconds, how many were refused, and the
+/// longest write.
+fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize, Longest) {
     let dir = Slow::default();
     let db = open(&dir).unwrap();
     let space = db.create_namespace(b"a").unwrap();
@@ -693,9 +734,11 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
     dir.plan.asked.lock().unwrap().clear();
     let refused = AtomicUsize::new(0);
     let times = Mutex::new(Vec::new());
+    let longest = Mutex::new((Duration::ZERO, Instant::now()));
     thread::scope(|scope| {
         for t in 0..64u8 {
-            let (space, refused, times) = (&space, &refused, &times);
+            let (space, refused) = (&space, &refused);
+            let (times, longest) = (&times, &longest);
             scope.spawn(move || {
                 let start = Instant::now();
                 let mut mine = Vec::new();
@@ -705,7 +748,10 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
                         usize::from(is_full(space.put(&[t], &vec![1; len]))),
                         Relaxed,
                     );
-                    mine.push(write.elapsed().as_micros());
+                    let time = write.elapsed();
+                    mine.push(time.as_micros());
+                    let mut longest = longest.lock().unwrap();
+                    *longest = (*longest).max((time, write));
                 }
                 times.lock().unwrap().extend(mine);
             });
@@ -714,10 +760,21 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
     dir.print_pauses();
     let mut times = times.into_inner().unwrap();
     times.sort_unstable();
-    (times, refused.into_inner())
+    let (time, begin) = longest.into_inner().unwrap();
+    let end = begin + time;
+    let questions = dir.questions();
+    let is_during = |question: &&(Instant, Instant)| question.1 > begin && question.1 <= end;
+    let longest = Longest {
+        questions: questions.iter().filter(is_during).count(),
+        other: time.saturating_sub(dir.time_asking(begin, end)),
+    };
+    (times, refused.into_inner(), longest)
 }
 
-/// Each refused write asks for itself, one at a time, but no longer than that.
+/// Each refused write asks for itself, one at a time. So the line is usually as long as the
+/// threads, but it has no order: others can go ahead of a thread, even more than once.
+///
+/// Counts questions, because how long each one takes depends on the computer.
 #[test]
 fn the_line_to_ask_is_as_long_as_the_threads() {
     let _together = together();
@@ -731,7 +788,7 @@ fn the_line_to_ask_is_as_long_as_the_threads() {
             ("1 GiB", 1024 * MIB, 10),
             ("growth refused", RESERVE - 4 * MIB, 20_000),
         ] {
-            let (times, refused) = waits(free, 5, len);
+            let (times, refused, longest) = waits(free, 5, len);
             let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize] as f64 / 1000.0;
             println!(
                 "{what}: {} writes, {refused} refused, p50 {:.1} ms, p99 {:.1}, max {:.1}",
@@ -740,7 +797,11 @@ fn the_line_to_ask_is_as_long_as_the_threads() {
                 at(0.99),
                 at(1.0)
             );
-            assert!(at(1.0) < 3000.0, "{what}");
+            let Longest { questions, other } = longest;
+            println!("  the longest had {questions} questions, and {other:.1?} without any");
+            assert!(questions <= 250, "{what}: {questions}");
+            assert!(other < Duration::from_secs(2), "{what}: {other:?}");
+            assert!(at(1.0) < 15_000.0, "{what}");
         }
     });
 }

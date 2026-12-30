@@ -183,6 +183,7 @@ Space limits:
 - Freeing the pages of a removed namespace follows the same limits as the writes, waits for the WAL every 32 steps, and is slowed down with them. So a large namespace does not fill the WAL at once.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
 - A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
+  - **Limit:** writes about to be refused ask one at a time, each for itself, and in no guaranteed order. With many of them at once, a thread can be passed over by others and take longer to get its refusal.
 - Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB until its record is in the log, and as its real size from there until it is durable. So with many of them at once, refusals can start a little earlier.
 - **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
   - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
