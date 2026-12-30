@@ -32,6 +32,8 @@ enum Answer {
 #[derive(Clone, Copy)]
 struct Asked {
     is_second: bool,
+    /// By the thread that only asks, and not by a write.
+    in_background: bool,
     begin: Instant,
     end: Instant,
     /// How long the pause asked for with `delay` really took.
@@ -95,9 +97,14 @@ impl Slow {
     /// When each question began, and when its answer arrived. They come in order, because
     /// only one thread asks at a time.
     fn questions(&self) -> Vec<(Instant, Instant)> {
+        self.questions_of(|_| true)
+    }
+
+    fn questions_of(&self, is_wanted: impl Fn(&Asked) -> bool) -> Vec<(Instant, Instant)> {
         let mut first = None;
         let mut questions = Vec::new();
-        for asked in &*self.plan.asked.lock().unwrap() {
+        let asked = self.plan.asked.lock().unwrap();
+        for asked in asked.iter().filter(|asked| is_wanted(asked)) {
             if !asked.is_second {
                 first = Some(asked.begin);
             } else if let Some(begin) = first.take() {
@@ -163,12 +170,16 @@ impl Slow {
         wrong
     }
 
-    /// Usual time from the end of a question to the beginning of the next one.
+    /// Usual time from the end of a question in the background to the beginning of the next
+    /// one there. The writes also ask when the answers get old, which would hide that the
+    /// background asks too seldom.
     fn interval(&self) -> Duration {
-        let questions = self.questions();
+        let questions = self.questions_of(|asked| asked.in_background);
         let mut intervals: Vec<_> = questions.windows(2).map(|q| q[1].0 - q[0].1).collect();
         intervals.sort_unstable();
-        intervals[intervals.len() / 2]
+        let usual = intervals.get(intervals.len() / 2);
+        // It asked once at most.
+        usual.copied().unwrap_or(Duration::MAX)
     }
 
     /// How much of this time the database was waiting for an answer.
@@ -212,7 +223,8 @@ impl Dir for Slow {
         let answer = self.disk.free_space();
         let plan = &self.plan;
         let is_second = plan.questions.fetch_add(1, Relaxed) % 2 == 1;
-        let how = if thread::current().name() == Some("noether-space") {
+        let in_background = thread::current().name() == Some("noether-space");
+        let how = if in_background {
             if plan.background_questions.fetch_add(1, Relaxed) % 2 == 1 {
                 thread::sleep(Duration::from_millis(plan.late.load(Relaxed)));
             }
@@ -224,6 +236,7 @@ impl Dir for Slow {
         thread::sleep(Duration::from_millis(plan.delay.load(Relaxed)));
         let asked = Asked {
             is_second,
+            in_background,
             begin,
             end: Instant::now(),
             pause: pause.elapsed(),
@@ -477,13 +490,16 @@ fn writes_do_not_wait_for_a_slow_answer() {
                 || slow_writes(&dir, &space, 0).0 > 4,
             );
         }
-        // Long pauses hide a database that asks too seldom, because then the writes ask
-        // before it does. So this looks at it with no pauses, when no write has to.
+        // Long pauses excuse the waits of a database that asks too seldom. So this looks at
+        // how often it asks, with no pauses, whether or not the writes also had to ask.
         check(
             "the database asked too seldom",
             || {
                 slow_writes(&dir, &space, 0);
-                println!("  {:.1?} between questions", dir.interval());
+                println!(
+                    "  {:.1?} between questions in the background",
+                    dir.interval()
+                );
                 dir.interval() < LATE
             },
             || false,
@@ -773,6 +789,10 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize, Longest) {
 
 /// Each refused write asks for itself, one at a time. So the line is usually as long as the
 /// threads, but it has no order: others can go ahead of a thread, even more than once.
+///
+/// This does not notice a thread that is passed over for as long as the others insist. They
+/// only write for 1.5 s, which is too short to reach the limit of questions. With more time,
+/// a correct database can go over it too, because the line has no order.
 ///
 /// Counts questions, because how long each one takes depends on the computer.
 #[test]
