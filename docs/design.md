@@ -39,7 +39,7 @@ noether-bench ────> (generates load)
 
 This is the goal. Today there is no TLS, and `noether-bench` uses the storage directly, without the server.
 
-Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree.
+Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree. `deny.toml` lists which crates may depend directly on the log, the storage, the server, the client, the protocol, and `tokio`, and `cargo deny` refuses any other. So the storage cannot depend directly on `tokio`, the server, the client, or the protocol. This does not close every way to the network: `std::net` and other crates remain possible.
 
 ## Decisions
 
@@ -378,7 +378,7 @@ The two administration roles do not exist yet, as [listed above](#server-parts-s
 
 ### D15. Restricted `unsafe`
 
-- Every crate forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. If a measurement ever justifies it, only `noether-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
+- The workspace forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. Every crate in `crates/` inherits this. A test fails if one of them does not, or if the workspace stops forbidding it. If a measurement ever justifies it, only `noether-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
 
 ### D16. Replaceable parts for testing
 

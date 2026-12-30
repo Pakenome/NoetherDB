@@ -12,7 +12,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI runs them on Linux and Windows. It also runs `cargo audit`, `cargo deny check` and a short fuzzing of the protocol.
+CI runs them on Linux and Windows. It also runs `cargo audit`, `cargo deny --all-features check` and a short fuzzing of the protocol.
 
 ## Opening a PR
 
