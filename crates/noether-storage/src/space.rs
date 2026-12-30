@@ -11,6 +11,7 @@ use noether_wal::{Dir, Wal};
 
 use crate::env::Env;
 use crate::error::{Result, from_log};
+use crate::line::Line;
 use crate::pager::lock;
 
 /// How often to ask in the background.
@@ -23,8 +24,9 @@ const IDLE: Duration = Duration::from_secs(10);
 pub(crate) struct Space<D> {
     data: D,
     env: Env,
-    /// Held while asking, so that writes can share one answer. Taken before `state`.
-    asking: Mutex<()>,
+    /// Only one asks at a time, so that writes can share one answer, and in the order they
+    /// came, so that none is passed over. The turn comes before `state`.
+    asking: Line,
     state: Mutex<State>,
 }
 
@@ -50,7 +52,7 @@ impl<D: Dir> Space<D> {
         Space {
             data,
             env,
-            asking: Mutex::default(),
+            asking: Line::default(),
             state: Mutex::default(),
         }
     }
@@ -93,7 +95,7 @@ impl<D: Dir> Space<D> {
             return Ok(left);
         }
         let now = self.env.now();
-        let _asking = lock(&self.asking);
+        let _turn = self.asking.wait();
         let last = lock(&self.state).last;
         match last {
             // Someone else asked while this waited. Only an answer of its own refuses
@@ -107,14 +109,15 @@ impl<D: Dir> Space<D> {
     pub fn refresh(&self, wal: &Wal<D>) {
         let last_write = lock(&self.state).last_write;
         if last_write.is_some_and(|time| self.env.now().saturating_duration_since(time) < IDLE) {
-            let _asking = lock(&self.asking);
+            // Its answers spare other writes from the line, so it does not go to the end.
+            let _turn = self.asking.wait_ahead();
             // After an error, the answer gets old, and the next write asks and
             // reports it.
             let _ = self.ask(wal);
         }
     }
 
-    /// The caller holds `asking`, but not `state`, so that writes do not wait.
+    /// The caller has the turn in `asking`, but not `state`, so that writes do not wait.
     fn ask(&self, wal: &Wal<D>) -> Result<u64> {
         let grown = lock(&self.state).grown;
         let written = wal.written();
