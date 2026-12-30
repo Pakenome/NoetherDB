@@ -47,7 +47,7 @@ set-password            replaces the password of a user
   --user NAME           name of the user
   --password-file PATH  reads the password from the only line of this file; without
                         it, asks for the password in the terminal. On Linux and
-                        macOS, only its owner can have permission to read it
+                        macOS, only its owner can have permission to use it
 
 remove-user             removes a user and every access that the user had
   --user NAME           name of the user, who is not the server administrator
@@ -674,17 +674,17 @@ fn password_from_terminal() -> Result<Zeroizing<String>, Failure> {
     Ok(password)
 }
 
-/// Refuses a password file that other users can read. It looks at the open file, so it
+/// Refuses a password file that other users can use. It looks at the open file, so it
 /// cannot be swapped for another one after this.
 #[cfg(unix)]
 fn check_private(file: &File) -> Result<(), Failure> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = file.metadata();
     let metadata = metadata.map_err(|e| format!("could not check the password file: {e}"))?;
-    if metadata.permissions().mode() & 0o044 == 0 {
+    if metadata.permissions().mode() & 0o077 == 0 {
         return Ok(());
     }
-    Err("other users can read the password file; run chmod 600 on it".into())
+    Err("other users can use the password file; run chmod 600 on it".into())
 }
 
 /// There is no such check on Windows.
