@@ -207,6 +207,7 @@ None from phase 1.
 - Namespace administrators, and more than one server administrator.
 - Changing a quota of a namespace (D2) while the server runs, and a record of who changed it.
 - Options in the program for the limits of D11. Today they are only in the library.
+- **A connection can stop getting answers on Windows.** The server stays open and the other connections go on, but one connection gets no more answers, for many seconds or until the client gives up. No confirmed write is lost. A write without an answer is in doubt, as in D7: it may have been made. We saw it only on Windows, with the server limited to one core of a computer with many, and under many requests at once. If you limit the server like this, set the environment variable `TOKIO_WORKER_THREADS=1` before starting it: with it, the problem did not happen in our tests. This does not mean that it never happens in other cases. We did not measure Linux, a computer with only one core, or how much the variable changes the speed.
 
 Required before accepting connections from outside:
 

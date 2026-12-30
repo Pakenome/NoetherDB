@@ -207,6 +207,7 @@ Nenhuma da fase 1.
 - Administradores de namespace, e mais de um administrador do servidor.
 - Mudar a cota de um namespace (D2) com o servidor ligado, e um registro de quem a mudou.
 - Opções no programa para os limites de D11. Hoje eles só existem na biblioteca.
+- **Uma conexão pode parar de receber respostas no Windows.** O servidor continua aberto e as outras conexões seguem, mas uma conexão não recebe mais respostas, por muitos segundos ou até o cliente desistir. Nenhuma escrita confirmada se perde. Uma escrita sem resposta fica em dúvida, como no D7: ela pode ter sido feita. Só vimos isso no Windows, com o servidor limitado a um núcleo de um computador com vários, e com muitas requisições ao mesmo tempo. Se você limita o servidor assim, defina a variável de ambiente `TOKIO_WORKER_THREADS=1` antes de iniciá-lo: com ela, o problema não apareceu nos nossos testes. Isso não quer dizer que ele nunca aconteça em outros casos. Não medimos o Linux, um computador com um só núcleo, nem quanto a variável muda a velocidade.
 
 Obrigatório antes de aceitar conexões de fora:
 
