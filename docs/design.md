@@ -182,7 +182,10 @@ Space limits:
 - Removing a namespace works for as long as `delete` does. If the catalog needs one more page for it, the data file can grow, down to the same quarter. Without this, a full disk could prevent the operation that frees the most space.
 - Freeing the pages of a removed namespace follows the same limits as the writes, waits for the WAL every 32 steps, and is slowed down with them. So a large namespace does not fill the WAL at once.
 - Before refusing for lack of room for the WAL, a write waits for a checkpoint, if there are old segments to remove. The segment in use cannot be removed, so it is limited to 1/16 of the reserve.
+  - **The answer that refuses it is never older than the wait:** the write asks for the free space again after the checkpoint. If one ends, or the database starts to close, while the system answers, it asks once more.
+  - **Limit:** it waits for two checkpoints at most, because the first may have started too early to help. If a third one gives room back during the last question, the write is still refused. Waiting for it too could go on forever.
 - A thread asks the system for the free space, because that can take milliseconds. A write only asks when the last answer is too old or would refuse it.
+  - **Limit:** writes about to be refused ask one at a time, each for itself, and in no guaranteed order. With many of them at once, a thread can be passed over by others and take longer to get its refusal.
 - Writes in progress count as space already used, because the system may not know about them yet. Each one counts as 128 KiB until its record is in the log, and as its real size from there until it is durable. So with many of them at once, refusals can start a little earlier.
 - **The file grows before its new pages are used**, with real zeros. So a checkpoint never needs more space, and running out while growing only refuses that write. The exception is a crash that loses the growth: the database then opens only when there is space to repeat it.
   - **Cost:** each new page is written twice, and one write in every 64 new pages waits for 256 KiB.
@@ -293,7 +296,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 - There is no default user or password. The `create-user` command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing. The only exception is `--no-login`, which has to be asked for and prints a warning.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server and the commands say so when they open the database. There is no default directory: `--dir` is always needed.
-- **Password file:** on Linux and macOS, `create-user` and `set-password` refuse one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
+- **Password file:** on Linux and macOS, `create-user` and `set-password` refuse one on which group or others have any permission. On Windows, there is no such check, so the operator has to protect the file.
 - TLS will use rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
 ### D13. Authentication and authorization

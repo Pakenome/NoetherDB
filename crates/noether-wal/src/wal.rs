@@ -390,11 +390,18 @@ impl<D: Dir> Wal<D> {
     /// Whether [`Wal::remove_before`] would remove something if `redo` were now and
     /// every record so far were durable.
     pub fn has_old_segments(&self) -> bool {
+        self.old_segments().0
+    }
+
+    /// Like [`Wal::has_old_segments`], with the number of the oldest segment, which only
+    /// changes when one is removed.
+    pub fn old_segments(&self) -> (bool, u64) {
         // Read before the list, which gets the first batch of a new segment earlier.
         let pending = self.durable_end() < self.next_lsn();
         match lock(&self.shared.segments)[..] {
-            [_, next, ..] => pending || next.first_lsn.is_some(),
-            _ => false,
+            [oldest, next, ..] => (pending || next.first_lsn.is_some(), oldest.number),
+            [only] => (false, only.number),
+            [] => unreachable!("the log always has a segment"),
         }
     }
 
