@@ -13,9 +13,6 @@ publish.workspace = true
 simulation = ["noether-wal/simulation"]
 
 [dependencies]
-noether-client.workspace = true
-noether-protocol.workspace = true
-tokio = { workspace = true, optional = true }
 crc32fast.workspace = true
 getrandom.workspace = true
 noether-wal.workspace = true
