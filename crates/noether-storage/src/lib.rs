@@ -44,6 +44,7 @@ mod control;
 mod db;
 mod env;
 mod error;
+mod line;
 mod page;
 mod pager;
 mod record;

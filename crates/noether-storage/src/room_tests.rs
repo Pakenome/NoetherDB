@@ -206,13 +206,17 @@ fn an_answer_to_another_write_refuses_nobody() {
             let second = start(scope, "second", || put(&db));
             thread::sleep(Duration::from_millis(200));
             db.checkpoint().unwrap();
+            let before = dir.questions("noether-space");
             dir.release("first");
             first.join().unwrap().unwrap();
             second.join().unwrap().unwrap();
+            // The old one, and at least one more, which both can share. That one can come
+            // from the background, which goes ahead of them.
+            let questions = dir.questions("first") + dir.questions("second");
+            let in_background = dir.questions("noether-space") - before;
+            assert!(questions + in_background >= 2, "{questions}");
+            assert!(questions <= 3, "{questions}");
         });
-        // The old one, and at least one more, which both can share.
-        let questions = dir.questions("first") + dir.questions("second");
-        assert!((2..=3).contains(&questions), "{questions}");
     });
 }
 
