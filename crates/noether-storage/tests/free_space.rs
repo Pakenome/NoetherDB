@@ -960,12 +960,11 @@ fn writes_that_share_an_answer_do_not_use_the_reserve() {
     });
 }
 
-/// The same as [`a_write_that_fits_does_not_wait_for_the_refused`], with slower answers. Only prints, and takes minutes.
+/// The same as [`a_write_that_fits_does_not_wait_for_the_refused`], with slower answers.
+/// Only prints how long they wait.
 #[test]
+#[ignore = "takes a minute and only prints; run it by hand"]
 fn how_long_a_write_that_fits_waits() {
-    if std::env::var_os("NOETHER_LONG_WAITS").is_none() {
-        return;
-    }
     let _alone = alone();
     for delay in [5, 50, 100] {
         for threads in [1, 32] {
