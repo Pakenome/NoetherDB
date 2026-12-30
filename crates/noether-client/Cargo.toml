@@ -16,6 +16,7 @@ zeroize.workspace = true
 noether-server.workspace = true
 noether-storage.workspace = true
 proptest.workspace = true
+rpassword.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 # Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.
