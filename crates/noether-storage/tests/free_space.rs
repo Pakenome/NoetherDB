@@ -6,12 +6,12 @@ mod common;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Disk, SimFile};
-use noether_storage::{Db, Error, Options};
+use noether_storage::{Db, Error, Namespace, Options};
 use noether_wal::{Dir, LogFile};
 
 const KIB: u64 = 1 << 10;
@@ -167,9 +167,26 @@ impl LogFile for SlowFile {
     }
 }
 
+/// Held for writing by the tests that measure time, and for reading by the others. Together
+/// they need more than three processors, and those would measure the wait for one.
+static TURN: RwLock<()> = RwLock::new(());
+
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    // A test that failed does not make the others fail.
+    TURN.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn together() -> RwLockReadGuard<'static, ()> {
+    TURN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn open(dir: &Slow) -> Result<Db<Slow>, Error> {
+    open_with_cache(dir, 8192)
+}
+
+fn open_with_cache(dir: &Slow, pages: usize) -> Result<Db<Slow>, Error> {
     let mut options = Options::default();
-    options.cache_pages = 8192;
+    options.cache_pages = pages;
     options.max_log_size = 256 * MIB;
     options.reserve = RESERVE;
     Db::open_in(dir.clone(), dir.clone(), options)
@@ -188,6 +205,22 @@ fn within(seconds: u64, test: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Fails if `is_right` is false three times. The times when `is_busy` finds, right after,
+/// that the computer is slow without the database being the reason, do not count.
+fn check(what: &str, mut is_right: impl FnMut() -> bool, mut is_busy: impl FnMut() -> bool) {
+    let start = Instant::now();
+    let mut wrong = 0;
+    while !is_right() {
+        if is_busy() {
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(150), "never enough processor");
+        } else {
+            wrong += 1;
+            assert!(wrong < 3, "{what}");
+        }
+    }
+}
+
 fn is_full(result: Result<(), Error>) -> bool {
     match result {
         Ok(()) => false,
@@ -201,6 +234,7 @@ fn is_full(result: Result<(), Error>) -> bool {
 /// it.
 #[test]
 fn writes_that_end_during_a_question_are_counted() {
+    let _together = together();
     // Takes most of a minute even alone.
     within(300, || {
         for delay in [0, 5, 20] {
@@ -247,6 +281,7 @@ fn writes_that_end_during_a_question_are_counted() {
 /// arrives. Forgetting them would allow as many again, several times in a row.
 #[test]
 fn an_answer_older_than_the_writes_does_not_bring_space_back() {
+    let _together = together();
     let dir = Slow::default();
     let db = open(&dir).unwrap();
     let space = db.create_namespace(b"a").unwrap();
@@ -275,47 +310,53 @@ fn an_answer_older_than_the_writes_does_not_bring_space_back() {
     assert!(spare >= 0, "{} KiB below the limit", -spare);
 }
 
-/// With space to spare, only the first write can wait for an answer. If the computer
-/// stops for a moment, others wait too, but not in every attempt.
+/// How many of the writes of four threads took long, while each question takes `delay` ms.
+fn slow_writes(dir: &Slow, space: &Namespace<'_, Slow>, delay: u64) -> usize {
+    dir.plan.delay.store(delay, Relaxed);
+    thread::sleep(NOTICE);
+    space.put(b"k", b"v").unwrap();
+    let (slow, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for t in 0..4u8 {
+            let (slow, total) = (&slow, &total);
+            scope.spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    let write = Instant::now();
+                    // Some of them make the file grow.
+                    space.put(&[t, 1], &[1; 20_000]).unwrap();
+                    space.delete(&[t, 1]).unwrap();
+                    let waited = write.elapsed() > Duration::from_millis(45);
+                    slow.fetch_add(usize::from(waited), Relaxed);
+                    total.fetch_add(1, Relaxed);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+    });
+    let (slow, total) = (slow.into_inner(), total.into_inner());
+    println!("delay {delay}: {slow} of {total} waited");
+    slow
+}
+
+/// With space to spare, only the first write can wait for an answer.
 #[test]
 fn writes_do_not_wait_for_a_slow_answer() {
-    within(60, || {
+    let _alone = alone();
+    within(240, || {
         let dir = Slow::default();
         let db = open(&dir).unwrap();
         let space = db.create_namespace(b"a").unwrap();
         dir.disk.set_free_space(Some(1024 * MIB));
-        let mut quick = false;
-        for delay in [50, 50, 50, 90, 150, 300] {
-            if quick && delay == 50 {
-                continue;
-            }
-            dir.plan.delay.store(delay, Relaxed);
-            thread::sleep(NOTICE);
-            space.put(b"k", b"v").unwrap();
-            let (slow, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            thread::scope(|scope| {
-                for t in 0..4u8 {
-                    let (space, slow, total) = (&space, &slow, &total);
-                    scope.spawn(move || {
-                        let start = Instant::now();
-                        while start.elapsed() < Duration::from_secs(2) {
-                            let write = Instant::now();
-                            // Some of them make the file grow.
-                            space.put(&[t, 1], &[1; 20_000]).unwrap();
-                            space.delete(&[t, 1]).unwrap();
-                            let waited = write.elapsed() > Duration::from_millis(45);
-                            slow.fetch_add(usize::from(waited), Relaxed);
-                            total.fetch_add(1, Relaxed);
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                    });
-                }
-            });
-            let (slow, total) = (slow.into_inner(), total.into_inner());
-            println!("delay {delay}: {slow} of {total} waited");
-            quick |= delay == 50 && slow <= 4;
+        check(
+            "writes waited for the answers",
+            || slow_writes(&dir, &space, 50) <= 4,
+            // Answers that come at once hold nobody back.
+            || slow_writes(&dir, &space, 0) > 4,
+        );
+        for delay in [90, 150, 300] {
+            slow_writes(&dir, &space, delay);
         }
-        assert!(quick, "writes waited in every attempt");
     });
 }
 
@@ -323,6 +364,7 @@ fn writes_do_not_wait_for_a_slow_answer() {
 /// errors, and work again when the disk does. Closing works too.
 #[test]
 fn failures_to_ask_neither_block_nor_hide() {
+    let _together = together();
     within(60, || {
         for background in [Answer::Right, Answer::Fail, Answer::Panic] {
             let dir = Slow::default();
@@ -363,23 +405,55 @@ fn failures_to_ask_neither_block_nor_hide() {
     });
 }
 
+/// Time to close a database 200 times.
+fn closing(dir: &Slow) -> Duration {
+    let mut closing = Duration::ZERO;
+    for i in 0..200 {
+        // With the smallest cache, almost nothing else takes time.
+        let db = open_with_cache(dir, 256).unwrap();
+        // Until the thread waits for the next question.
+        thread::sleep(Duration::from_millis(5));
+        let start = Instant::now();
+        if i % 2 == 0 {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+        closing += start.elapsed();
+        assert!(dir.is_unused(), "round {i}");
+    }
+    println!("closing took {closing:?}");
+    closing
+}
+
+/// Time to wake up and end as many threads as [`closing`] does, without a database.
+fn ending_threads() -> Duration {
+    let mut ending = Duration::ZERO;
+    for _ in 0..200 {
+        let threads = [(); 4].map(|()| thread::spawn(thread::park));
+        thread::sleep(Duration::from_millis(5));
+        let start = Instant::now();
+        for thread in threads {
+            thread.thread().unpark();
+            thread.join().unwrap();
+        }
+        ending += start.elapsed();
+    }
+    println!("ending threads took {ending:?}");
+    ending
+}
+
 #[test]
 fn no_thread_outlives_the_database() {
-    within(60, || {
+    let _alone = alone();
+    within(240, || {
         let dir = Slow::default();
-        // Closing must not wait for the next question.
-        let start = Instant::now();
-        for i in 0..200 {
-            let db = open(&dir).unwrap();
-            if i % 2 == 0 {
-                db.close().unwrap();
-            } else {
-                drop(db);
-            }
-            assert!(dir.is_unused(), "round {i}");
-        }
-        let took = start.elapsed();
-        assert!(took < Duration::from_secs(8), "took {took:?}");
+        // Otherwise most of the 200 would take the 100 ms between two questions.
+        check(
+            "closing waited for the next question",
+            || closing(&dir) < Duration::from_secs(2),
+            || ending_threads() > Duration::from_millis(500),
+        );
 
         // During a question, and with a dead thread.
         for answer in [Answer::Right, Answer::Fail, Answer::Panic] {
@@ -429,6 +503,7 @@ fn no_thread_outlives_the_database() {
 /// an old answer.
 #[test]
 fn a_disk_that_filled_up_during_a_pause_is_noticed() {
+    let _together = together();
     let dir = Slow::default();
     let db = open(&dir).unwrap();
     let space = db.create_namespace(b"a").unwrap();
@@ -458,6 +533,7 @@ fn a_disk_that_filled_up_during_a_pause_is_noticed() {
 /// while it asks must not get it refused.
 #[test]
 fn small_writes_do_not_get_a_growth_refused() {
+    let _together = together();
     within(60, || {
         let mut all = Vec::new();
         for (delay, extra) in [(3, 4), (3, 16), (30, 16)] {
@@ -468,6 +544,8 @@ fn small_writes_do_not_get_a_growth_refused() {
                 space.put(&[t], b"x").unwrap();
             }
             dir.plan.delay.store(delay, Relaxed);
+            // Otherwise a fast computer fills 4 MiB with the log, and refusing is right.
+            dir.plan.sync.store(u64::from(extra == 4), Relaxed);
             // `extra` MiB more than the reserve.
             dir.leave(RESERVE + extra * MIB);
             let stop = AtomicBool::new(false);
@@ -539,6 +617,7 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize) {
 /// Each refused write asks for itself, one at a time, but no longer than that.
 #[test]
 fn the_line_to_ask_is_as_long_as_the_threads() {
+    let _together = together();
     within(60, || {
         const HALF: u64 = RESERVE / 2;
         for (what, free, len) in [
@@ -567,6 +646,7 @@ fn the_line_to_ask_is_as_long_as_the_threads() {
 /// way, and never uses the half of the reserve that is not for it.
 #[test]
 fn segment_changes_are_counted() {
+    let _together = together();
     within(60, || {
         for seed in 0..6u64 {
             let dir = Slow::default();
@@ -614,6 +694,7 @@ fn segment_changes_are_counted() {
 /// file, also when a growth stops halfway.
 #[test]
 fn an_answer_older_than_a_growth_does_not_bring_space_back() {
+    let _together = together();
     for short in [None, Some(200_000)] {
         let dir = Slow::default();
         let db = open(&dir).unwrap();
@@ -652,6 +733,7 @@ fn an_answer_older_than_a_growth_does_not_bring_space_back() {
 /// the checkpoint and the closing still work.
 #[test]
 fn accepted_writes_that_nobody_waits_for_always_fit() {
+    let _together = together();
     within(60, || {
         for (sync, delay, extra) in [(0, 0, 3), (5, 0, 9), (5, 20, 12), (30, 5, 12), (30, 50, 20)] {
             let context = format!("sync {sync}, delay {delay}, extra {extra}");
@@ -714,6 +796,7 @@ fn accepted_writes_that_nobody_waits_for_always_fit() {
 /// answers must not bring their space back.
 #[test]
 fn writes_that_wait_for_the_disk_keep_their_space() {
+    let _together = together();
     within(60, || {
         let dir = Slow::default();
         let db = open(&dir).unwrap();
