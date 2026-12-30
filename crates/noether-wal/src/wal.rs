@@ -39,10 +39,14 @@ pub struct Wal<D: Dir> {
 /// Told once whether a record became durable.
 type Waiter = Box<dyn FnOnce(Result<()>) + Send>;
 
+/// Told once if the log fails.
+type Watcher = Box<dyn FnOnce(io::ErrorKind) + Send>;
+
 struct Shared<D> {
     dir: D,
     database: [u8; 16],
     queue: Mutex<Queue>,
+    failure: Mutex<Failure>,
     /// The writer waits here for records.
     work: Condvar,
     /// Callers wait here for durability or for room in the queue.
@@ -56,6 +60,13 @@ struct Shared<D> {
     /// Held while segments are removed, so that `segments` is not locked during I/O.
     /// True while a removal was not made durable yet.
     removal: Mutex<bool>,
+}
+
+/// Known to the watcher before the queue, so before anyone who uses the log.
+#[derive(Default)]
+struct Failure {
+    kind: Option<io::ErrorKind>,
+    watcher: Option<Watcher>,
 }
 
 struct Queue {
@@ -138,6 +149,7 @@ impl<D: Dir> Wal<D> {
                 closing: false,
                 failed: None,
             }),
+            failure: Mutex::default(),
             work: Condvar::new(),
             progress: Condvar::new(),
             durable_end: AtomicU64::new(recovered.next_lsn),
@@ -289,6 +301,25 @@ impl<D: Dir> Wal<D> {
             }
         };
         done(result);
+    }
+
+    /// Calls `watcher` if the log fails, even if nobody waits for a record. Only the last
+    /// one given is called, and at most once.
+    ///
+    /// It runs before anyone can get the error from the log, on the thread that writes
+    /// it, or here if the log already failed. It must not use the log.
+    pub fn on_failure(&self, watcher: impl FnOnce(io::ErrorKind) + Send + 'static) {
+        let kind = {
+            let mut failure = lock(&self.shared.failure);
+            match failure.kind {
+                Some(kind) => kind,
+                None => {
+                    failure.watcher = Some(Box::new(watcher));
+                    return;
+                }
+            }
+        };
+        watcher(kind);
     }
 
     /// Whether the record at `lsn` is durable. Never waits.
@@ -537,10 +568,18 @@ impl<D: Dir> Writer<D> {
 
 impl<D> Shared<D> {
     fn fail(&self, kind: io::ErrorKind) {
-        let (kind, waiters) = {
+        let (kind, watcher) = {
+            let mut failure = lock(&self.failure);
+            (*failure.kind.get_or_insert(kind), failure.watcher.take())
+        };
+        if let Some(watcher) = watcher {
+            // A panic there must not keep anyone waiting.
+            let _ = catch_unwind(AssertUnwindSafe(|| watcher(kind)));
+        }
+        let waiters = {
             let mut queue = lock(&self.queue);
-            let kind = *queue.failed.get_or_insert(kind);
-            (kind, std::mem::take(&mut queue.waiters))
+            queue.failed = Some(kind);
+            std::mem::take(&mut queue.waiters)
         };
         self.progress.notify_all();
         for (_, waiter) in waiters {

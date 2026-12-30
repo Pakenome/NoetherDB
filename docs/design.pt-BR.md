@@ -126,7 +126,7 @@ Não há lock global da árvore. Restam três pontos compartilhados: a tabela do
 
 - **Decisão:** o cliente recebe "ok" somente depois que o registro está durável. As escritas que chegam durante um `fsync` entram juntas no próximo lote. Há um só lote em gravação por vez, sem espera artificial para enchê-lo.
 - **Motivo:** divide o custo do `fsync` entre clientes sem somar atraso quando a carga é baixa.
-- **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações e exige reinício. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
+- **Falha de escrita ou de `fsync` no WAL:** o banco para de aceitar operações, leituras incluídas, e exige reinício. Ele para na hora, mesmo que ninguém esperasse por aquela escrita. Uma leitura já em andamento ainda pode responder. Repetir o `fsync` não é seguro, porque o sistema operacional pode já ter descartado os dados.
 - **Escrita sem resposta:** se a conexão cair ou o banco parar antes do "ok", o resultado é **desconhecido**. A escrita pode aparecer ou não depois do reinício. O mesmo vale para um cliente que desiste de esperar.
   - **Ela ainda pode ser feita mais tarde,** a não ser que o banco tenha parado, e desfazer uma mudança mais nova da mesma chave, mesmo confirmada, sem nenhum aviso. Basta o servidor estar ocupado, sem nada errado na rede. Não há um limite conhecido para essa demora.
   - **Não há ordem entre conexões.** Fechar uma não cancela o que o servidor já aceitou dela, e uma escrita feita em outra pode passar na frente. Ler a chave antes não resolve, porque a escrita atrasada ainda pode ser feita depois da leitura.

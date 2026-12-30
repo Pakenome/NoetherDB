@@ -214,6 +214,25 @@ fn a_blocking_write_that_fails_releases_the_others() {
     assert!(released, "a write was still held back");
 }
 
+/// Nobody hears of the failure, and that is enough for the others.
+#[test]
+fn a_write_that_fails_with_nobody_waiting_releases_the_others() {
+    let Braked {
+        data,
+        log,
+        db,
+        held,
+    } = braked();
+    log.fail_sync_after(0);
+    drop(space(&db).start_put(b"k", b"1").unwrap());
+    let released = held
+        .iter()
+        .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
+    // Before the assertion, as the database only ends once the disk works again.
+    data.release_syncs();
+    assert!(released, "a write was still held back");
+}
+
 #[test]
 fn closing_or_dropping_releases_the_writes_at_once() {
     for closes in [false, true] {
