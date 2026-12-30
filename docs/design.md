@@ -39,7 +39,7 @@ noether-bench ────> (generates load)
 
 This is the goal. Today there is no TLS, and `noether-bench` uses the storage directly, without the server.
 
-Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree. `cargo deny` refuses a new dependency between crates that `deny.toml` does not list.
+Dependencies point in one direction only. The storage knows nothing about the network or users, and the WAL knows nothing about the tree. `deny.toml` lists which crates may depend directly on the log, the storage, the server, the protocol, and `tokio`, and `cargo deny` refuses any other.
 
 ## Decisions
 
