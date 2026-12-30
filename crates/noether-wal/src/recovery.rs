@@ -129,7 +129,11 @@ fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {
                 Parsed::Valid(batch) => batch,
                 Parsed::Foreign => return Err(Error::WrongDatabase),
                 Parsed::OtherVersion => return Err(Error::UnsupportedVersion),
-                _ => {
+                // An interrupted write would not have the right checksum.
+                Parsed::LsnTooLarge => {
+                    return Err(corrupt(number, offset, "position is too large"));
+                }
+                Parsed::Invalid => {
                     scan.segments.push(segment);
                     scan.broken = Some((index, offset));
                     return Ok(scan);
@@ -140,8 +144,12 @@ fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {
             if header.segment != number || (header.sequence, header.first_lsn) != expected {
                 return Err(corrupt(number, offset, "batch out of order"));
             }
+            // Never written, because no batch could come after it.
+            let Some(next_sequence) = header.sequence.checked_add(1) else {
+                return Err(corrupt(number, offset, "sequence number is too large"));
+            };
             segment.first_lsn.get_or_insert(header.first_lsn);
-            scan.next = Some((header.sequence + 1, batch.next_lsn()));
+            scan.next = Some((next_sequence, batch.next_lsn()));
             scan.last_batch = Some((number, offset));
             offset += batch.disk_len();
         }

@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Directory that holds the log segments. Tests replace it to simulate failures.
+/// Directory that holds the log segments, or the other files of the storage. Tests replace it to simulate failures.
 pub trait Dir: Send + Sync + 'static {
     /// File type returned by this directory.
     type File: LogFile;

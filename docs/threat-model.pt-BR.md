@@ -2,7 +2,7 @@
 
 [English](threat-model.md) · **Português**
 
-Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo, dos limites de conexão, do login e das permissões de leitura e escrita estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Com `--no-login`, não há permissões: qualquer programa do computador pode ler e gravar todos os dados. As decisões citadas (D1 a D16) estão em [design.md](design.pt-BR.md).
+Status: **proposta em revisão**. As defesas abaixo são requisitos da fase 1. Só as do WAL, do storage, do protocolo, dos limites de conexão, do login e das permissões de leitura e escrita estão implementadas, exceto as partes que ainda faltam no [storage](design.pt-BR.md#partes-do-storage-que-ainda-faltam) e no [servidor](design.pt-BR.md#partes-do-servidor-que-ainda-faltam). Com `--no-login`, não há permissões: qualquer programa do computador pode ler e gravar todos os dados. As decisões citadas (D1 a D16) estão no [design](design.pt-BR.md).
 
 ## O que protegemos
 
@@ -44,15 +44,15 @@ Nomes de chaves são tratados como dado sensível, tanto quanto os valores.
 | Esgotamento de memória ou CPU | Filas, conexões e verificações Argon2 limitadas (D10, D11, D13) | Negação de serviço volumétrica |
 | Logins falsos para barrar os legítimos | Teto de verificações por IP e fila própria de login (D13) | Em localhost todos têm o mesmo IP, então um usuário local pode atrasar logins. Errando de propósito com o nome de outra pessoa, pode barrar o login dela enquanto o ataque durar. A repensar antes de aceitar conexões de fora |
 | Um usuário ocupa toda a fila | Parte máxima da fila por usuário (D10) | Várias contas combinadas |
-| Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
+| Disco cheio | Cota por namespace, teto do WAL e reserva de espaço (D2, D9) | Namespace sem cota; outros programas que esgotam a reserva, o que para o banco |
 | Servidor falso em localhost | TLS local opcional; o cliente não envia senha sem TLS por padrão (D12) | Quem aceita usar sem TLS continua exposto, e hoje não há outro jeito: um programa que ocupa a porta com o servidor parado recebe as senhas, e uma porta encaminhada, como em um túnel SSH, pode levá-las para fora do computador |
 | Resposta maliciosa a um cliente | Limites antes de alocar, e toda resposta comparada com a requisição dela (D11) | Valores falsos, e confirmações de escritas que não foram feitas |
 | Outro usuário lê a pasta de dados | Acesso só do dono, verificado ao iniciar (D12) | No Windows não há verificação na fase 1 |
-| Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina. Hoje só comandos locais fazem mudanças, então ele não diz qual pessoa fez |
+| Administrador abusa do cargo | Mudanças de permissão registradas (D13) | O registro não resiste a quem controla a máquina. Hoje toda mudança é do operador local, então ele não diz qual pessoa fez |
 | Descoberta de chaves ou namespaces por quem não pode ler | `delete` não informa se a chave existia; mesmo erro para namespace inexistente ou negado (D11) | Diferenças de tempo |
 | Conexões lentas ou ociosas | Prazos de login, leitura, escrita e ociosidade (D11) | IPs compartilhados podem atingir o limite juntos |
 | Scan abusivo | `limit` obrigatório, com teto (D11) | Muitos scans válidos ainda consomem I/O |
-| Vazamento por logs | Tipos sensíveis sem `Debug`; só metadados (D14) | Tamanhos e horários revelam padrões de uso |
+| Vazamento por logs | Tipos sensíveis sem `Debug` que os mostre; só metadados (D14) | Tamanhos e horários revelam padrões de uso |
 | Segredo residual na memória | `zeroize` (D14) | Swap, dumps e cópias do sistema operacional |
 | Corrupção acidental em disco | CRC32 em páginas e WAL; recusa em iniciar (D1, D8) | Casos não detectados pelo CRC32; corrupção no último lote do WAL perde esse lote, ou os últimos se todos os cabeçalhos deles estiverem danificados, com aviso; o fim do WAL apagado pode não ser percebido (D8) |
 | Dependência vulnerável | `Cargo.lock`, `cargo audit`, `cargo deny` | Falha ainda não divulgada |
@@ -70,12 +70,12 @@ CRC32 detecta **acidentes**, não ataques. Quem consegue escrever no arquivo tam
 
 ## Regras verificáveis
 
-Cada regra precisa de um teste que falhe se ela deixar de valer:
+Cada regra precisa de um teste que falhe se ela deixar de valer. As regras 2 e 3 são de partes que ainda não existem: hoje só o operador do computador dá e retira acesso, e não há flag para escutar fora de localhost.
 
 1. Usuário sem permissão recebe erro em todas as operações, e nenhum dado é lido ou alterado.
 2. Conceder, retirar ou criar qualquer acesso exige o papel de administração correspondente e gera um registro.
 3. O servidor não inicia fora de localhost sem a flag explícita e sem TLS.
-4. O servidor não inicia sem credencial criada nem, no Linux e no macOS, com a pasta de dados aberta a outros usuários.
+4. O servidor não inicia sem credencial criada, exceto com `--no-login`, nem, no Linux e no macOS, com a pasta de dados aberta a outros usuários.
 5. Frame acima do limite é recusado antes da alocação; chave ou valor acima do limite, antes da cópia.
 6. Chave vazia e scan sem `limit` são recusados.
 7. Disco cheio ou fila cheia devolvem erro, sem perder dado confirmado.

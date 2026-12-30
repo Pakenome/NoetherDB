@@ -13,7 +13,7 @@
 <p align="center"><a href="README.md">English</a> · <b>Português</b></p>
 
 > **Status: em desenvolvimento, não usar em produção.**
-> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Cada usuário tem permissões por namespace. Ainda não há TLS. O formato em disco ainda pode mudar.
+> O storage funciona como biblioteca Rust, e há um primeiro servidor com login, que só aceita conexões do próprio computador. Cada usuário tem permissões por namespace. Ainda não há TLS. O formato em disco está congelado: uma versão futura pode exigir a conversão dos bancos gravados nele. Essa versão vai incluir a ferramenta, que ainda não existe, e ela tem de manter todo o conteúdo deles ([regras e limites](docs/design.pt-BR.md#d17-formato-em-disco-congelado)).
 
 ## O que já funciona
 
@@ -68,12 +68,12 @@ Crie um usuário, com a senha pedida na hora, e um namespace. Permita que o usu�
 
 ```sh
 cargo run --release -p noether-server -- create-user --dir my-data --user ana
-cargo run --release -p noether-server -- create-namespace --dir my-data --namespace users
-cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace users --read --write
+cargo run --release -p noether-server -- create-namespace --dir my-data --namespace app
+cargo run --release -p noether-server -- grant --dir my-data --user ana --namespace app --read --write
 cargo run --release -p noether-server -- --dir my-data
 ```
 
-Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces` e `list-changes`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Para programas em Rust, há uma primeira biblioteca cliente, [noether-client](crates/noether-client/src/lib.rs). Para outras linguagens, as mensagens estão em [noether-protocol](crates/noether-protocol/src/lib.rs). O [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
+Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode fazer nada até você permitir, e isso inclui o primeiro e os criados por versões anteriores. Os outros comandos são `revoke`, `set-password`, `remove-user`, `remove-namespace`, `set-quota`, `list-users`, `list-namespaces`, `list-changes` e `verify`: `--help` explica cada um, e todos exigem o servidor parado. **Versões de antes das permissões as ignoram**, então não abra este banco com uma delas: qualquer usuário poderia usar todos os dados. Para ler a senha de um arquivo, use `--password-file`. No Linux e no macOS, só você pode ter permissão para lê-lo (`chmod 600`); no Windows, isso não é verificado. Com `--no-login`, o servidor não precisa de usuário, e qualquer programa do computador pode usar todos os dados. Para programas em Rust, há uma primeira biblioteca cliente, [noether-client](crates/noether-client/src/lib.rs). Para outras linguagens, as mensagens estão em [noether-protocol](crates/noether-protocol/src/lib.rs). O [design](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) lista o que falta.
 
 ## Próximos passos
 
@@ -85,6 +85,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 
 - [Design](docs/design.pt-BR.md): decisões de arquitetura e seus motivos
 - [Modelo de ameaças](docs/threat-model.pt-BR.md): o que protegemos e o que fica fora do escopo
+- [Copiar e restaurar](docs/backup.pt-BR.md): como copiar um banco com o servidor parado, conferir a cópia e restaurá-la
 - [Segurança](SECURITY.pt-BR.md): como reportar uma vulnerabilidade
 - [Como contribuir](CONTRIBUTING.pt-BR.md)
 
@@ -94,7 +95,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 | --- | --- | --- |
 | `noether-storage` | B+ tree paginada em arquivo, com cache de páginas | Implementado |
 | `noether-wal` | Write-ahead log com CRC32 e fsync em lote | Implementado |
-| `noether-server` | Protocolo TCP binário e TLS via rustls | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
+| `noether-server` | Protocolo TCP binário, com login e permissões por namespace | Funciona só no próprio computador, com [partes faltando](docs/design.pt-BR.md#partes-do-servidor-que-ainda-faltam) |
 | `noether-protocol` | Mensagens entre cliente e servidor | Pronto |
 | `noether-client` | Biblioteca cliente para Rust, com Tokio | Só se conecta ao próprio computador, sem TLS. Se a porta for encaminhada, como por um túnel SSH, senhas e dados podem sair dele |
 | `noether-bench` | Gerador de carga em taxa constante | Mede o storage; pela rede, planejado |
@@ -102,3 +103,7 @@ Ele escuta em `127.0.0.1:18820` até você apertar Ctrl+C. Um usuário não pode
 ## Licença
 
 Licenciado sob a [GNU Affero General Public License, somente a versão 3](LICENSE) (`AGPL-3.0-only`).
+
+Em palavras simples: você pode usar, mudar e vender o NoetherDB. Se distribuir, com ou sem mudanças, tem de oferecer o código dele com esta mesma licença. Se mudar e deixar outras pessoas usarem a sua versão pela rede, tem de oferecer a elas o código dessa versão, também com esta licença. Isso também pode valer para um programa que inclui a biblioteca, então consulte a licença antes de distribuir um ou de oferecê-lo pela rede.
+
+Isto é só um resumo, não conselho jurídico. O que vale é o texto do arquivo [LICENSE](LICENSE).
