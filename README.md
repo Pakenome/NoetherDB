@@ -19,7 +19,7 @@
 
 - `get`, `put`, `delete` and range scans in key order, with separate namespaces.
 - A write is confirmed only after it is durable, and reads return only durable data.
-- After a crash, the database recovers from the log. If it finds that confirmed data was damaged, it refuses to open instead of hiding the loss.
+- After a crash, the database recovers from the log. If the log shows that confirmed data was lost, it refuses to open. Not every loss shows: damage at the very end of the log can look like an interrupted write, and then the database opens without the last confirmed writes and warns that the end was cut. The [design](docs/design.md#d8-recovery-that-does-not-hide-corruption) explains the limits.
 - With little free space on the disk, writes are refused and reads continue. The [design](docs/design.md#d9-continuous-checkpoint-and-disk-space) explains the limits.
 - No `unsafe` in the project's own code.
 
