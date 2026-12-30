@@ -216,6 +216,61 @@ fn a_failure_is_told_before_anyone_else_can_see_it() {
     assert!(matches!(only_answer(&waiting), Err(Error::Failed(_))));
 }
 
+type Use = fn(&Wal<Disk>);
+
+/// Whoever hears of the failure can need a lock that another thread has while it uses the
+/// log. If a lock of the log were held meanwhile, both could wait forever.
+#[test]
+fn no_lock_of_the_log_is_held_while_a_failure_is_told() {
+    for is_late in [false, true] {
+        let disk = Disk::default();
+        let wal = open(&disk);
+        let (tell, told) = channel();
+        let (go, gate) = channel::<()>();
+        let watcher = move |_| {
+            tell.send(()).unwrap();
+            // Longer than the test waits for the answers.
+            let _ = gate.recv_timeout(2 * PATIENCE);
+        };
+        disk.fail_write_after(0);
+        thread::scope(|scope| {
+            if is_late {
+                let (_, failed) = add(&wal);
+                only_answer(&failed).unwrap_err();
+                scope.spawn(|| wal.on_failure(watcher));
+            } else {
+                wal.on_failure(watcher);
+                wal.append(b"record").unwrap();
+            }
+            told.recv_timeout(PATIENCE).unwrap();
+            // One for each lock that others can take.
+            let uses: [(&str, Use); 4] = [
+                ("queue", |wal| _ = wal.next_lsn()),
+                ("segments", |wal| _ = wal.disk_size()),
+                ("removal", |wal| _ = wal.remove_before(Lsn::FIRST)),
+                ("failure", |wal| wal.on_failure(|_| {})),
+            ];
+            let wal = &wal;
+            let answers = uses.map(|(name, using)| {
+                let (done, answer) = channel();
+                scope.spawn(move || {
+                    using(wal);
+                    let _ = done.send(());
+                });
+                (name, answer)
+            });
+            let blocked: Vec<_> = answers
+                .iter()
+                .filter(|(_, answer)| answer.recv_timeout(PATIENCE / 4).is_err())
+                .map(|(name, _)| name)
+                .collect();
+            // Before the assertion, which waits for the threads.
+            let _ = go.send(());
+            assert!(blocked.is_empty(), "late: {is_late}, held: {blocked:?}");
+        });
+    }
+}
+
 #[test]
 fn a_panic_while_telling_a_failure_keeps_nobody_waiting() {
     for disk_panics in [false, true] {

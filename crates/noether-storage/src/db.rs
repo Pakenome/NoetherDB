@@ -2404,6 +2404,27 @@ mod tests {
         wait_until_stopped(&db, &log);
     }
 
+    /// Whoever has the signal can be waiting for a lock of the log, so the log must not
+    /// need the signal to stop the database.
+    #[test]
+    fn a_failure_of_the_log_does_not_wait_for_the_signal() {
+        let (db, _, log) = open_with_a_key();
+        let a = db.namespace(b"a").unwrap().unwrap();
+        log.hold_syncs();
+        drop(a.start_put(b"l", b"v").unwrap());
+        log.wait_for_held_sync();
+        let signal = lock(&db.core.signal);
+        log.fail_sync_after(0);
+        log.release_syncs();
+        let start = std::time::Instant::now();
+        while !is_stopped(&db) && start.elapsed().as_secs() < 20 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let is_stopped = is_stopped(&db);
+        drop(signal);
+        assert!(is_stopped, "it waits for the signal");
+    }
+
     /// Whoever asked for the checkpoint hears of the failure, and the others do too.
     #[test]
     fn a_failure_during_a_checkpoint_asked_for_stops_the_database() {
