@@ -126,7 +126,7 @@ There is no global tree lock. Three shared points remain: the cache table, which
 
 - **Decision:** the client receives "ok" only after the record is durable. Writes that arrive during an `fsync` join the next batch together. Only one batch is written at a time, with no artificial wait to fill it.
 - **Reason:** it shares the cost of `fsync` between clients without adding delay under low load.
-- **WAL write or `fsync` failure:** the database stops accepting operations and requires a restart. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
+- **WAL write or `fsync` failure:** the database stops accepting operations, reads included, and requires a restart. It stops at once, even if nobody was waiting for that write. A read already in progress can still answer. Retrying `fsync` is not safe, because the operating system may have already discarded the data.
 - **Unanswered write:** if the connection drops or the database stops before the "ok", the outcome is **unknown**. The write may or may not appear after a restart. The same goes for a client that gives up waiting.
   - **It can still be made later,** unless the database stopped, and undo a newer change of the same key, even a confirmed one, without any warning. A busy server is enough for that, with nothing wrong in the network. There is no known limit for how long it takes.
   - **There is no order between connections.** Closing one does not cancel what the server already accepted from it, and a write made on another can come before. Reading the key first does not help, because the late write can still be made after the read.
