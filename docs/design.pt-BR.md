@@ -39,7 +39,7 @@ noether-bench ─────> (gera carga)
 
 Esse é o objetivo. Hoje não há TLS, e o `noether-bench` usa o storage direto, sem o servidor.
 
-As dependências seguem um só sentido. O storage não conhece rede nem usuários, e o WAL não conhece a árvore. O `deny.toml` lista quais crates podem depender diretamente do log, do storage, do servidor, do protocolo e do `tokio`, e o `cargo deny` recusa qualquer outra.
+As dependências seguem um só sentido. O storage não conhece rede nem usuários, e o WAL não conhece a árvore. O `deny.toml` lista quais crates podem depender diretamente do log, do storage, do servidor, do cliente, do protocolo e do `tokio`, e o `cargo deny` recusa qualquer outra. Assim, o storage não pode depender diretamente do `tokio`, do servidor, do cliente ou do protocolo. Isso não fecha todos os caminhos para a rede: `std::net` e outras crates continuam possíveis.
 
 ## Decisões
 

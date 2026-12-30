@@ -35,8 +35,9 @@ deny = [
     { crate = "noether-wal", wrappers = ["noether-storage", "noether-server"] },
     { crate = "noether-storage", wrappers = ["noether-server", "noether-client", "noether-bench"] },
     { crate = "noether-server", wrappers = ["noether-client"] },
+    { crate = "noether-client", wrappers = ["noether-server"] },
     { crate = "noether-protocol", wrappers = ["noether-server", "noether-client"] },
-    # The storage and the log know nothing about the network.
+    # Not the storage nor the log.
     { crate = "tokio", wrappers = ["noether-server", "noether-client"] },
 ]
 
