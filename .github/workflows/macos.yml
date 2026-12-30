@@ -1,0 +1,64 @@
+name: macOS
+
+# Apart from the CI, because GitHub does not always find a computer with macOS, and that
+# must not stop a merge.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time. A new one takes the place of the one that waits, if any, but does not
+# stop the one in progress.
+concurrency:
+  group: macos
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The same steps as `test` in ci.yml.
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      - id: start
+        run: echo "started=yes" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # The deterministic simulation. Its feature is off in every other build.
+      - run: cargo clippy -p noether-storage -p noether-wal --all-targets --features noether-storage/simulation --locked -- -D warnings
+      - run: cargo test -p noether-wal --test inline --features simulation --locked
+      - run: cargo test --release -p noether-storage --test simulation --features simulation --locked
+
+  # Fails only if `test` never started. If this one passes and `test` fails, a check failed.
+  computer:
+    name: found a computer with macOS
+    if: always()
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require that the tests started
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          STARTED: ${{ needs.test.outputs.started }}
+        run: |
+          echo "$NEEDS"
+          if [ "$STARTED" != yes ]; then
+            echo "::error::GitHub found no computer with macOS, so nothing was tested"
+            exit 1
+          fi
