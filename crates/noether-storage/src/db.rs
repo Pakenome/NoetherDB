@@ -372,6 +372,8 @@ impl<D: Dir> Db<D> {
             .min(options.reserve / 16)
             .min(log_options.segment_size);
 
+        // Before a new database creates its files.
+        noether_wal::check_names(&log).map_err(from_log)?;
         let (file, control_file, mut state, wal) = match find(&data)? {
             Some((control_file, state)) => {
                 if !has_segments(&log)? {

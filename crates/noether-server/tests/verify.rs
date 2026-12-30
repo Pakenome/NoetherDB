@@ -404,8 +404,7 @@ fn an_old_page_is_not_noticed_and_the_command_says_so() {
     assert!(lost > 0);
 }
 
-/// Windows gives such names to copies. The log ignores them, so the database could open
-/// without what is in them.
+/// Windows gives such names to copies. The database could open without what is in them.
 #[test]
 fn a_file_of_the_log_with_another_name_is_refused_without_changes() {
     let original = crashed();

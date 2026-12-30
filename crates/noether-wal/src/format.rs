@@ -292,6 +292,12 @@ pub(crate) fn segment_name(number: u64) -> String {
     format!("{number:016x}{SUFFIX}")
 }
 
+/// Whether the name ends like the one of a segment, also in uppercase, as some systems
+/// take both for the same.
+pub(crate) fn looks_like_segment(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(SUFFIX)
+}
+
 pub(crate) fn segment_number(name: &str) -> Option<u64> {
     let number = u64::from_str_radix(name.strip_suffix(SUFFIX)?, 16).ok()?;
     (number > 0 && segment_name(number) == name).then_some(number)

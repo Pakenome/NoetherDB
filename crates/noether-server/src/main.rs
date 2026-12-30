@@ -611,8 +611,8 @@ fn has_other_names(_: &fs::Metadata) -> bool {
 
 /// Whether there is anything in the log. It only looks.
 ///
-/// The storage ignores a file of the log with another name, such as the ones that Windows
-/// gives to copies. The database could then open without what is in it, so it is refused.
+/// The storage also refuses a file of the log with another name, such as the ones that
+/// Windows gives to copies, but only here is it before anything is opened.
 fn has_log(dir: &Path) -> Result<bool, Failure> {
     let failed = |e: io::Error| format!("could not look at the log: {}", e.kind());
     let mut found = false;
