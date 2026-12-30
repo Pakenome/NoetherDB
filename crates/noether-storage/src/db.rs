@@ -175,10 +175,18 @@ struct Core<D: Dir> {
 struct Signal {
     requested: bool,
     closing: bool,
-    /// Checkpoints made in the background so far.
+    /// Checkpoints made so far.
     finished: u64,
     /// Roots of the removed trees whose pages were not freed yet.
     removed: Vec<PageId>,
+}
+
+/// What can give room back to a write, or tell that nothing will.
+struct Progress {
+    has_old_segments: bool,
+    oldest_segment: u64,
+    finished: u64,
+    closing: bool,
 }
 
 /// What everyone who uses a namespace shares.
@@ -1109,37 +1117,54 @@ impl<D: Dir> Core<D> {
         let mut last_checkpoint = None;
         loop {
             self.pager.check_health()?;
-            let left = space.left(floor, wal)?;
-            let has_room = left >= floor;
+            let (left, before) = match space.known(floor) {
+                Some(left) => (left, None),
+                None => {
+                    // Before the question. A refusal is only right if the answer came
+                    // after everything that could give room back.
+                    let before = self.progress(&lock(&self.signal));
+                    (space.left(floor, wal)?, Some(before))
+                }
+            };
+            let refused = before.filter(|_| left < floor);
             // Early enough that writes rarely have to wait, but not all the time.
             let early = left < self.reserve && wal.disk_size() >= self.reserve / 8;
-            if has_room && !early {
+            if refused.is_none() && !early {
                 return Ok(expected);
             }
-            if !wal.has_old_segments() {
-                return if has_room {
-                    Ok(expected)
-                } else {
-                    Err(Error::DiskFull)
-                };
-            }
             let mut signal = lock(&self.signal);
-            if !signal.requested {
+            let now = self.progress(&signal);
+            if now.has_old_segments && !signal.requested {
                 signal.requested = true;
                 self.changed.notify_all();
             }
-            if has_room {
+            let Some(before) = refused else {
                 return Ok(expected);
-            }
-            // No other checkpoint will come.
-            if signal.closing {
+            };
+            // The one in progress may have started too early to help. More than two are not
+            // worth the wait, even if another one gave room back during the question.
+            if before.finished >= *last_checkpoint.get_or_insert(before.finished + 2) {
                 return Err(Error::DiskFull);
             }
-            // The one in progress may have started too early to help.
-            if signal.finished >= *last_checkpoint.get_or_insert(signal.finished + 2) {
+            if before.oldest_segment != now.oldest_segment || before.closing != now.closing {
+                // Asks again. This ends, since after the second checkpoint it decides.
+                continue;
+            }
+            // Nothing to remove, or no other checkpoint will come.
+            if !now.has_old_segments || now.closing {
                 return Err(Error::DiskFull);
             }
             drop(self.wait_for_checkpoint(signal));
+        }
+    }
+
+    fn progress(&self, signal: &Signal) -> Progress {
+        let (has_old_segments, oldest_segment) = self.pager.wal.old_segments();
+        Progress {
+            has_old_segments,
+            oldest_segment,
+            finished: signal.finished,
+            closing: signal.closing,
         }
     }
 
@@ -1204,15 +1229,17 @@ impl<D: Dir> Core<D> {
             });
             return false;
         }
-        lock(&self.signal).finished += 1;
-        self.changed.notify_all();
         true
     }
 
     fn checkpoint(&self, closing: bool) -> Result<()> {
         let result = self.make_checkpoint(closing);
         match result {
-            Ok(()) => self.brake.check(self.pager.wal.disk_size()),
+            Ok(()) => {
+                self.brake.check(self.pager.wal.disk_size());
+                lock(&self.signal).finished += 1;
+                self.changed.notify_all();
+            }
             // Holding writes back would not help anymore.
             Err(_) => self.brake.release(),
         }
@@ -1434,6 +1461,10 @@ fn recover<D: Dir>(pager: &Pager<D>, redo: Lsn) -> Result<()> {
         None => result.map_err(from_log),
     }
 }
+
+#[cfg(test)]
+#[path = "room_tests.rs"]
+mod room_tests;
 
 #[cfg(test)]
 mod tests {

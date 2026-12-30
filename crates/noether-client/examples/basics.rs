@@ -1,16 +1,19 @@
 //! Logs in, writes, reads, lists in pages and removes, with a server on this computer.
 //!
-//! The user needs to read and write in the namespace. It only uses keys that start with
-//! `example/`, and removes them at the end. With the server running, and `ana` and `app`
-//! already created:
+//! **It overwrites the keys `example/1` to `example/5` and removes them at the end, even if
+//! they already existed.** It changes no other key.
+//!
+//! The user needs to read and write in the namespace. With the server running, and `ana`
+//! and `app` already created:
 //!
 //! ```text
 //! cargo run -p noether-client --example basics -- 127.0.0.1:18820 ana app
 //! ```
 //!
-//! It asks for the password in the terminal. To read it from a file, which only you should
-//! be able to read (`chmod 600`), put the path of the file at the end. The password itself is never an
-//! argument, because other programs can see those.
+//! It asks for the password in the terminal. To read it from a file, put the path of the
+//! file at the end. On Linux and macOS, only you can have permission to read or change the
+//! file (`chmod 600`). **On Windows, this is not checked**, so make sure of it yourself. The
+//! password itself is never an argument, because other programs can see those.
 
 use std::env;
 use std::fs::File;
@@ -185,7 +188,7 @@ async fn change_once(
     }
 }
 
-/// The password is the only line of the file, which nobody else can have permission to read.
+/// The password is the only line of the file, which nobody else can have permission to use.
 /// The errors never show what is in it, nor the path, in case it is a password by mistake.
 fn password_from_file(path: &str) -> Result<Zeroizing<String>, Failure> {
     let failed = |e: io::Error| format!("could not read the password file: {}", e.kind());
@@ -218,10 +221,10 @@ fn check_private(file: &File) -> Result<(), Failure> {
     let metadata = file.metadata();
     let metadata =
         metadata.map_err(|e| format!("could not check the password file: {}", e.kind()))?;
-    if metadata.permissions().mode() & 0o044 == 0 {
+    if metadata.permissions().mode() & 0o077 == 0 {
         return Ok(());
     }
-    Err("other users can read the password file; run chmod 600 on it".into())
+    Err("other users can use the password file; run chmod 600 on it".into())
 }
 
 /// There is no such check on Windows.

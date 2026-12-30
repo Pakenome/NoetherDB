@@ -182,6 +182,8 @@ Limites de espaço:
 - Remover um namespace funciona enquanto o `delete` funciona. Se o catálogo precisar de mais uma página para isso, o arquivo de dados pode crescer, até o mesmo quarto. Sem isso, um disco cheio poderia impedir a operação que mais libera espaço.
 - A liberação das páginas de um namespace removido segue os mesmos limites das escritas, espera o WAL a cada 32 passos e é desacelerada junto com elas. Assim, um namespace grande não enche o WAL de uma vez.
 - Antes de recusar por falta de espaço para o WAL, a escrita espera um checkpoint, se houver segmentos antigos para remover. O segmento em uso não pode ser removido, então ele é limitado a 1/16 da reserva.
+  - **A resposta que a recusa nunca é mais velha que a espera:** a escrita pergunta o espaço livre de novo depois do checkpoint. Se um deles terminar, ou o banco começar a fechar, enquanto o sistema responde, ela pergunta mais uma vez.
+  - **Limite:** ela espera no máximo dois checkpoints, porque o primeiro pode ter começado cedo demais para ajudar. Se um terceiro devolver espaço durante a última pergunta, a escrita ainda é recusada. Esperar também por ele poderia não ter fim.
 - Uma thread pergunta o espaço livre ao sistema, porque isso pode levar milissegundos. Uma escrita só pergunta quando a última resposta está velha demais ou a recusaria.
   - **Limite:** as escritas prestes a ser recusadas perguntam uma de cada vez, cada uma por si, e sem ordem garantida. Com muitas ao mesmo tempo, uma thread pode ser passada para trás por outras e demorar mais a receber a recusa.
 - Escritas em andamento contam como espaço já usado, porque o sistema pode ainda não saber delas. Cada uma conta como 128 KiB até o registro entrar no log, e pelo tamanho real daí até ele ficar durável. Então, com muitas ao mesmo tempo, as recusas podem começar um pouco antes.
@@ -294,7 +296,7 @@ A resposta de um scan também respeita o tamanho do frame e pode trazer menos it
 - Não há usuário ou senha padrão. O comando `create-user` cria a primeira credencial e lê a senha do terminal ou de um arquivo, nunca de argumento de linha de comando.
 - Sem credencial criada, o servidor não inicia e explica o que falta. A única exceção é `--no-login`, que precisa ser pedido e mostra um aviso.
 - **Pasta de dados:** no Linux e no macOS, é criada com acesso só para o dono, e o servidor não inicia se grupo ou outros tiverem acesso. No Windows, a fase 1 não verifica as permissões: o servidor e os comandos avisam isso ao abrir o banco. Não há pasta padrão: `--dir` é sempre necessário.
-- **Arquivo de senha:** no Linux e no macOS, o `create-user` e o `set-password` recusam um que grupo ou outros possam ler. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
+- **Arquivo de senha:** no Linux e no macOS, o `create-user` e o `set-password` recusam um em que grupo ou outros tenham qualquer permissão. No Windows não há essa checagem, então quem opera o banco precisa proteger o arquivo.
 - TLS vai usar rustls, sem OpenSSL. O provedor criptográfico proposto é `ring`.
 
 ### D13. Autenticação e autorização
