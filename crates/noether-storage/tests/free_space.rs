@@ -799,7 +799,7 @@ fn waits(
 }
 
 /// Each refused write asks for itself, one at a time and in order. So a write waits for one
-/// question of each other thread, and for as many in the background at most.
+/// question of each other thread, and for one more than that in the background at most.
 ///
 /// Counts questions, because how long each one takes depends on the computer.
 #[test]
