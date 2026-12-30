@@ -8,6 +8,11 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+noether-server.workspace = true
+noether-wal.workspace = true
+openssl = "0.10"
+openssl-sys = "0.9"
+native-tls = "0.2"
 hdrhistogram.workspace = true
 noether-storage.workspace = true
 
