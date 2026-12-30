@@ -375,7 +375,7 @@ The two administration roles do not exist yet, as [listed above](#server-parts-s
 
 ### D15. Restricted `unsafe`
 
-- Every crate forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. If a measurement ever justifies it, only `noether-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
+- The workspace forbids `unsafe` in `Cargo.toml`, which covers libraries, executables, and tests. Every crate inherits this, and a test fails if one does not. If a measurement ever justifies it, only `noether-storage` may use it, and each block needs a `SAFETY` comment with the justification and the invariant. Clippy enforces the comment.
 
 ### D16. Replaceable parts for testing
 

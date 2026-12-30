@@ -18,10 +18,5 @@ noether-storage.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
-# Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.
-[lints.rust]
-missing_docs = "warn"
-unsafe_code = "forbid"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true
