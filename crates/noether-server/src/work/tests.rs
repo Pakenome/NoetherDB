@@ -821,8 +821,7 @@ fn the_largest_answer_with_a_value_has_the_expected_size() {
 /// A client asks for large values and reads nothing, until its answers take all the
 /// memory. However its connection ends, everything comes back.
 ///
-/// It looks only at the memory: a connection left open after its answers were given up
-/// would not be noticed here.
+/// If a connection never ends, this can hang at the end instead of telling why.
 #[test]
 fn a_connection_that_ends_with_answers_ready_gives_back_their_memory() {
     #[derive(Clone, Copy, Debug)]
