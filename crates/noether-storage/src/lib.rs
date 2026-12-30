@@ -53,6 +53,10 @@ mod tree;
 pub use catalog::Quota;
 pub use db::{Db, Discarded, Names, Namespace, Options, Pending, Report};
 pub use error::{Cause, Error, Result};
+/// Tells the files of the log by their names. Only for the server program, which looks at
+/// them before it opens a [`Db`]: **this is not a stable interface** either.
+#[doc(hidden)]
+pub use noether_wal::is_segment;
 /// Where the files of a [`Db`] are. Only for the tests, which replace it to simulate
 /// failures: **this is not a stable interface**, and can change in any version.
 #[doc(hidden)]

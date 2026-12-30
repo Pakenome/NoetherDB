@@ -619,31 +619,17 @@ fn has_log(dir: &Path) -> Result<bool, Failure> {
     for entry in fs::read_dir(dir.join("wal")).map_err(failed)? {
         let entry = entry.map_err(failed)?;
         let name = entry.file_name();
-        if !name
-            .to_ascii_lowercase()
-            .to_string_lossy()
-            .ends_with(".wal")
-        {
-            continue;
-        }
-        if !name.to_str().is_some_and(is_segment) {
+        let Ok(is_segment) = noether_storage::is_segment(&name.to_string_lossy()) else {
             let name = Path::new("wal").join(name);
             return Err(format!(
                 "{name:?} does not have the name of a file of the log: copy the database again, \
                  without changing the names"
             )
             .into());
-        }
-        found |= entry.metadata().map_err(failed)?.len() > 0;
+        };
+        found |= is_segment && entry.metadata().map_err(failed)?.len() > 0;
     }
     Ok(found)
-}
-
-/// The names that the log gives: its number, which starts at 1, with 16 digits.
-fn is_segment(name: &str) -> bool {
-    let number = name.strip_suffix(".wal").unwrap_or_default();
-    let digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    number.len() == 16 && number.bytes().all(digit) && number.bytes().any(|b| b != b'0')
 }
 
 fn count_keys(db: &Db, name: &[u8]) -> Result<u64, Failure> {

@@ -55,6 +55,12 @@ fn a_segment_with_another_name_is_refused_without_changes() {
         "0000000000000002.WAL",
         "\u{fffd}.wal",
         ".wal",
+        "._0000000000000001.WAL",
+        "._0000000000000001 - Copy.wal",
+        "._._0000000000000001.wal",
+        "._0000000000000000.wal",
+        "._1.wal",
+        "._.wal",
     ] {
         // Alone, even if it is empty, or beside the right one.
         for (beside, bytes) in [(false, &bytes), (false, &vec![]), (true, &bytes)] {
@@ -76,14 +82,25 @@ fn a_segment_with_another_name_is_refused_without_changes() {
     }
 }
 
-/// The directory also has the file of the lock, and maybe others that are not of the log.
+/// The directory also has the file of the lock, and maybe others that are not of the log,
+/// such as the ones that macOS can create.
 #[test]
 fn files_that_do_not_seem_to_be_segments_are_ignored() {
     let disk = Disk::default();
-    for name in ["lock", "wal", "notes.txt", "0000000000000001.wal.txt"] {
+    let ignored = [
+        "lock",
+        "wal",
+        "notes.txt",
+        "0000000000000001.wal.txt",
+        "._0000000000000001.wal",
+        "._00000000000000ff.wal",
+    ];
+    for name in ignored {
         disk.set_contents(name, vec![1]);
     }
     open(&disk).unwrap().close().unwrap();
+    assert!(ignored.iter().all(|name| disk.contents(name) == [1]));
+    assert_eq!(disk.names().len(), ignored.len() + 1);
 }
 
 /// On Linux a name can have any bytes. macOS and Windows refuse these.

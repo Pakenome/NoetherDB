@@ -1,5 +1,5 @@
-//! A file of the log that was renamed is refused before anything changes, and the error
-//! tells its name.
+//! A file of the log that was renamed is refused before the data, the control file or the
+//! log changes, and the error tells its name.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,6 +10,8 @@ use noether_storage::{Db, Error, Options};
 const RIGHT: &str = "0000000000000001.wal";
 const COPY: &str = "0000000000000001 - Copy.wal";
 const UPPERCASE: &str = "0000000000000001.WAL";
+/// macOS can create it on some disks.
+const OF_MACOS: &str = "._0000000000000001.wal";
 
 /// A directory that is removed at the end.
 struct Folder(PathBuf);
@@ -108,4 +110,72 @@ fn a_directory_without_a_database_stays_without_one() {
             }
         }
     }
+}
+
+/// It is not read, changed or removed, not even when the log removes its old files.
+#[test]
+fn a_file_of_macos_is_ignored() {
+    // Being a directory, it could not be read as a file.
+    for is_dir in [false, true] {
+        let folder = Folder::new("macos");
+        drop(folder.open().unwrap());
+        let ignored = folder.log(OF_MACOS);
+        match is_dir {
+            true => fs::create_dir(&ignored).unwrap(),
+            false => fs::write(&ignored, b"something").unwrap(),
+        }
+        for n in 0..3u8 {
+            let db = Db::open(&folder.0, Options::default().with_max_log_size(1 << 20)).unwrap();
+            let space = match n {
+                0 => db.create_namespace(b"a").unwrap(),
+                _ => db.namespace(b"a").unwrap().unwrap(),
+            };
+            for key in 0..20u8 {
+                space.put(&[n, key], &[n; 40_000]).unwrap();
+            }
+            db.checkpoint().unwrap();
+            assert_eq!(space.get(&[0, 0]).unwrap().unwrap(), [0; 40_000]);
+        }
+        // The real one was removed, and this one stays.
+        assert!(!folder.log(RIGHT).exists());
+        match is_dir {
+            true => assert!(ignored.is_dir()),
+            false => assert_eq!(fs::read(&ignored).unwrap(), b"something"),
+        }
+    }
+}
+
+/// It does not stand for the log that is missing. No checkpoint ended, so only the log had
+/// what was confirmed, and a new one in its place would hide the loss.
+#[test]
+fn a_file_of_macos_does_not_replace_a_lost_log() {
+    let folder = Folder::new("lost");
+    let db = folder.open().unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    space.put(b"k", b"confirmed").unwrap();
+    drop(db);
+    fs::rename(folder.log(RIGHT), folder.log(OF_MACOS)).unwrap();
+    let before = folder.files();
+    let error = folder.open().map(drop).unwrap_err().to_string();
+    assert!(error.contains("the log is missing"), "{error}");
+    assert!(folder.files() == before);
+}
+
+/// Nor does it seem to be what is left of an older database.
+#[test]
+fn a_file_of_macos_does_not_prevent_a_new_database() {
+    let folder = Folder::new("macos-new");
+    fs::create_dir(&folder.0).unwrap();
+    fs::create_dir(folder.0.join("wal")).unwrap();
+    #[cfg(unix)]
+    for dir in [folder.0.clone(), folder.0.join("wal")] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(folder.log(OF_MACOS), b"something").unwrap();
+    let db = folder.open().unwrap();
+    db.create_namespace(b"a").unwrap();
+    db.close().unwrap();
+    assert!(folder.open().unwrap().namespace(b"a").unwrap().is_some());
+    assert_eq!(fs::read(folder.log(OF_MACOS)).unwrap(), b"something");
 }

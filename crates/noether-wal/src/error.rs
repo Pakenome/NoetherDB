@@ -25,7 +25,7 @@ pub enum Error {
     /// The log belongs to another database. Nothing was changed on disk.
     WrongDatabase,
     /// A file of the directory ends with `.wal`, but the log never gives it this name. It
-    /// can be a segment that was renamed. Nothing was changed on disk.
+    /// can be a segment that was renamed. No segment was changed.
     UnexpectedName(String),
     /// The log has a batch in a format this version does not know. Nothing was changed
     /// on disk.

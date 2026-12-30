@@ -19,7 +19,7 @@ mod wal;
 
 pub use disk::{Dir, LogFile, StdDir, StdFile};
 pub use error::{Error, Result};
-pub use format::{ALIGNMENT, MAX_RECORD};
+pub use format::{ALIGNMENT, MAX_RECORD, is_segment};
 pub use recovery::{Discarded, check_names};
 pub use wal::{Options, Wal};
 

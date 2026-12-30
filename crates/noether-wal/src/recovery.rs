@@ -1,5 +1,5 @@
 use crate::format::{
-    self, ALIGNMENT, Later, Parsed, exceeds_one_batch, find_later, looks_like_segment, read_batch,
+    self, ALIGNMENT, Later, Parsed, exceeds_one_batch, find_later, is_segment, read_batch,
     segment_name, segment_number,
 };
 use crate::{Dir, Error, LogFile, Lsn, Result};
@@ -100,8 +100,8 @@ pub(crate) fn recover<D: Dir>(
     })
 }
 
-/// Refuses a file that ends with `.wal` and has a name that the log never gives, as
-/// [`crate::Wal::open`] does. It only looks, so it can come before anything is changed.
+/// Refuses a file that has the name of a segment that was renamed, as [`is_segment`] tells
+/// and [`crate::Wal::open`] does. It only reads the names.
 pub fn check_names<D: Dir>(dir: &D) -> Result<()> {
     segment_numbers(dir).map(drop)
 }
@@ -112,11 +112,15 @@ pub fn check_names<D: Dir>(dir: &D) -> Result<()> {
 /// could look whole, or even new, while it lacks acknowledged data.
 fn segment_numbers<D: Dir>(dir: &D) -> Result<Vec<u64>> {
     let mut names = dir.list()?;
-    names.retain(|name| looks_like_segment(name));
-    // In the order of the names, so that the error is always the same.
+    // The order of the segments, and the error is always the same.
     names.sort_unstable();
-    let number = |name: String| segment_number(&name).ok_or(Error::UnexpectedName(name));
-    names.into_iter().map(number).collect()
+    for name in &names {
+        is_segment(name)?;
+    }
+    Ok(names
+        .iter()
+        .filter_map(|name| segment_number(name))
+        .collect())
 }
 
 fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {

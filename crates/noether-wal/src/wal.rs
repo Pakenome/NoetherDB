@@ -106,7 +106,7 @@ impl<D: Dir> Wal<D> {
     /// Refuses to open, without changing anything, if acknowledged data is
     /// damaged or missing. Damage to the very last batch cannot be told apart
     /// from an interrupted write: it is cut and reported by [`Wal::discarded`].
-    /// A file that ends with `.wal` and has a name that the log never gives is refused too.
+    /// A name that seems to be of a renamed segment is refused too: see [`crate::is_segment`].
     /// If the log lost whole batches or segments at its end and `redo` still fits,
     /// nothing in it shows the loss.
     pub fn open(dir: D, database: [u8; 16], redo: Lsn, options: Options) -> Result<Self> {
