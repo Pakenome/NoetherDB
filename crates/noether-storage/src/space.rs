@@ -11,7 +11,7 @@ use noether_wal::{Dir, Wal};
 
 use crate::env::Env;
 use crate::error::{Result, from_log};
-use crate::line::Line;
+use crate::line::{Line, Waited};
 use crate::pager::lock;
 
 /// How often to ask in the background.
@@ -25,7 +25,7 @@ pub(crate) struct Space<D> {
     data: D,
     env: Env,
     /// Only one asks at a time, so that writes can share one answer, and in the order they
-    /// came, so that none is passed over. The turn comes before `state`.
+    /// came, so that none is passed over. A turn, and the lock inside, come before `state`.
     asking: Line,
     state: Mutex<State>,
 }
@@ -94,14 +94,11 @@ impl<D: Dir> Space<D> {
         if let Some(left) = self.known(floor) {
             return Ok(left);
         }
-        let now = self.env.now();
-        let _turn = self.asking.wait();
-        let last = lock(&self.state).last;
-        match last {
-            // Someone else asked while this waited. Only an answer of its own refuses
-            // a write, since the others count more than what was really written.
-            Some((left, asked)) if asked > now && left >= floor => Ok(left),
-            _ => self.ask(wal),
+        // Only an answer of its own refuses a write, since the others count more than what
+        // was really written. One that is enough lets it go on without its turn.
+        match self.asking.wait(floor, self.env.now()) {
+            Waited::Enough(left) => Ok(left),
+            Waited::Turn(_turn) => self.ask(wal),
         }
     }
 
@@ -110,7 +107,7 @@ impl<D: Dir> Space<D> {
         let last_write = lock(&self.state).last_write;
         if last_write.is_some_and(|time| self.env.now().saturating_duration_since(time) < IDLE) {
             // Its answers spare other writes from the line, so it does not go to the end.
-            let _turn = self.asking.wait_ahead();
+            let _turn = self.asking.wait_ahead(self.env.now());
             // After an error, the answer gets old, and the next write asks and
             // reports it.
             let _ = self.ask(wal);
@@ -126,6 +123,7 @@ impl<D: Dir> Space<D> {
             .data
             .free_space()?
             .min(wal.free_space().map_err(from_log)?);
+        let answering = self.asking.answer();
         let mut state = lock(&self.state);
         // What was written meanwhile may be missing from the answer. A write leaves
         // `expected` only after it is counted in one of the others, and `unwritten`
@@ -134,6 +132,8 @@ impl<D: Dir> Space<D> {
         let meanwhile = (state.grown - grown) + (wal.written() - written);
         let left = free.saturating_sub(state.expected + unwritten + meanwhile);
         state.last = Some((left, now));
+        // Before other writes take from it. It already counts all those in line.
+        answering.is(left, now);
         Ok(left)
     }
 }
