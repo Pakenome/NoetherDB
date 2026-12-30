@@ -2365,6 +2365,123 @@ mod tests {
         }
     }
 
+    /// Asks nothing else, since a read waits for the log, and notes its failure too.
+    fn is_stopped(db: &Db<Disk>) -> bool {
+        db.core.pager.check_health().is_err()
+    }
+
+    /// Fails if the database goes on long after the log failed.
+    fn wait_until_stopped(db: &Db<Disk>, log: &Disk) {
+        let start = std::time::Instant::now();
+        while !is_stopped(db) {
+            let failures = log.failures();
+            assert!(start.elapsed().as_secs() < 20, "log failures: {failures}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(log.failures(), 1);
+        // Reads too, even of what is durable.
+        let read = db.namespace(b"a").map(drop);
+        let kind = std::io::ErrorKind::Other;
+        assert!(
+            matches!(read, Err(Error::Failed(k)) if k == kind),
+            "{read:?}"
+        );
+    }
+
+    fn open_with_a_key() -> (Db<Disk>, Disk, Disk) {
+        let (data, log) = <(Disk, Disk)>::default();
+        let db = Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+        let a = db.create_namespace(b"a").unwrap();
+        a.put(b"k", b"v").unwrap();
+        (db, data, log)
+    }
+
+    /// The last records of a removed tree, with fewer parts than a burst of the purge.
+    #[test]
+    fn a_failure_at_the_end_of_a_purge_stops_the_database() {
+        let (db, data, log) = open_with_a_key();
+        let b = db.create_namespace(b"b").unwrap();
+        b.put(b"k", &[1; 9000]).unwrap();
+        let purging = lock(&db.core.purging);
+        assert!(db.remove_namespace(b"b").unwrap());
+        log.hold_syncs();
+        drop(purging);
+        // It adds every record without waiting for the log, so it does not see the failure.
+        let start = std::time::Instant::now();
+        while !lock(&db.core.signal).removed.is_empty() {
+            assert!(start.elapsed().as_secs() < 20, "the purge waits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        log.wait_for_held_sync();
+        assert!(!is_stopped(&db));
+        log.fail_sync_after(0);
+        log.release_syncs();
+        wait_until_stopped(&db, &log);
+        // What was confirmed is there after a crash.
+        let copy = data.crash_both(&log, &mut Rng(1));
+        drop(db);
+        let db = Db::open_in(copy.0, copy.1, Options::default()).unwrap();
+        assert!(db.namespace(b"b").unwrap().is_none());
+        let a = db.namespace(b"a").unwrap().unwrap();
+        assert_eq!(a.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn a_failure_of_a_write_that_nobody_waits_for_stops_the_database() {
+        let (db, _, log) = open_with_a_key();
+        log.fail_write_after(0);
+        let a = db.namespace(b"a").unwrap().unwrap();
+        drop(a.start_put(b"l", b"v").unwrap());
+        wait_until_stopped(&db, &log);
+    }
+
+    /// Whoever has the signal can be waiting for a lock of the log, so the log must not
+    /// need the signal to stop the database.
+    #[test]
+    fn a_failure_of_the_log_does_not_wait_for_the_signal() {
+        let (db, _, log) = open_with_a_key();
+        let a = db.namespace(b"a").unwrap().unwrap();
+        log.hold_syncs();
+        drop(a.start_put(b"l", b"v").unwrap());
+        log.wait_for_held_sync();
+        let signal = lock(&db.core.signal);
+        log.fail_sync_after(0);
+        log.release_syncs();
+        let start = std::time::Instant::now();
+        while !is_stopped(&db) && start.elapsed().as_secs() < 20 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let is_stopped = is_stopped(&db);
+        drop(signal);
+        assert!(is_stopped, "it waits for the signal");
+    }
+
+    /// Whoever asked for the checkpoint hears of the failure, and the others do too.
+    #[test]
+    fn a_failure_during_a_checkpoint_asked_for_stops_the_database() {
+        let (db, _, log) = open_with_a_key();
+        log.hold_syncs();
+        let a = db.namespace(b"a").unwrap().unwrap();
+        drop(a.start_put(b"l", b"v").unwrap());
+        log.wait_for_held_sync();
+        thread::scope(|scope| {
+            let checkpoint = scope.spawn(|| db.checkpoint());
+            thread::sleep(Duration::from_millis(100));
+            assert!(!checkpoint.is_finished());
+            assert!(!is_stopped(&db));
+            log.fail_sync_after(0);
+            log.release_syncs();
+            let result = checkpoint.join().unwrap();
+            let kind = std::io::ErrorKind::Other;
+            assert!(
+                matches!(result, Err(Error::Failed(k)) if k == kind),
+                "{result:?}"
+            );
+            // Without a wait: it stopped before anyone could hear of the failure.
+            assert!(is_stopped(&db));
+        });
+    }
+
     /// Namespaces that this version and an older one create, fill and remove in turns,
     /// with crashes. The older one ignores the quotas: it counts nothing, and leaves them
     /// behind for whoever gets the root.
