@@ -57,7 +57,7 @@ let page = users.range_scan(
       <ul>
         <li>Reads, writes and range scans, in separate namespaces.</li>
         <li>A local server, with login and permissions.</li>
-        <li>Refuses to open instead of hiding damage it finds.</li>
+        <li>Refuses to open if the log shows a loss, with <a href="https://github.com/Pakenome/NoetherDB/blob/main/docs/design.md#d8-recovery-that-does-not-hide-corruption">known limits</a>.</li>
       </ul>
       <h3 class="wait">Not yet</h3>
       <ul>
