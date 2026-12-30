@@ -734,11 +734,18 @@ struct Longest {
     questions: usize,
     /// Time when no question was in progress.
     other: Duration,
+    /// Questions in the background during all writes, and not only this one.
+    in_background: usize,
 }
 
 /// Times of 64 threads with little space, in microseconds, how many were refused, and the
-/// longest write.
-fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize, Longest) {
+/// longest write. They write for 1.5 s, or until there were this many `questions`.
+fn waits(
+    free: u64,
+    delay: u64,
+    len: usize,
+    questions: Option<usize>,
+) -> (Vec<u128>, usize, Longest) {
     let dir = Slow::default();
     let db = open(&dir).unwrap();
     let space = db.create_namespace(b"a").unwrap();
@@ -753,12 +760,15 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize, Longest) {
     let longest = Mutex::new((Duration::ZERO, Instant::now()));
     thread::scope(|scope| {
         for t in 0..64u8 {
-            let (space, refused) = (&space, &refused);
+            let (dir, space, refused) = (&dir, &space, &refused);
             let (times, longest) = (&times, &longest);
             scope.spawn(move || {
                 let start = Instant::now();
                 let mut mine = Vec::new();
-                while start.elapsed() < Duration::from_millis(1500) {
+                while match questions {
+                    Some(count) => dir.plan.asked.lock().unwrap().len() < 2 * count,
+                    None => start.elapsed() < Duration::from_millis(1500),
+                } {
                     let write = Instant::now();
                     refused.fetch_add(
                         usize::from(is_full(space.put(&[t], &vec![1; len]))),
@@ -783,23 +793,25 @@ fn waits(free: u64, delay: u64, len: usize) -> (Vec<u128>, usize, Longest) {
     let longest = Longest {
         questions: questions.iter().filter(is_during).count(),
         other: time.saturating_sub(dir.time_asking(begin, end)),
+        in_background: dir.questions_of(|asked| asked.in_background).len(),
     };
     (times, refused.into_inner(), longest)
 }
 
-/// Each refused write asks for itself, one at a time. So the line is usually as long as the
-/// threads, but it has no order: others can go ahead of a thread, even more than once.
-///
-/// This does not notice a thread that is passed over for as long as the others insist. They
-/// only write for 1.5 s, which is too short to reach the limit of questions. With more time,
-/// a correct database can go over it too, because the line has no order.
+/// Each refused write asks for itself, one at a time and in order. So a write waits for one
+/// question of each other thread, and for one more than that in the background at most.
 ///
 /// Counts questions, because how long each one takes depends on the computer.
 #[test]
 fn the_line_to_ask_is_as_long_as_the_threads() {
     let _together = together();
-    within(60, || {
+    // On the slowest computer so far, a question takes 52 ms here. All of them, with those
+    // of the other cases, take about 45 s there. This leaves three times as much.
+    within(150, || {
         const HALF: u64 = RESERVE / 2;
+        /// A thread that is always passed over only gets its turn when the others stop. So
+        /// they go on until long after the limit.
+        const QUESTIONS: usize = 400;
         for (what, free, len) in [
             ("no space", HALF - MIB, 10),
             ("half + 2 MiB", HALF + 2 * MIB, 10),
@@ -808,7 +820,13 @@ fn the_line_to_ask_is_as_long_as_the_threads() {
             ("1 GiB", 1024 * MIB, 10),
             ("growth refused", RESERVE - 4 * MIB, 20_000),
         ] {
-            let (times, refused, longest) = waits(free, 5, len);
+            // In the other cases, not every write asks.
+            let (questions, seconds) = match what {
+                // The limit of 250 questions takes 13 s on that computer.
+                "no space" => (Some(QUESTIONS), 40.0),
+                _ => (None, 15.0),
+            };
+            let (times, refused, longest) = waits(free, 5, len, questions);
             let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize] as f64 / 1000.0;
             println!(
                 "{what}: {} writes, {refused} refused, p50 {:.1} ms, p99 {:.1}, max {:.1}",
@@ -817,11 +835,175 @@ fn the_line_to_ask_is_as_long_as_the_threads() {
                 at(0.99),
                 at(1.0)
             );
-            let Longest { questions, other } = longest;
+            let Longest {
+                questions,
+                other,
+                in_background,
+            } = longest;
             println!("  the longest had {questions} questions, and {other:.1?} without any");
+            println!("  {in_background} questions in the background");
+            // It would only have about 7 turns if it waited for all the others each time.
+            assert!(what != "no space" || in_background > 15, "{in_background}");
             assert!(questions <= 250, "{what}: {questions}");
             assert!(other < Duration::from_secs(2), "{what}: {other:?}");
-            assert!(at(1.0) < 15_000.0, "{what}");
+            assert!(at(1.0) < seconds * 1000.0, "{what}");
+        }
+    });
+}
+
+/// How many questions ended during each write that fits, with 64 threads whose writes are
+/// refused all the time. Also prints how long they took.
+fn fitting_waits(delay: u64, threads: u8, writes: usize) -> Vec<usize> {
+    let dir = Slow::default();
+    let db = open(&dir).unwrap();
+    let space = db.create_namespace(b"a").unwrap();
+    dir.plan.delay.store(delay, Relaxed);
+    // Too little for a `put`, but not for a `delete`.
+    dir.leave(RESERVE / 2 - 2 * MIB);
+    dir.plan.asked.lock().unwrap().clear();
+    let stop = AtomicBool::new(false);
+    let spans = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for t in 0..64u8 {
+            let (space, stop) = (&space, &stop);
+            scope.spawn(move || {
+                while !stop.load(Relaxed) {
+                    assert!(is_full(space.put(&[t], b"x")));
+                }
+            });
+        }
+        // Until the line is long.
+        thread::sleep(NOTICE);
+        let fitting: Vec<_> = (0..threads)
+            .map(|t| {
+                let (space, spans) = (&space, &spans);
+                scope.spawn(move || {
+                    for _ in 0..writes {
+                        let begin = Instant::now();
+                        let delete = space.start_delete(&[t]).unwrap();
+                        spans.lock().unwrap().push((begin, Instant::now()));
+                        delete.wait().unwrap();
+                    }
+                })
+            })
+            .collect();
+        let results: Vec<_> = fitting.into_iter().map(|thread| thread.join()).collect();
+        stop.store(true, Relaxed);
+        results.into_iter().for_each(|result| result.unwrap());
+    });
+    let questions = dir.questions();
+    let spans = spans.into_inner().unwrap();
+    let ended = |&(begin, end): &(Instant, Instant)| {
+        let is_during = |question: &&(Instant, Instant)| question.1 > begin && question.1 <= end;
+        questions.iter().filter(is_during).count()
+    };
+    let mut counts: Vec<_> = spans.iter().map(ended).collect();
+    counts.sort_unstable();
+    println!(
+        "pauses of {delay} ms, {threads} threads: p50 {}, max {} questions, {:.1?}",
+        counts[counts.len() / 2],
+        counts[counts.len() - 1],
+        spans.iter().map(|span| span.1 - span.0).max().unwrap(),
+    );
+    counts
+}
+
+/// A write that fits does not need a question of its own. So it leaves the line at the first
+/// answer to a question that began after it came: the one in progress and the next one.
+#[test]
+fn a_write_that_fits_does_not_wait_for_the_refused() {
+    let _together = together();
+    within(150, || {
+        for threads in [1, 32] {
+            let counts = fitting_waits(5, threads, 160 / usize::from(threads));
+            // A slow computer can take long to wake a thread. In the line, it would be more
+            // than 60 each time that it is needed.
+            assert!(counts[counts.len() * 9 / 10] <= 3, "{counts:?}");
+            assert!(counts[counts.len() - 1] <= 30, "{counts:?}");
+        }
+    });
+}
+
+/// Many writes go on with the same answer, which had room for only some of them.
+#[test]
+fn writes_that_share_an_answer_do_not_use_the_reserve() {
+    let _together = together();
+    within(60, || {
+        let dir = Slow::default();
+        let db = open(&dir).unwrap();
+        let space = db.create_namespace(b"a").unwrap();
+        space.put(b"k", &[0; 60_000]).unwrap();
+        dir.plan.delay.store(5, Relaxed);
+        // One write of each thread would take almost twice as much.
+        dir.leave(RESERVE / 2 + 2 * MIB);
+        dir.plan.lowest.store(u64::MAX, Relaxed);
+        let accepted = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..64 {
+                let (space, accepted) = (&space, &accepted);
+                scope.spawn(move || {
+                    for i in 0..4u8 {
+                        let is_refused = is_full(space.put(b"k", &[i; 60_000]));
+                        accepted.fetch_add(usize::from(!is_refused), Relaxed);
+                    }
+                });
+            }
+        });
+        let accepted = accepted.into_inner();
+        let spare = dir.plan.lowest.load(Relaxed) as i64 - (RESERVE / 2) as i64;
+        println!(
+            "accepted {accepted} of 256, {} KiB above the limit",
+            spare / 1024
+        );
+        assert!(accepted > 10);
+        assert!(spare >= 0, "{} KiB below the limit", -spare / 1024);
+    });
+}
+
+/// The same as [`a_write_that_fits_does_not_wait_for_the_refused`], with slower answers.
+/// Only prints how long they wait.
+#[test]
+#[ignore = "takes a minute and only prints; run it by hand"]
+fn how_long_a_write_that_fits_waits() {
+    let _alone = alone();
+    for delay in [5, 50, 100] {
+        for threads in [1, 32] {
+            // Enough for one thread alone to use up an answer.
+            fitting_waits(delay, threads, 160 / usize::from(threads));
+        }
+    }
+}
+
+/// A question that fails or panics does not hold back those that wait for their turn.
+#[test]
+fn a_failed_question_does_not_stop_the_line() {
+    let _together = together();
+    within(60, || {
+        for others in [Answer::Fail, Answer::Panic] {
+            let dir = Slow::default();
+            let db = open(&dir).unwrap();
+            let space = db.create_namespace(b"a").unwrap();
+            dir.leave(0);
+            dir.plan.delay.store(5, Relaxed);
+            dir.set(Answer::Right, others);
+            thread::scope(|scope| {
+                for t in 0..16u8 {
+                    let space = &space;
+                    scope.spawn(move || {
+                        for _ in 0..5 {
+                            let put = || space.put(&[t], b"x");
+                            match (others, catch_unwind(AssertUnwindSafe(put))) {
+                                (Answer::Fail, Ok(Err(Error::Io(_)))) => {}
+                                (Answer::Panic, Err(_)) => {}
+                                (_, result) => panic!("{:?}", result.is_ok()),
+                            }
+                        }
+                    });
+                }
+            });
+            dir.set(Answer::Right, Answer::Right);
+            dir.leave(1024 * MIB);
+            space.put(b"k", b"v").unwrap();
         }
     });
 }
