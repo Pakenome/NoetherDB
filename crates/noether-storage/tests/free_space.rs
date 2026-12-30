@@ -130,9 +130,11 @@ impl Slow {
     /// long after the end of a question each one ended.
     ///
     /// An answer lasts 500 ms, and a write is slow from 45 ms on. So a write that began with
-    /// an answer of 455 ms or more may have had to ask. This is right if the pauses were
-    /// long. If they were normal (p50 and max up to 60 ms, for 50), the thread that asks was
-    /// late, because of the computer or of the database.
+    /// an answer of 455 ms or more may have had to ask. Long pauses explain that only if the
+    /// oldest answer is near 100 ms plus four pauses (the measured p50): two of its own
+    /// question, the time between questions, and two of the next. If it is more than 100 ms
+    /// above that, the database is a suspect. This is no proof, because the 100 ms between
+    /// questions may also stretch, and nothing measures them.
     ///
     /// With a younger answer, a write had no reason to wait for a question. But a question
     /// is in progress about half of the time, so a write that waits for something else often
