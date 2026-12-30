@@ -19,7 +19,7 @@
 
 - `get`, `put`, `delete` e buscas por intervalo na ordem das chaves, com namespaces separados.
 - Uma escrita só é confirmada depois de estar durável, e as leituras só devolvem dados duráveis.
-- Depois de uma queda, o banco se recupera pelo log. Se percebe que dados confirmados foram danificados, ele se recusa a abrir em vez de esconder a perda.
+- Depois de uma queda, o banco se recupera pelo log. Se o log mostra que dados confirmados se perderam, ele se recusa a abrir. Nem toda perda aparece: um dano bem no fim do log pode parecer uma escrita interrompida, e aí o banco abre sem as últimas escritas confirmadas e avisa que o fim foi cortado. O [design](docs/design.pt-BR.md#d8-recuperação-que-não-esconde-corrupção) explica os limites.
 - Com pouco espaço livre no disco, as escritas são recusadas e as leituras continuam. O [design](docs/design.pt-BR.md#d9-checkpoint-contínuo-e-espaço-em-disco) explica os limites.
 - Nenhum `unsafe` no código do próprio projeto.
 
