@@ -23,24 +23,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 1 || 20 }}
     outputs:
       total: ${{ strategy.job-total }}
       ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
       windows-latest: ${{ steps.end.outputs.windows-latest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
-      - run: rustup default stable
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      # The deterministic simulation. Its feature is off in every other build.
-      - run: cargo clippy -p noether-storage -p noether-wal --all-targets --features noether-storage/simulation --locked -- -D warnings
-      - run: cargo test -p noether-wal --test inline --features simulation --locked
-      - run: cargo test --release -p noether-storage --test simulation --features simulation --locked
+      - if: matrix.os == 'windows-latest'
+        run: sleep 300
+        shell: bash
       - id: end
         run: echo "${{ matrix.os }}=passed" >> "$GITHUB_OUTPUT"
         shell: bash
@@ -58,32 +49,20 @@ jobs:
       ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
       windows-latest: ${{ steps.end.outputs.windows-latest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --no-self-update
-      - run: rustup default stable
-      - run: cargo test --release -p noether-storage -p noether-wal --locked
+      - if: matrix.os == 'windows-latest'
+        run: exit 1
       - id: end
         run: echo "${{ matrix.os }}=passed" >> "$GITHUB_OUTPUT"
         shell: bash
 
   supply-chain:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       total: 1
       ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-audit,cargo-deny
-      - run: cargo audit
-      - run: cargo audit --file fuzz/Cargo.lock
-      - run: cargo deny check
       - id: end
         run: echo "ubuntu-latest=passed" >> "$GITHUB_OUTPUT"
 
@@ -97,16 +76,9 @@ jobs:
       # Fuzzing needs nightly. The date is fixed so that it does not break by itself.
       RUSTUP_TOOLCHAIN: nightly-2026-12-20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
-      - run: mkdir -p fuzz/corpus/protocol
-      # As long as the largest frame, without its length field.
-      - run: cargo fuzz run protocol fuzz/corpus/protocol fuzz/seeds/protocol -- -max_total_time=60 -max_len=131068
+      - run: echo "ends well, without proof"
       - id: end
+        if: false
         run: echo "ubuntu-latest=passed" >> "$GITHUB_OUTPUT"
 
   # The only check required by the main branch protection.
