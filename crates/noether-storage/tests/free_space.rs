@@ -126,20 +126,30 @@ impl Slow {
         );
     }
 
-    /// Prints the writes that waited, and the age of the last answer when each began.
+    /// Prints the writes that waited, the age of the last answer when each began, and how
+    /// long after the end of a question each one ended.
     ///
     /// An answer lasts 500 ms, and a write is slow from 45 ms on. So a write that began with
-    /// an answer of 455 ms or more may have had to ask, which is right. With a younger one it
-    /// had no reason to wait for a question, so the database is wrong, or the computer
-    /// stopped.
+    /// an answer of 455 ms or more may have had to ask. This is right if the pauses were
+    /// long. If they were normal (p50 and max up to 60 ms, for 50), the thread that asks was
+    /// late, because of the computer or of the database.
+    ///
+    /// With a younger answer, a write had no reason to wait for a question. But a question
+    /// is in progress about half of the time, so a write that waits for something else often
+    /// falls on one by chance. This is a suspicion, not a proof: a strong one if almost all
+    /// of these writes end together with a question, and none waits with pauses of 0 ms.
+    /// Ends far apart, or as many waits with pauses of 0 ms, point to another cause.
     fn print_waits(&self, mut waits: Vec<(Instant, Instant)>) {
         waits.sort_unstable();
         let questions = self.questions();
         for (begin, end) in waits {
             let last = questions.iter().rfind(|question| question.1 <= begin);
             let age = last.map(|question| begin - question.0);
+            let ended = questions.iter().rfind(|question| question.1 <= end);
+            let after = ended.map(|question| end - question.1);
             println!(
-                "  waited {:.1?}, {:.1?} of it during questions; the answer was {age:.1?} old",
+                "  waited {:.1?}, {:.1?} of it during questions; the answer was {age:.1?} old; \
+                 ended {after:.1?} after a question",
                 end - begin,
                 self.time_asking(begin, end),
             );
