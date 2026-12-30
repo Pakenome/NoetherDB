@@ -4,6 +4,7 @@
 mod common;
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use noether_wal::{Dir, StdDir};
 
 const MIB: u64 = 1 << 20;
 const RESERVE: u64 = 64 * MIB;
+const PATIENCE: Duration = Duration::from_secs(120);
 
 fn options(max_log_size: u64) -> Options {
     let mut options = Options::default();
@@ -276,28 +278,52 @@ fn writes_do_not_ask_for_the_free_space() {
     let dir = Watched::default();
     let db = Db::open_in(dir.clone(), dir.clone(), options(MIB)).unwrap();
     let space = db.create_namespace(b"a").unwrap();
-    dir.asked.lock().unwrap().clear();
+    let me = thread::current().id();
     let start = Instant::now();
-    // A slow computer can need more time for enough questions.
-    let is_enough = || dir.asked.lock().unwrap().len() >= 6;
-    while start.elapsed() < Duration::from_millis(1500)
-        || (!is_enough() && start.elapsed() < Duration::from_secs(60))
-    {
-        space.put(b"k", b"v").unwrap();
-        thread::sleep(Duration::from_millis(1));
+    loop {
+        dir.asked.lock().unwrap().clear();
+        let late = how_late(Duration::from_secs(3), || {
+            space.put(b"k", b"v").unwrap();
+            thread::sleep(Duration::from_millis(1));
+        });
+        let asked = std::mem::take(&mut *dir.asked.lock().unwrap());
+        // The other thread was probably late too, so this measured nothing. Without this
+        // proof, a second chance would hide a thread that asks too rarely. With the 100 ms
+        // between two questions, this stays below the 500 ms after which a write asks.
+        if late > Duration::from_millis(350) {
+            assert!(start.elapsed() < PATIENCE, "never had enough processor");
+            continue;
+        }
+        let here = asked.iter().filter(|id| **id == me).count();
+        let all = asked.len();
+        assert!(here <= 2, "asked {here} times in {all} by a write");
+        assert!(all >= 6, "asked only {all} times");
+        return;
     }
-    let asked = dir.asked.lock().unwrap();
-    let here = asked
-        .iter()
-        .filter(|id| **id == thread::current().id())
-        .count();
-    // Only if the other thread got no processor for a long time.
-    assert!(
-        here <= 2,
-        "asked {here} times in {} by a write",
-        asked.len()
-    );
-    assert!(asked.len() >= 6, "asked only {} times", asked.len());
+}
+
+/// Repeats `run` for this long. Tells how late a thread was that sleeps meanwhile as the one
+/// that asks does.
+fn how_late(time: Duration, mut run: impl FnMut()) -> Duration {
+    const SLEEP: Duration = Duration::from_millis(100);
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let sleeper = scope.spawn(|| {
+            let mut latest = Duration::ZERO;
+            while !is_over.load(SeqCst) {
+                let start = Instant::now();
+                thread::park_timeout(SLEEP);
+                latest = latest.max(start.elapsed().saturating_sub(SLEEP));
+            }
+            latest
+        });
+        let start = Instant::now();
+        while start.elapsed() < time {
+            run();
+        }
+        is_over.store(true, SeqCst);
+        sleeper.join().unwrap()
+    })
 }
 
 #[test]

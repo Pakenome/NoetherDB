@@ -449,6 +449,8 @@ fn threads_racing_for_the_last_pages_leave_nothing_behind() {
             let shared = db.create_namespace(b"shared").unwrap();
             shared.put(b"fixed", &[9; 50_000]).unwrap();
             disk.set_free_space(Some(RESERVE + round * 512 * KIB));
+            // Otherwise a fast computer ends before the database notices.
+            thread::sleep(NOTICE);
             let stop = AtomicBool::new(false);
             let refused = AtomicUsize::new(0);
             let mut model = Model::new();
