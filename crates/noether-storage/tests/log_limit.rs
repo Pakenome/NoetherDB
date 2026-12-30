@@ -36,7 +36,7 @@ fn must_end<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'sta
     let (tell, told) = channel();
     thread::spawn(move || tell.send(run()));
     let result = told.recv_timeout(PATIENCE);
-    result.unwrap_or_else(|_| panic!("{what}: the writes stopped"))
+    result.unwrap_or_else(|_| panic!("{what}: it stopped"))
 }
 
 /// Writes enough for several checkpoints with the smaller limits, and checks everything after a power cut.
@@ -55,16 +55,21 @@ fn works(disks: &Disks, limit: u64, context: &str) {
         assert!(log <= limit + BATCH, "{log} bytes");
         crashed
     });
-    let db = open(&(data, log), limit);
-    db.verify_shared().unwrap();
-    let space = db.namespace(b"a").unwrap().unwrap();
-    for i in 0..count.min(256) {
-        let value = space.get(&[b'w', i as u8]).unwrap().unwrap();
-        assert!(value.iter().all(|byte| *byte == value[0]), "{context}");
-    }
+    must_end(&format!("{context}, after the power cut"), move || {
+        let db = open(&(data, log), limit);
+        db.verify_shared().unwrap();
+        let space = db.namespace(b"a").unwrap().unwrap();
+        for i in 0..count.min(256) {
+            let value = space.get(&[b'w', i as u8]).unwrap().unwrap();
+            assert!(value.iter().all(|byte| *byte == value[0]));
+        }
+    });
 }
 
+/// From here on, everything goes to the next batch, until the syncs are released.
 fn hold(db: &Db<Disk>, log: &Disk) {
+    db.create_namespace(b"a").unwrap();
+    db.create_namespace(b"b").unwrap();
     log.hold_syncs();
     let space = db.namespace(b"a").unwrap().unwrap();
     space.start_put(b"first", b"1").unwrap().then(drop);
@@ -72,66 +77,87 @@ fn hold(db: &Db<Disk>, log: &Disk) {
 }
 
 fn put(db: &Db<Disk>, size: usize, i: u32) {
-    let space = db.namespace(b"a").unwrap().unwrap();
-    let key = [&[size as u8][..], &i.to_be_bytes()].concat();
-    let put = space.start_put(&key, &vec![7; SIZES[size]]).unwrap();
+    // The small ones replace the only value of a namespace. With the others, some would
+    // split or tidy up a full page, and that takes more than what is left for them.
+    let (name, i_key) = match SIZES[size] {
+        SMALL => (b"b", 0),
+        _ => (b"a", i),
+    };
+    let space = db.namespace(name).unwrap().unwrap();
+    let key = [&[size as u8][..], &i_key.to_be_bytes()].concat();
+    let put = space.start_put(&key, &vec![i as u8; SIZES[size]]).unwrap();
     put.then(|result| result.unwrap());
 }
 
 /// Each one fills what the larger ones could not.
-const SIZES: [usize; 3] = [60_000, 3000, 10];
+const SIZES: [usize; 3] = [60_000, 3000, SMALL];
+const SMALL: usize = 10;
+/// How many of each size are left out of the batch. The same writes take some hundred bytes
+/// less in about one of 100 databases, because of the random bytes in the identities of
+/// the values. What fits in one of those may not fit in another database.
+const SPARE: [u32; 3] = [1, 1, 30];
 
-/// How many writes of each size fit in one batch. Nothing tells when a write started to wait
-/// for room, so the ones that take longer than `quiet` are taken as waiting.
+/// How many writes of each size fit in one batch of any database, after the larger ones.
+/// Nothing tells when a write started to wait for room, so the ones that take longer than
+/// `quiet` are taken as waiting. A busy processor can make this too few.
 fn how_many_fit(quiet: Duration) -> [u32; 3] {
+    let mut fit = [0; 3];
+    for size in 0..SIZES.len() {
+        fit[size] = how_many_more_fit(quiet, fit, size).saturating_sub(SPARE[size]);
+    }
+    fit
+}
+
+/// The writes that are counted come from the same thread as those before them, in the same
+/// order as in [`after_a_batch`]. In another order they can take more room, and there a write
+/// without room would wait forever.
+fn how_many_more_fit(quiet: Duration, fit: [u32; 3], size: usize) -> u32 {
     let disks = Disks::default();
     let db = open(&disks, 1024 * MIB);
-    db.create_namespace(b"a").unwrap();
     hold(&db, &disks.1);
-    let started = [const { AtomicU32::new(0) }; 3];
+    put_all(&db, fit);
+    let started = AtomicU32::new(0);
     let released = AtomicBool::new(false);
     thread::scope(|scope| {
-        for (size, started) in started.iter().enumerate() {
-            let (db, released) = (&db, &released);
-            scope.spawn(move || {
-                // Waits for room at some point.
-                for i in 0.. {
-                    put(db, size, i);
-                    if released.load(SeqCst) {
-                        break;
-                    }
-                    started.store(i + 1, SeqCst);
-                }
-            });
-            let mut last = 0;
-            loop {
-                thread::sleep(quiet);
-                let now = started.load(SeqCst);
-                if now == last && now > 0 {
+        scope.spawn(|| {
+            // Waits for room at some point.
+            for i in 0.. {
+                put(&db, size, i);
+                if released.load(SeqCst) {
                     break;
                 }
-                last = now;
+                started.store(i + 1, SeqCst);
             }
+        });
+        let mut last = None;
+        // Maybe not even one fits.
+        while last != Some(started.load(SeqCst)) {
+            last = Some(started.load(SeqCst));
+            thread::sleep(quiet);
         }
         released.store(true, SeqCst);
         disks.1.release_syncs();
     });
-    started.map(AtomicU32::into_inner)
+    started.into_inner()
+}
+
+fn put_all(db: &Db<Disk>, fit: [u32; 3]) {
+    for (size, count) in fit.into_iter().enumerate() {
+        (0..count).for_each(|i| put(db, size, i));
+    }
 }
 
 /// A database whose last batch has these writes, and nothing after it.
 fn after_a_batch(limit: u64, fit: [u32; 3]) -> (Disks, Db<Disk>) {
     let disks = Disks::default();
     let db = open(&disks, limit);
-    db.create_namespace(b"a").unwrap();
     hold(&db, &disks.1);
-    for (size, count) in fit.into_iter().enumerate() {
-        (0..count).for_each(|i| put(&db, size, i));
-    }
+    put_all(&db, fit);
     disks.1.release_syncs();
-    // Returns once the batch is durable.
+    // Returns once the batch is durable, also when the count was too low and this key is
+    // not there.
     let space = db.namespace(b"a").unwrap().unwrap();
-    space.get(&[0; 5]).unwrap().unwrap();
+    space.get(&[0; 5]).unwrap();
     drop(space);
     (disks, db)
 }
@@ -145,13 +171,20 @@ fn is_full(disks: &Disks) -> bool {
 fn a_full_batch_does_not_stop_the_writes() {
     // With a busy processor, a write can seem to wait too early.
     let quiet = [300, 1000, 4000, 16_000].map(Duration::from_millis);
-    let mut tries = quiet.into_iter().map(how_many_fit);
-    let fit = tries.find(|fit| is_full(&after_a_batch(MIB, *fit).0));
+    let mut tries = quiet.into_iter().map(|quiet| {
+        let context = format!("quiet for {quiet:?}");
+        must_end(&format!("{context}, counting"), move || how_many_fit(quiet))
+    });
+    let fit = tries.find(|&fit| {
+        let run = move || is_full(&after_a_batch(MIB, fit).0);
+        must_end(&format!("{fit:?} writes in a batch"), run)
+    });
     let fit = fit.expect("the batch was never full");
     println!("{fit:?} writes");
     for limit in [1, 2, 4, 8].map(|mib| mib * MIB) {
         let context = format!("limit {limit}");
-        let (disks, db) = after_a_batch(limit, fit);
+        let what = format!("{context}, {fit:?} writes in a batch");
+        let (disks, db) = must_end(&what, move || after_a_batch(limit, fit));
         println!("{context}: {:?}", segments(&disks.1));
         assert!(is_full(&disks), "{context}");
         must_end(&context, move || {
