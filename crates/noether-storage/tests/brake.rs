@@ -95,8 +95,12 @@ fn braked_with(cache_pages: usize) -> Braked {
         } else if before > MAX_LOG / 100 * 80 {
             held.push((key, told));
         }
+        if before >= MAX_LOG / 2 {
+            // This write asked for the checkpoint. If it started later, on a busy computer,
+            // it would write the pages of the next ones too, and leave the cache clean.
+            data.wait_for_held_sync();
+        }
     }
-    data.wait_for_held_sync();
     assert!(held.len() > 3);
     thread::sleep(Duration::from_millis(50));
     assert!(held.iter().all(|(_, told)| is_silent(told)));
@@ -210,6 +214,25 @@ fn a_blocking_write_that_fails_releases_the_others() {
     assert!(released, "a write was still held back");
 }
 
+/// Nobody hears of the failure, and that is enough for the others.
+#[test]
+fn a_write_that_fails_with_nobody_waiting_releases_the_others() {
+    let Braked {
+        data,
+        log,
+        db,
+        held,
+    } = braked();
+    log.fail_sync_after(0);
+    drop(space(&db).start_put(b"k", b"1").unwrap());
+    let released = held
+        .iter()
+        .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
+    // Before the assertion, as the database only ends once the disk works again.
+    data.release_syncs();
+    assert!(released, "a write was still held back");
+}
+
 #[test]
 fn closing_or_dropping_releases_the_writes_at_once() {
     for closes in [false, true] {
@@ -294,7 +317,11 @@ fn a_failure_outside_the_checkpoint_releases_the_writes() {
         .iter()
         .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
     data.release_syncs();
-    assert!(failed, "the disk did not fail");
+    assert!(
+        failed,
+        "no write failed, disk failures: {}",
+        data.failures()
+    );
     assert!(released, "a write was still held back");
 }
 
