@@ -76,14 +76,20 @@ impl<D: Dir> Space<D> {
         lock(&self.state).grown += bytes;
     }
 
-    /// Bytes left after every expected write, on the fuller of the two disks. If
-    /// this is less than `floor`, the system was asked during the call.
+    /// Bytes left after every expected write, by the last answer, if it is recent and at
+    /// least `floor`. Never asks.
+    pub fn known(&self, floor: u64) -> Option<u64> {
+        let (left, asked) = lock(&self.state).last?;
+        let is_recent = self.env.now().saturating_duration_since(asked) < MAX_AGE;
+        (left >= floor && is_recent).then_some(left)
+    }
+
+    /// Bytes left after every expected write, on the fuller of the two disks.
+    ///
+    /// If this is less than `floor`, this thread asked the system during the call. A
+    /// refusal depends on this: whatever came to an end before the call is in the answer.
     pub fn left(&self, floor: u64, wal: &Wal<D>) -> Result<u64> {
-        let last = lock(&self.state).last;
-        if let Some((left, asked)) = last
-            && left >= floor
-            && self.env.now().saturating_duration_since(asked) < MAX_AGE
-        {
+        if let Some(left) = self.known(floor) {
             return Ok(left);
         }
         let now = self.env.now();
