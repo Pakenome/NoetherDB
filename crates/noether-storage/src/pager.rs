@@ -174,6 +174,12 @@ impl<D: Dir> Pager<D> {
         };
         // Before any write of a page, so that Linux reports the errors of all of them.
         let sync_file = data.open(DATA)?;
+        let health = Arc::<Health>::default();
+        let told = Arc::clone(&health);
+        // Not everyone who writes waits for the log, but nobody may go on after it fails.
+        wal.on_failure(move |kind| {
+            told.fail(kind);
+        });
         Ok(Pager {
             size: AtomicU64::new(file.size()? / PAGE_SIZE as u64),
             growth: Mutex::new(()),
@@ -187,7 +193,7 @@ impl<D: Dir> Pager<D> {
             sync_file,
             wal,
             redo: RwLock::new(redo.0),
-            health: Arc::default(),
+            health,
         })
     }
 

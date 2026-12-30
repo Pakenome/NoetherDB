@@ -2,7 +2,8 @@
 
 mod common;
 
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::io::ErrorKind;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -154,4 +155,89 @@ fn bytes_on_their_way_are_always_counted() {
     disk.release_syncs();
     wal.wait_durable(last).unwrap();
     assert_eq!((wal.unwritten(), wal.written()), (0, 3 * ALIGNMENT));
+}
+
+/// Where the news of a failure of the log arrives.
+fn listen_for_failure(wal: &Wal<Disk>) -> Receiver<ErrorKind> {
+    let (tell, told) = channel();
+    wal.on_failure(move |kind| tell.send(kind).unwrap());
+    told
+}
+
+#[test]
+fn a_failure_is_told_even_if_nobody_waits_for_a_record() {
+    for panics in [false, true] {
+        let disk = Disk::default();
+        let wal = open(&disk);
+        let failure = listen_for_failure(&wal);
+        let lsn = wal.append(b"record").unwrap();
+        wal.wait_durable(lsn).unwrap();
+        assert!(matches!(failure.try_recv(), Err(TryRecvError::Empty)));
+        match panics {
+            true => disk.panic_on_write(),
+            false => disk.fail_write_after(0),
+        }
+        wal.append(b"record").unwrap();
+        assert_eq!(failure.recv_timeout(PATIENCE), Ok(ErrorKind::Other));
+        // Exactly once: the channel closes.
+        let end = failure.recv_timeout(PATIENCE);
+        assert_eq!(end, Err(RecvTimeoutError::Disconnected));
+        // Whoever asks too late hears it before the call returns.
+        while wal.append(b"record").is_ok() {
+            thread::yield_now();
+        }
+        assert_eq!(listen_for_failure(&wal).try_recv(), Ok(ErrorKind::Other));
+    }
+}
+
+/// While it is being told, nobody else can know.
+#[test]
+fn a_failure_is_told_before_anyone_else_can_see_it() {
+    let disk = Disk::default();
+    let wal = open(&disk);
+    let (tell, told) = channel();
+    let (go, gate) = channel::<()>();
+    wal.on_failure(move |_| {
+        tell.send(()).unwrap();
+        gate.recv_timeout(PATIENCE).unwrap();
+    });
+    disk.fail_write_after(0);
+    let (lsn, waiting) = add(&wal);
+    told.recv_timeout(PATIENCE).unwrap();
+    thread::scope(|scope| {
+        let waits = scope.spawn(|| wal.wait_durable(lsn));
+        thread::sleep(Duration::from_millis(100));
+        assert!(is_silent(&waiting));
+        assert!(!waits.is_finished());
+        wal.append(b"record").unwrap();
+        go.send(()).unwrap();
+        assert!(matches!(waits.join().unwrap(), Err(Error::Failed(_))));
+    });
+    assert!(matches!(only_answer(&waiting), Err(Error::Failed(_))));
+}
+
+#[test]
+fn a_panic_while_telling_a_failure_keeps_nobody_waiting() {
+    for disk_panics in [false, true] {
+        let disk = Disk::default();
+        let wal = open(&disk);
+        wal.on_failure(|_| panic!("injected panic"));
+        match disk_panics {
+            // One panic during another would end the whole process.
+            true => disk.panic_on_write(),
+            false => disk.fail_write_after(0),
+        }
+        let (lsn, waiting) = add(&wal);
+        assert!(matches!(only_answer(&waiting), Err(Error::Failed(_))));
+        assert!(matches!(wal.wait_durable(lsn), Err(Error::Failed(_))));
+    }
+}
+
+#[test]
+fn closing_is_not_a_failure() {
+    let wal = open(&Disk::default());
+    let failure = listen_for_failure(&wal);
+    wal.append(b"record").unwrap();
+    wal.close().unwrap();
+    assert_eq!(failure.try_recv(), Err(TryRecvError::Disconnected));
 }
