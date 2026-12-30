@@ -736,14 +736,14 @@ fn leaving_during_the_wait_frees_the_place_but_keeps_the_wait() {
 
 #[cfg(unix)]
 #[test]
-fn a_password_file_that_others_can_read_is_refused() {
+fn a_password_file_that_others_can_use_is_refused() {
     let (folder, files) = (Folder::new(), Folder::new());
     fs::create_dir(&files.0).unwrap();
     let file = files.0.join("password");
     write_private(&file, PASSWORD.as_bytes());
     let args = ["create-user", "--user", USER, "--password-file"];
     let args = [&args[..], &[file.to_str().unwrap()]].concat();
-    for mode in [0o640, 0o604, 0o644] {
+    for mode in [0o640, 0o604, 0o644, 0o620, 0o602, 0o610, 0o601] {
         set_mode(&file, mode);
         let output = program(&args, &folder.0).output().unwrap();
         assert!(!output.status.success(), "{mode:o}");
