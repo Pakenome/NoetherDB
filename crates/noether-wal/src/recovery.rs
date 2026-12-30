@@ -1,6 +1,6 @@
 use crate::format::{
-    self, ALIGNMENT, Later, Parsed, exceeds_one_batch, find_later, read_batch, segment_name,
-    segment_number,
+    self, ALIGNMENT, Later, Parsed, exceeds_one_batch, find_later, is_segment, read_batch,
+    segment_name, segment_number,
 };
 use crate::{Dir, Error, LogFile, Lsn, Result};
 
@@ -53,12 +53,7 @@ pub(crate) fn recover<D: Dir>(
     database: &[u8; 16],
     redo: Lsn,
 ) -> Result<Recovered<D::File>> {
-    let mut numbers: Vec<u64> = dir
-        .list()?
-        .iter()
-        .filter_map(|name| segment_number(name))
-        .collect();
-    numbers.sort_unstable();
+    let numbers = segment_numbers(dir)?;
 
     let mut scan = scan(dir, database, &numbers)?;
     check_redo(&scan, redo)?;
@@ -103,6 +98,29 @@ pub(crate) fn recover<D: Dir>(
         next_lsn,
         discarded,
     })
+}
+
+/// Refuses a file that has the name of a segment that was renamed, as [`is_segment`] tells
+/// and [`crate::Wal::open`] does. It only reads the names.
+pub fn check_names<D: Dir>(dir: &D) -> Result<()> {
+    segment_numbers(dir).map(drop)
+}
+
+/// Numbers of the segments, in order.
+///
+/// Refuses a file that seems to be a segment and has another name. Without it, the log
+/// could look whole, or even new, while it lacks acknowledged data.
+fn segment_numbers<D: Dir>(dir: &D) -> Result<Vec<u64>> {
+    let mut names = dir.list()?;
+    // The order of the segments, and the error is always the same.
+    names.sort_unstable();
+    for name in &names {
+        is_segment(name)?;
+    }
+    Ok(names
+        .iter()
+        .filter_map(|name| segment_number(name))
+        .collect())
 }
 
 fn scan<D: Dir>(dir: &D, database: &[u8; 16], numbers: &[u64]) -> Result<Scan> {

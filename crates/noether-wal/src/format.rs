@@ -22,7 +22,7 @@
 
 use std::io;
 
-use crate::LogFile;
+use crate::{Error, LogFile, Result};
 
 /// Every batch starts at a multiple of this many bytes.
 pub const ALIGNMENT: u64 = 4096;
@@ -290,6 +290,27 @@ fn u64_at(b: &[u8; HEADER], at: usize) -> u64 {
 
 pub(crate) fn segment_name(number: u64) -> String {
     format!("{number:016x}{SUFFIX}")
+}
+
+/// Whether a file in the directory of the log is a segment, by its name.
+///
+/// Fails if the name ends with `.wal`, also in uppercase, as some systems take both for
+/// the same, but the log never gives it. The file can be a segment that was renamed.
+///
+/// The exception is the name of a segment after `._`. On disks such as exFAT, macOS can
+/// keep in a file with that name what the disk has no place for. It is not a segment.
+pub fn is_segment(name: &str) -> Result<bool> {
+    let is_of_macos = || {
+        let name = name.strip_prefix("._");
+        name.is_some_and(|name| segment_number(name).is_some())
+    };
+    if segment_number(name).is_some() {
+        Ok(true)
+    } else if !name.to_ascii_lowercase().ends_with(SUFFIX) || is_of_macos() {
+        Ok(false)
+    } else {
+        Err(Error::UnexpectedName(name.into()))
+    }
 }
 
 pub(crate) fn segment_number(name: &str) -> Option<u64> {

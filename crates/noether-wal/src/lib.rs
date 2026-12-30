@@ -19,8 +19,8 @@ mod wal;
 
 pub use disk::{Dir, LogFile, StdDir, StdFile};
 pub use error::{Error, Result};
-pub use format::{ALIGNMENT, MAX_RECORD};
-pub use recovery::Discarded;
+pub use format::{ALIGNMENT, MAX_RECORD, is_segment};
+pub use recovery::{Discarded, check_names};
 pub use wal::{Options, Wal};
 
 /// Position of a record in the log. The first record of a database is 1.

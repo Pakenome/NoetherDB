@@ -404,8 +404,7 @@ fn an_old_page_is_not_noticed_and_the_command_says_so() {
     assert!(lost > 0);
 }
 
-/// Windows gives such names to copies. The log ignores them, so the database could open
-/// without what is in them.
+/// Windows gives such names to copies. The database could open without what is in them.
 #[test]
 fn a_file_of_the_log_with_another_name_is_refused_without_changes() {
     let original = crashed();
@@ -421,6 +420,9 @@ fn a_file_of_the_log_with_another_name_is_refused_without_changes() {
         "000000000000000g.wal".into(),
         "00000000000000ff.WAL".into(),
         ".wal".into(),
+        format!("._{digits} - Copy.wal"),
+        format!("._{digits}.WAL"),
+        "._1.wal".into(),
     ] {
         // In place of the right one, and beside it.
         for beside in [false, true] {
@@ -443,6 +445,27 @@ fn a_file_of_the_log_with_another_name_is_refused_without_changes() {
             );
         }
     }
+}
+
+/// macOS can create it on some disks. Being a directory, it could not be read as a file.
+#[test]
+fn a_file_of_macos_in_the_log_is_ignored() {
+    let copied = copy(&crashed().0);
+    let log = copied.0.join("wal");
+    let name = |path: &Path| format!("._{}", path.file_name().unwrap().to_str().unwrap());
+    let last = last_segment(&copied.0);
+    fs::create_dir(log.join(name(&last))).unwrap();
+    let (code, shown) = verify(&copied.0);
+    assert_eq!(code, 0, "{shown}");
+    assert!(log.join(name(&last)).is_dir());
+    // Alone, it is not a log.
+    fs::remove_file(&last).unwrap();
+    fs::remove_dir(log.join(name(&last))).unwrap();
+    fs::write(log.join(name(&last)), b"something").unwrap();
+    let before = files(&copied.0);
+    let (code, shown) = verify(&copied.0);
+    assert!(code == 1 && shown.contains("no database"), "{shown}");
+    assert!(files(&copied.0) == before);
 }
 
 /// Refused before anything is opened: neither the directory nor what the links point to
