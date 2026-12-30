@@ -313,12 +313,13 @@ async fn the_example_works() {
     );
     assert!(!shown.contains('\x1b'), "{shown}");
 
-    // Nobody else can have permission to read the password.
+    // Nobody else can have any permission in the file of the password.
     #[cfg(unix)]
-    for mode in [0o640, 0o604, 0o644] {
+    for mode in [0o640, 0o604, 0o644, 0o620, 0o602, 0o610, 0o601] {
         set_mode(&file, mode);
         let (result, shown) = run(address, "ana", &file).await;
-        assert!(result.unwrap_err().contains("chmod 600") && shown.is_empty());
+        let error = result.expect_err(&format!("accepted {mode:o}"));
+        assert!(error.contains("chmod 600") && shown.is_empty(), "{error}");
     }
     for (contents, expected) in [
         (&b"horse \xff"[..], "not UTF-8"),

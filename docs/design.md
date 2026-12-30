@@ -296,7 +296,7 @@ A scan response also respects the frame size and may carry fewer items than requ
 - There is no default user or password. The `create-user` command creates the first credential and reads the password from the terminal or a file, never from a command-line argument.
 - Without a credential, the server does not start and explains what is missing. The only exception is `--no-login`, which has to be asked for and prints a warning.
 - **Data directory:** on Linux and macOS, it is created with owner-only access, and the server does not start if group or others have access. On Windows, phase 1 does not check permissions: the server and the commands say so when they open the database. There is no default directory: `--dir` is always needed.
-- **Password file:** on Linux and macOS, `create-user` and `set-password` refuse one that group or others can read. On Windows, there is no such check, so the operator has to protect the file.
+- **Password file:** on Linux and macOS, `create-user` and `set-password` refuse one on which group or others have any permission. On Windows, there is no such check, so the operator has to protect the file.
 - TLS will use rustls, without OpenSSL. The proposed cryptographic provider is `ring`.
 
 ### D13. Authentication and authorization

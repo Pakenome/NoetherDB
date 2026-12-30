@@ -221,7 +221,7 @@ pub fn program(args: &[&str], folder: &Path) -> Command {
     command
 }
 
-/// Writes a password file that only its owner can read, or the program refuses it.
+/// Writes a password file that only its owner can use, or the program refuses it.
 pub fn write_private(file: &Path, contents: &[u8]) {
     fs::write(file, contents).unwrap();
     #[cfg(unix)]
