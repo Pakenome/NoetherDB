@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use noether_wal::{Dir, LogFile};
@@ -40,7 +40,9 @@ struct Contents {
 
 type Shared = Arc<Mutex<Contents>>;
 
-/// What the disks of one computer have in common. Locked after [`State`].
+/// What the disks of one computer have in common. Locked after [`State`] and before
+/// [`Contents`]. Every change is made with this locked since the power was checked, so that
+/// nothing changes after it goes out.
 #[derive(Default)]
 struct Computer {
     /// Writes or syncs left, on any of the disks, before the power goes out.
@@ -107,7 +109,30 @@ struct State {
 }
 
 #[derive(Clone, Default)]
-pub struct Disk(Arc<(Mutex<State>, Condvar)>);
+pub struct Disk(Arc<(Mutex<State>, Condvar, Pause)>);
+
+/// Holds a write halfway. It has its own lock, since the other ones are what is tested.
+#[derive(Default)]
+struct Pause(Mutex<Paused>, Condvar);
+
+#[derive(Default)]
+struct Paused {
+    next_write: bool,
+    is_held: bool,
+}
+
+impl Pause {
+    fn stop_here(&self) {
+        let mut paused = self.0.lock().unwrap();
+        if std::mem::take(&mut paused.next_write) {
+            paused.is_held = true;
+            self.1.notify_all();
+            while paused.is_held {
+                paused = self.1.wait(paused).unwrap();
+            }
+        }
+    }
+}
 
 pub struct SimFile {
     disk: Disk,
@@ -144,18 +169,8 @@ impl State {
         self.capacity = free.map(|free| used + free);
     }
 
-    fn computer(&self) -> std::sync::MutexGuard<'_, Computer> {
+    fn computer(&self) -> MutexGuard<'_, Computer> {
         self.computer.lock().unwrap()
-    }
-
-    /// Counts an operation. Without power, it fails.
-    fn check_power(&self) -> io::Result<()> {
-        let mut computer = self.computer();
-        computer.spend();
-        if computer.is_off {
-            return Err(no_power());
-        }
-        Ok(())
     }
 
     fn snapshot(&self) -> Disk {
@@ -195,6 +210,17 @@ impl State {
         }
         after
     }
+}
+
+/// Counts an operation. Without power, it fails. Nothing else can cut the power while the
+/// result is held.
+fn check_power(computer: &Mutex<Computer>) -> io::Result<MutexGuard<'_, Computer>> {
+    let mut computer = computer.lock().unwrap();
+    computer.spend();
+    if computer.is_off {
+        return Err(no_power());
+    }
+    Ok(computer)
 }
 
 fn no_power() -> io::Error {
@@ -358,6 +384,28 @@ impl Disk {
         self.0.1.notify_all();
     }
 
+    /// Makes the next write stop halfway until [`Disk::release_write`].
+    pub fn hold_write(&self) {
+        self.0.2.0.lock().unwrap().next_write = true;
+    }
+
+    pub fn wait_for_held_write(&self) {
+        let mut paused = self.0.2.0.lock().unwrap();
+        while !paused.is_held {
+            paused = self.0.2.1.wait(paused).unwrap();
+        }
+    }
+
+    pub fn release_write(&self) {
+        self.0.2.0.lock().unwrap().is_held = false;
+        self.0.2.1.notify_all();
+    }
+
+    /// Whether a crash that starts now has to wait for something else to end first.
+    pub fn is_busy(&self) -> bool {
+        self.0.0.try_lock().is_err()
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.state().files.keys().cloned().collect()
     }
@@ -424,19 +472,19 @@ impl Dir for Disk {
     type File = SimFile;
 
     fn list(&self) -> io::Result<Vec<String>> {
-        self.state().check_power()?;
+        drop(check_power(&self.state().computer)?);
         Ok(self.names())
     }
 
     fn create(&self, name: &str) -> io::Result<SimFile> {
-        let mut state = self.state();
-        state.check_power()?;
+        let state = &mut *self.state();
+        let mut computer = check_power(&state.computer)?;
         if state.files.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let contents = Shared::default();
         state.files.insert(name.into(), Arc::clone(&contents));
-        state.computer().note(0, name, 0, &[]);
+        computer.note(0, name, 0, &[]);
         Ok(SimFile {
             disk: self.clone(),
             name: name.into(),
@@ -446,7 +494,7 @@ impl Dir for Disk {
 
     fn open(&self, name: &str) -> io::Result<SimFile> {
         let state = self.state();
-        state.check_power()?;
+        drop(check_power(&state.computer)?);
         let contents = state.files.get(name).ok_or(io::ErrorKind::NotFound)?;
         Ok(SimFile {
             disk: self.clone(),
@@ -456,31 +504,28 @@ impl Dir for Disk {
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
-        let mut state = self.state();
-        state.check_power()?;
-        state.computer().note(1, name, 0, &[]);
+        let state = &mut *self.state();
+        let mut computer = check_power(&state.computer)?;
+        computer.note(1, name, 0, &[]);
         let removed = state.files.remove(name);
         removed.map(drop).ok_or(io::ErrorKind::NotFound.into())
     }
 
     fn sync(&self) -> io::Result<()> {
-        let mut state = self.state();
-        state.check_power()?;
-        {
-            let mut computer = state.computer();
-            if count_down(&mut computer.syncs_before_cut) {
-                computer.is_off = true;
-                return Err(no_power());
-            }
-            computer.note(2, "", 0, &[]);
+        let state = &mut *self.state();
+        let mut computer = check_power(&state.computer)?;
+        if count_down(&mut computer.syncs_before_cut) {
+            computer.is_off = true;
+            return Err(no_power());
         }
+        computer.note(2, "", 0, &[]);
         state.durable_files = state.files.clone();
         Ok(())
     }
 
     fn free_space(&self) -> io::Result<u64> {
         let mut state = self.state();
-        state.check_power()?;
+        drop(check_power(&state.computer)?);
         state.questions += 1;
         if let Some((rng, least, most)) = &mut state.changing_space {
             let free = *least + rng.below((*most - *least + 1) as usize) as u64;
@@ -494,7 +539,7 @@ impl LogFile for SimFile {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         {
             let mut state = self.disk.state();
-            state.check_power()?;
+            drop(check_power(&state.computer)?);
             if count_down(&mut state.reads_before_failure) {
                 state.failures += 1;
                 return Err(injected());
@@ -508,33 +553,29 @@ impl LogFile for SimFile {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        let fails = {
-            let mut state = self.disk.state();
-            state.check_power()?;
-            state.writes += 1;
-            let size = self.contents.lock().unwrap().current.len() as u64;
-            let growth = (offset + buf.len() as u64).saturating_sub(size);
-            if state.capacity.is_some() && growth > state.free_space() {
-                state.failures += 1;
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            if state.panic_on_write {
-                drop(state);
-                panic!("injected panic");
-            }
-            let fails = count_down(&mut state.writes_before_failure);
-            state.failures += usize::from(fails);
-            fails
-        };
+        let mut state = self.disk.state();
+        let computer = Arc::clone(&state.computer);
+        let mut computer = check_power(&computer)?;
+        state.writes += 1;
+        let size = self.contents.lock().unwrap().current.len() as u64;
+        let growth = (offset + buf.len() as u64).saturating_sub(size);
+        if state.capacity.is_some() && growth > state.free_space() {
+            state.failures += 1;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if state.panic_on_write {
+            drop((computer, state));
+            panic!("injected panic");
+        }
+        let fails = count_down(&mut state.writes_before_failure);
+        state.failures += usize::from(fails);
+        // So that a crash can start now, and find the write before its sync.
+        drop(state);
         let written = if fails { &buf[..buf.len() / 2] } else { buf };
-        let cut = {
-            let state = self.disk.state();
-            let mut computer = state.computer();
-            computer.note(3, &self.name, offset, written);
-            // All of it is on its way, and any part of it can arrive.
-            computer.is_off = count_down(&mut computer.writes_before_cut);
-            computer.is_off
-        };
+        computer.note(3, &self.name, offset, written);
+        // All of it is on its way, and any part of it can arrive.
+        let cut = count_down(&mut computer.writes_before_cut);
+        computer.is_off = cut;
         let start = offset as usize;
         let end = start + written.len();
         let mut contents = self.contents.lock().unwrap();
@@ -545,6 +586,7 @@ impl LogFile for SimFile {
         if start < end {
             contents.dirty.extend(start / SECTOR..=(end - 1) / SECTOR);
         }
+        self.disk.0.2.stop_here();
         match (cut, fails) {
             (true, _) => Err(no_power()),
             (_, true) => Err(injected()),
@@ -557,11 +599,9 @@ impl LogFile for SimFile {
     }
 
     fn set_size(&self, size: u64) -> io::Result<()> {
-        {
-            let state = self.disk.state();
-            state.check_power()?;
-            state.computer().note(4, &self.name, size, &[]);
-        }
+        let state = self.disk.state();
+        let mut computer = check_power(&state.computer)?;
+        computer.note(4, &self.name, size, &[]);
         self.contents
             .lock()
             .unwrap()
@@ -578,15 +618,13 @@ impl LogFile for SimFile {
             state = self.disk.0.1.wait(state).unwrap();
         }
         state.held -= 1;
-        state.check_power()?;
-        {
-            let mut computer = state.computer();
-            if count_down(&mut computer.syncs_before_cut) {
-                computer.is_off = true;
-                return Err(no_power());
-            }
-            computer.note(5, &self.name, 0, &[]);
+        let state = &mut *state;
+        let mut computer = check_power(&state.computer)?;
+        if count_down(&mut computer.syncs_before_cut) {
+            computer.is_off = true;
+            return Err(no_power());
         }
+        computer.note(5, &self.name, 0, &[]);
         let mut contents = self.contents.lock().unwrap();
         let dirty = std::mem::take(&mut contents.dirty);
         if count_down(&mut state.syncs_before_failure) {
