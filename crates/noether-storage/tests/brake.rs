@@ -95,8 +95,12 @@ fn braked_with(cache_pages: usize) -> Braked {
         } else if before > MAX_LOG / 100 * 80 {
             held.push((key, told));
         }
+        if before >= MAX_LOG / 2 {
+            // This write asked for the checkpoint. If it started later, on a busy computer,
+            // it would write the pages of the next ones too, and leave the cache clean.
+            data.wait_for_held_sync();
+        }
     }
-    data.wait_for_held_sync();
     assert!(held.len() > 3);
     thread::sleep(Duration::from_millis(50));
     assert!(held.iter().all(|(_, told)| is_silent(told)));
@@ -294,7 +298,11 @@ fn a_failure_outside_the_checkpoint_releases_the_writes() {
         .iter()
         .all(|(_, told)| matches!(told.recv_timeout(PATIENCE), Ok(Ok(()))));
     data.release_syncs();
-    assert!(failed, "the disk did not fail");
+    assert!(
+        failed,
+        "no write failed, disk failures: {}",
+        data.failures()
+    );
     assert!(released, "a write was still held back");
 }
 
