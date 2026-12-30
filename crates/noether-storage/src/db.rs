@@ -2280,6 +2280,60 @@ mod tests {
         assert!(roots.iter().any(|root| before.contains(root)));
     }
 
+    /// `held`: the thread that frees removed trees waits until the quota was read.
+    fn read_after_an_old_removal(held: bool) -> Result<Option<Vec<u8>>> {
+        let (data, log) = <(Disk, Disk)>::default();
+        let db = Db::open_in(data.clone(), log.clone(), Options::default()).unwrap();
+        let a = db.create_namespace(b"a").unwrap();
+        a.set_quota(Some(50)).unwrap();
+        let root = a.live.root;
+        // More than one burst of the purge, which waits for the log only after each.
+        let b = db.create_namespace(b"b").unwrap();
+        for i in 0..300u16 {
+            b.put(&i.to_be_bytes(), &[1; 9000]).unwrap();
+        }
+        let catalog = db.core.tree(CATALOG);
+        let purging = lock(&db.core.purging);
+        assert!(db.remove_namespace(b"b").unwrap());
+
+        // The removal of `a` takes one write. The next one fails.
+        log.fail_write_after(1);
+        let lsn = catalog.delete_and_free(b"a", Some(root)).unwrap();
+        db.core.finish(Ok(((), lsn))).unwrap();
+        assert!(db.core.pager.check_health().is_ok());
+        let mut purging = Some(purging);
+        if !held {
+            purging = None;
+            let start = std::time::Instant::now();
+            while db.core.pager.check_health().is_ok() {
+                assert!(start.elapsed().as_secs() < 20, "nobody else wrote");
+                thread::yield_now();
+            }
+        }
+        let read = catalog.get(&quota_key(root)).map(|(value, _)| value);
+        // What `finish` said is true: the removal is there after a crash.
+        let copy = data.crash_both(&log, &mut Rng(1));
+        drop(purging);
+        drop(db);
+        let db = Db::open_in(copy.0, copy.1, Options::default()).unwrap();
+        assert!(db.namespace(b"a").unwrap().is_none());
+        let (quota, _) = db.core.tree(CATALOG).get(&quota_key(root)).unwrap();
+        assert!(quota.is_some());
+        read
+    }
+
+    #[test]
+    fn a_failure_of_the_background_can_come_after_a_durable_removal() {
+        for _ in 0..3 {
+            assert!(matches!(read_after_an_old_removal(true), Ok(Some(_))));
+            let read = read_after_an_old_removal(false);
+            assert!(
+                matches!(read, Err(Error::Failed(std::io::ErrorKind::Other))),
+                "{read:?}"
+            );
+        }
+    }
+
     /// Namespaces that this version and an older one create, fill and remove in turns,
     /// with crashes. The older one ignores the quotas: it counts nothing, and leaves them
     /// behind for whoever gets the root.
@@ -2299,12 +2353,13 @@ mod tests {
                 let context = format!("seed {seed}, step {step}");
                 let db = Db::open_in(data.clone(), log.clone(), options.clone()).unwrap();
                 let catalog = db.core.tree(CATALOG);
-                let quota_of = |root| catalog.get(&quota_key(root)).unwrap().0;
                 if rng.below(3) == 0 {
                     log.fail_write_after(rng.below(6));
                 }
                 let id = rng.below(4) as u8;
                 let mut next = model.clone();
+                // Root that an old removal gave back, and whether it left a quota.
+                let mut left = None;
                 let result = (|| {
                     let Some(limit) = model.get(&id) else {
                         next.insert(id, None);
@@ -2331,7 +2386,14 @@ mod tests {
                             let root = space.live.root;
                             let lsn = catalog.delete_and_free(&[id], Some(root))?;
                             db.core.finish(Ok(((), lsn)))?;
-                            assert_eq!(quota_of(root).is_some(), limit.is_some());
+                            left = Some((root, limit.is_some()));
+                            match catalog.get(&quota_key(root)) {
+                                Ok((quota, _)) => assert_eq!(quota.is_some(), limit.is_some()),
+                                // Meanwhile the thread that frees removed trees can write
+                                // too, and meet the failure.
+                                Err(Error::Failed(_)) => assert!(log.failures() > 0, "{context}"),
+                                Err(e) => panic!("{context}: {e}"),
+                            }
                             Ok(())
                         }
                         _ => match space.put(b"l", &[2; 9000]) {
@@ -2374,6 +2436,9 @@ mod tests {
                 }
                 let matches = found == next || (result.is_err() && found == model);
                 assert!(matches, "{context}: {found:?}, not {next:?}");
+                if let Some((root, has_quota)) = left {
+                    assert_eq!(quotas.contains(&root), has_quota, "{context}");
+                }
                 inherited += u32::from(quotas.difference(&roots).next().is_some());
                 model = found;
             }
