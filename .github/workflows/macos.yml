@@ -4,7 +4,7 @@ name: macOS
 # must not stop a merge.
 on:
   push:
-    branches: [main]
+    branches: [main, ci/macos]
   schedule:
     - cron: '41 7 * * *'
   workflow_dispatch:
