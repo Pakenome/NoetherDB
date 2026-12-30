@@ -10,10 +10,5 @@ publish.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
-# Repeats the workspace rules so that `unsafe` can be forbidden in the whole package.
-[lints.rust]
-missing_docs = "warn"
-unsafe_code = "forbid"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

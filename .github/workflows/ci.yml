@@ -83,7 +83,8 @@ jobs:
           tool: cargo-audit,cargo-deny
       - run: cargo audit
       - run: cargo audit --file fuzz/Cargo.lock
-      - run: cargo deny check
+      # An optional dependency also has to follow the rules.
+      - run: cargo deny --all-features check
       - id: end
         run: echo "ubuntu-latest=passed" >> "$GITHUB_OUTPUT"
 
