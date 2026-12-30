@@ -36,6 +36,22 @@ jobs:
       - run: cargo test -p noether-wal --test inline --features simulation --locked
       - run: cargo test --release -p noether-storage --test simulation --features simulation --locked
 
+  # Some timing differs with optimizations, and the released program has them.
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: rustup default stable
+      - run: cargo test --release -p noether-storage -p noether-wal --locked
+
   supply-chain:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -70,7 +86,7 @@ jobs:
   # The only check required by the main branch protection.
   ci:
     if: always()
-    needs: [test, supply-chain, fuzz]
+    needs: [test, release, supply-chain, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
