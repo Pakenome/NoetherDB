@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::{fmt, io};
 
-use noether_wal::{Dir, LogFile, Lsn, StdDir, Wal};
+use noether_wal::{Dir, LogFile, Lsn, StdDir, Wal, is_segment};
 
 use crate::alloc::{self, Allocator};
 use crate::brake::{self, Brake, Hold};
@@ -372,6 +372,8 @@ impl<D: Dir> Db<D> {
             .min(options.reserve / 16)
             .min(log_options.segment_size);
 
+        // Before a new database creates its files.
+        noether_wal::check_names(&log).map_err(from_log)?;
         let (file, control_file, mut state, wal) = match find(&data)? {
             Some((control_file, state)) => {
                 if !has_segments(&log)? {
@@ -1320,7 +1322,8 @@ fn check_name(name: &[u8]) -> Result<()> {
 }
 
 fn has_segments<D: Dir>(log: &D) -> Result<bool> {
-    Ok(log.list()?.iter().any(|name| name.ends_with(".wal")))
+    let names = log.list()?;
+    Ok(names.iter().any(|name| is_segment(name).is_ok_and(|is| is)))
 }
 
 /// Control file of an existing database, or `None` if it was never created.
@@ -1353,7 +1356,7 @@ fn create<D: Dir>(
     let file = open(DATA)?;
     let mut has_data = file.size()? > initial_size;
     for name in log.list()? {
-        has_data |= name.ends_with(".wal") && log.open(&name)?.size()? > 0;
+        has_data |= is_segment(&name).map_err(from_log)? && log.open(&name)?.size()? > 0;
     }
     if has_data {
         return Err(lost("the control file is missing or damaged"));

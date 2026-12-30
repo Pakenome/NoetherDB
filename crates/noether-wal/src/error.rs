@@ -24,6 +24,9 @@ pub enum Error {
     },
     /// The log belongs to another database. Nothing was changed on disk.
     WrongDatabase,
+    /// A file of the directory ends with `.wal`, but the log never gives it this name. It
+    /// can be a segment that was renamed. No segment was changed.
+    UnexpectedName(String),
     /// The log has a batch in a format this version does not know. Nothing was changed
     /// on disk.
     UnsupportedVersion,
@@ -54,6 +57,12 @@ impl fmt::Display for Error {
                 "log corrupted at segment {segment}, offset {offset}: {reason}"
             ),
             Error::WrongDatabase => f.write_str("the log belongs to another database"),
+            // The name can have any character, so it is escaped.
+            Error::UnexpectedName(name) => write!(
+                f,
+                "the log does not give names like {name:?}, and this file can have confirmed \
+                 data; was it renamed or copied?"
+            ),
             Error::UnsupportedVersion => f.write_str("unsupported log format version"),
             Error::InvalidRecordSize(n) => write!(f, "invalid record size: {n} bytes"),
             Error::UnknownLsn(lsn) => write!(f, "position {} does not exist", lsn.0),

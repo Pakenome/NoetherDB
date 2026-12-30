@@ -7,7 +7,8 @@ pub trait Dir: Send + Sync + 'static {
     /// File type returned by this directory.
     type File: LogFile;
 
-    /// Names of the files in the directory.
+    /// Names of the files in the directory. What is not Unicode in a name is replaced, so
+    /// that the name still shows up.
     fn list(&self) -> io::Result<Vec<String>>;
     /// Creates a file, failing if it already exists.
     fn create(&self, name: &str) -> io::Result<Self::File>;
@@ -87,10 +88,7 @@ impl Dir for StdDir {
     fn list(&self) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.path)? {
-            // Segment names are ASCII, so any other name is not ours.
-            if let Ok(name) = entry?.file_name().into_string() {
-                names.push(name);
-            }
+            names.push(entry?.file_name().to_string_lossy().into_owned());
         }
         Ok(names)
     }

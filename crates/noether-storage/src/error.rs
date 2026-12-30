@@ -130,6 +130,7 @@ pub(crate) fn from_log(e: noether_wal::Error) -> Error {
         Log::Io(e) => return Error::Io(e),
         Log::UnsupportedVersion => return Error::UnsupportedVersion,
         Log::Corrupt { reason, .. } => reason,
+        Log::UnexpectedName(_) => "a file of the log has an unexpected name",
         Log::WrongDatabase => "the log belongs to another database",
         e => return Error::Internal(Cause(Box::new(e))),
     };
@@ -176,6 +177,9 @@ mod tests {
         }
         let other = from_log(Log::WrongDatabase);
         assert!(matches!(other, Error::Corrupt { page: None, .. }));
+        let renamed = from_log(Log::UnexpectedName("1 (1).wal".into()));
+        assert!(matches!(renamed, Error::Corrupt { page: None, .. }));
+        assert!(renamed.to_string().contains(r#""1 (1).wal""#));
         let internal = from_log(Log::InvalidRecordSize(0));
         assert!(matches!(internal, Error::Internal(_)));
         let cause = internal.source().unwrap().to_string();
