@@ -146,6 +146,7 @@ struct Running {
     workers: Option<Workers<Memory>>,
     logins: Arc<Logins>,
     stopping: watch::Sender<bool>,
+    memory: Arc<Semaphore>,
     address: SocketAddr,
     connections: Arc<tokio::sync::Mutex<JoinSet<()>>>,
     runtime: Runtime,
@@ -185,9 +186,10 @@ fn start_with(
     let workers = Workers::start(db, THREADS, settings.queue).unwrap();
     let (stopping, stopped) = watch::channel(false);
     let logins = Arc::new(Logins::new(users, &settings));
+    let memory = Arc::new(Semaphore::new(settings.memory));
     let shared = Arc::new(Shared {
         jobs: workers.queue(),
-        memory: Arc::new(Semaphore::new(settings.memory)),
+        memory: Arc::clone(&memory),
         settings,
         logins: Some(Arc::clone(&logins)),
         stopped,
@@ -218,6 +220,7 @@ fn start_with(
         workers: Some(workers),
         logins,
         stopping,
+        memory,
         address,
         connections,
         runtime,
@@ -813,4 +816,76 @@ fn the_largest_answer_with_a_value_has_the_expected_size() {
     let value = vec![0; MAX_VALUE];
     Response::Value(&value).encode(1, &mut frame).unwrap();
     assert_eq!(frame.len(), MAX_VALUE_ANSWER);
+}
+
+/// A client asks for large values and reads nothing, until its answers take all the
+/// memory. However its connection ends, everything comes back.
+///
+/// It looks only at the memory: a connection left open after its answers were given up
+/// would not be noticed here.
+#[test]
+fn a_connection_that_ends_with_answers_ready_gives_back_their_memory() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        ClientLeaves,
+        UserIsGone,
+        Deadline,
+        Stop,
+    }
+    for end in [End::ClientLeaves, End::UserIsGone, End::Deadline, End::Stop] {
+        let total = 3 * MAX_VALUE_ANSWER + 4000;
+        let mut server = start(Settings {
+            memory: total,
+            // Otherwise it would end the connection in place of what is tested. Even the
+            // short one leaves a slow machine time to take the memory first.
+            answer_deadline: match end {
+                End::Deadline => Duration::from_secs(5),
+                _ => 10 * PATIENCE,
+            },
+            ..Settings::default()
+        });
+        {
+            let app = server.db.as_ref().unwrap().namespace(b"app");
+            app.unwrap()
+                .unwrap()
+                .put(b"large", &vec![7; MAX_VALUE])
+                .unwrap();
+        }
+        let mut client = server.connect();
+        let begin = Instant::now();
+        let mut id = 1;
+        // What the system holds for the connection is not known, so it goes on until the
+        // memory stays taken with nothing being sent.
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            assert!(
+                begin.elapsed() < PATIENCE,
+                "{end:?}: the answers never stopped"
+            );
+            if server.memory.available_permits() >= MAX_VALUE_ANSWER {
+                id += 1;
+                client.send_get(id, b"app", b"large");
+                since = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut stopping = None;
+        match end {
+            End::ClientLeaves => drop(client),
+            End::UserIsGone => server.logins.users.forget("ana"),
+            End::Deadline => {}
+            // As when the time to stop is over.
+            End::Stop => stopping = Some(server.stop(false)),
+        }
+        let begin = Instant::now();
+        while server.memory.available_permits() < total {
+            assert!(
+                begin.elapsed() < PATIENCE,
+                "{end:?}: the memory never came back"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let stopping = stopping.unwrap_or_else(|| server.stop(true));
+        stopping.join().unwrap().close().unwrap();
+    }
 }
