@@ -14,6 +14,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# The result of a job may not show that one of its computers never started. So the last step
+# on each computer writes that it got there, and `ci` requires all of them.
 jobs:
   test:
     strategy:
@@ -22,6 +24,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    outputs:
+      total: ${{ strategy.job-total }}
+      ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
+      windows-latest: ${{ steps.end.outputs.windows-latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +41,9 @@ jobs:
       - run: cargo clippy -p noether-storage -p noether-wal --all-targets --features noether-storage/simulation --locked -- -D warnings
       - run: cargo test -p noether-wal --test inline --features simulation --locked
       - run: cargo test --release -p noether-storage --test simulation --features simulation --locked
+      - id: end
+        run: echo "${{ matrix.os }}=passed" >> "$GITHUB_OUTPUT"
+        shell: bash
 
   # Some timing differs with optimizations, and the released program has them.
   release:
@@ -44,6 +53,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    outputs:
+      total: ${{ strategy.job-total }}
+      ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
+      windows-latest: ${{ steps.end.outputs.windows-latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,10 +64,16 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - run: rustup default stable
       - run: cargo test --release -p noether-storage -p noether-wal --locked
+      - id: end
+        run: echo "${{ matrix.os }}=passed" >> "$GITHUB_OUTPUT"
+        shell: bash
 
   supply-chain:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      total: 1
+      ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,10 +84,15 @@ jobs:
       - run: cargo audit
       - run: cargo audit --file fuzz/Cargo.lock
       - run: cargo deny check
+      - id: end
+        run: echo "ubuntu-latest=passed" >> "$GITHUB_OUTPUT"
 
   fuzz:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      total: 1
+      ubuntu-latest: ${{ steps.end.outputs.ubuntu-latest }}
     env:
       # Fuzzing needs nightly. The date is fixed so that it does not break by itself.
       RUSTUP_TOOLCHAIN: nightly-2026-12-20
@@ -82,6 +106,8 @@ jobs:
       - run: mkdir -p fuzz/corpus/protocol
       # As long as the largest frame, without its length field.
       - run: cargo fuzz run protocol fuzz/corpus/protocol fuzz/seeds/protocol -- -max_total_time=60 -max_len=131068
+      - id: end
+        run: echo "ubuntu-latest=passed" >> "$GITHUB_OUTPUT"
 
   # The only check required by the main branch protection.
   ci:
@@ -90,6 +116,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every job to succeed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+      - name: Require every job to succeed on every computer
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json, os, sys
+          # A new system in a matrix goes here and in the outputs of its job.
+          expected = {
+              "test": ["ubuntu-latest", "windows-latest"],
+              "release": ["ubuntu-latest", "windows-latest"],
+              "supply-chain": ["ubuntu-latest"],
+              "fuzz": ["ubuntu-latest"],
+          }
+          print(os.environ["NEEDS"], flush=True)
+          needs = json.loads(os.environ["NEEDS"])
+          wrong = [f"{job}: not expected" for job in needs if job not in expected]
+          for job, systems in expected.items():
+              result = needs.get(job, {}).get("result")
+              outputs = needs.get(job, {}).get("outputs", {})
+              if result != "success":
+                  wrong.append(f"{job}: result {result!r}")
+              for system in systems:
+                  if outputs.get(system) != "passed":
+                      wrong.append(f"{job}: no proof from {system}")
+              if outputs.get("total") != str(len(systems)):
+                  wrong.append(f"{job}: total {outputs.get('total')}, expected {len(systems)}")
+          if wrong:
+              sys.exit("\n".join(wrong))
