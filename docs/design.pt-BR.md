@@ -378,7 +378,7 @@ Os dois papéis de administração ainda não existem, como [listado acima](#par
 
 ### D15. `unsafe` restrito
 
-- O workspace proíbe `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Toda crate herda isso, e um teste falha se uma não herdar. Se uma medição um dia justificar, só `noether-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
+- O workspace proíbe `unsafe` no `Cargo.toml`, o que cobre bibliotecas, executáveis e testes. Toda crate em `crates/` herda isso. Um teste falha se uma delas não herdar, ou se o workspace deixar de proibir. Se uma medição um dia justificar, só `noether-storage` poderá usá-lo, e cada bloco precisa de um comentário `SAFETY` com a justificativa e a invariante. O clippy cobra o comentário.
 
 ### D16. Partes substituíveis para teste
 
