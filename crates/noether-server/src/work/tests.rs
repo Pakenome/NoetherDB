@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Condvar;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use noether_storage::{LogFile, Options};
 use tokio::net::TcpListener;
@@ -44,11 +45,22 @@ struct Gate {
     /// Whether syncs wait, and whether they fail.
     state: Mutex<(bool, bool)>,
     changed: Condvar,
+    /// The only file whose syncs fail, or all of them.
+    only: Mutex<Option<&'static str>>,
+    /// Syncs that did return an error.
+    failures: AtomicUsize,
 }
+
+/// Where some bytes were, and the bytes.
+type Replaced = (usize, Vec<u8>);
 
 #[derive(Clone)]
 struct MemoryFile {
+    name: String,
     bytes: Arc<Mutex<Vec<u8>>>,
+    /// What each write since the last sync replaced, and where. A sync that fails puts
+    /// it back, as a real disk can lose those writes.
+    replaced: Arc<Mutex<Vec<Replaced>>>,
     gate: Arc<Gate>,
 }
 
@@ -72,7 +84,9 @@ impl Dir for Memory {
             return Err(ErrorKind::AlreadyExists.into());
         }
         let file = MemoryFile {
+            name: name.into(),
             bytes: Arc::default(),
+            replaced: Arc::default(),
             gate: Arc::clone(&self.0.gate),
         };
         files.insert(name.into(), file.clone());
@@ -112,7 +126,9 @@ impl LogFile for MemoryFile {
         let start = offset as usize;
         let len = bytes.len().max(start + buf.len());
         bytes.resize(len, 0);
-        bytes[start..start + buf.len()].copy_from_slice(buf);
+        let place = &mut bytes[start..start + buf.len()];
+        lock(&self.replaced).push((start, place.to_vec()));
+        place.copy_from_slice(buf);
         Ok(())
     }
 
@@ -131,10 +147,20 @@ impl LogFile for MemoryFile {
             let changed = self.gate.changed.wait(state);
             state = changed.unwrap_or_else(PoisonError::into_inner);
         }
-        match state.1 {
-            true => Err(io::Error::other("injected failure")),
-            false => Ok(()),
+        let mut bytes = lock(&self.bytes);
+        let replaced = std::mem::take(&mut *lock(&self.replaced));
+        let is_spared = lock(&self.gate.only).is_some_and(|only| only != self.name);
+        if !state.1 || is_spared {
+            return Ok(());
         }
+        for (start, old) in replaced.into_iter().rev() {
+            // The file can be shorter since then.
+            for (byte, old) in bytes.iter_mut().skip(start).zip(old) {
+                *byte = old;
+            }
+        }
+        self.gate.failures.fetch_add(1, Ordering::Relaxed);
+        Err(io::Error::other("injected failure"))
     }
 }
 
@@ -559,66 +585,130 @@ fn writes_held_back_near_the_log_limit_leave_the_threads_free() {
     check_writes(&server);
 }
 
-/// Many clients, a disk that starts to fail at any moment, and a stop. Each request
-/// has one answer, and each success is in the database afterwards.
-#[test]
-fn every_request_has_one_answer_whenever_the_disk_fails() {
-    const CLIENTS: u64 = 4;
-    const REQUESTS: u64 = 120;
-    let mut failed_in_total = 0;
-    for round in 0..12u64 {
-        let mut server = start(Settings::default());
-        let mut threads = Vec::new();
-        for c in 0..CLIENTS {
-            let mut client = server.connect();
-            threads.push(thread::spawn(move || {
-                let mut confirmed = Vec::new();
-                let ids = c * 1000 + 1..=c * 1000 + REQUESTS;
-                let mut failed = 0;
-                for first in ids.step_by(10) {
-                    client.send_puts(first..=first + 9);
-                    let mut missing: Vec<_> = (first..=first + 9).collect();
-                    while !missing.is_empty() {
-                        let frame = client.receive();
-                        let (id, response) = Response::decode(&frame).unwrap();
-                        let position = missing.iter().position(|other| *other == id);
-                        missing.swap_remove(position.expect("answered twice"));
-                        match response {
-                            Response::Done => confirmed.push(id),
-                            other => {
-                                assert_eq!(other, INTERNAL);
-                                failed += 1;
-                            }
+const CLIENTS: u64 = 4;
+/// Of each client, which sends the next ones only after all answers to the last ones.
+const REQUESTS: u64 = 120;
+const AT_ONCE: u64 = 10;
+
+/// Many clients that write until all their requests have an answer. The disk of the log
+/// starts to fail once they received `fails_after` answers in total. Returns the clients,
+/// the writes that were confirmed, and how many failed.
+fn write_until_answered(
+    server: &Running,
+    fails_after: Option<u64>,
+) -> (Vec<Client>, Vec<u64>, usize) {
+    let received = Arc::new(Mutex::new(0));
+    let mut threads = Vec::new();
+    for c in 0..CLIENTS {
+        let mut client = server.connect();
+        let (received, gate) = (Arc::clone(&received), Arc::clone(&server.log.0.gate));
+        threads.push(thread::spawn(move || {
+            let (mut confirmed, mut failed) = (Vec::new(), 0);
+            let ids = c * 1000 + 1..=c * 1000 + REQUESTS;
+            for first in ids.step_by(AT_ONCE as usize) {
+                let last = first + AT_ONCE - 1;
+                client.send_puts(first..=last);
+                let mut missing: Vec<_> = (first..=last).collect();
+                while !missing.is_empty() {
+                    let frame = client.receive();
+                    let (id, response) = Response::decode(&frame).unwrap();
+                    let position = missing.iter().position(|other| *other == id);
+                    missing.swap_remove(position.expect("answered twice"));
+                    match response {
+                        Response::Done => confirmed.push(id),
+                        other => {
+                            assert_eq!(other, INTERNAL);
+                            failed += 1;
                         }
                     }
+                    // Nobody counts another answer, and so sends more, before it fails.
+                    let mut received = lock(&received);
+                    *received += 1;
+                    if Some(*received) == fails_after {
+                        gate.set(false, true);
+                    }
                 }
-                (confirmed, failed)
-            }));
-        }
-        thread::sleep(Duration::from_millis(round * 2));
-        server.log.0.gate.set(false, round % 3 != 0);
-        let (mut confirmed, mut failed) = (Vec::new(), 0);
-        for thread in threads {
-            let (ids, errors) = thread.join().unwrap();
-            confirmed.extend(ids);
-            failed += errors;
-        }
-        assert_eq!(confirmed.len() + failed, (CLIENTS * REQUESTS) as usize);
-        failed_in_total += failed;
-        let closed = server.stop(true).join().unwrap().close();
-        // The failure can also come only while closing.
-        assert!(
-            closed.is_err() || failed == 0,
-            "round {round}: hidden failure"
-        );
-        server.release(false);
-        let db = open(&server.data, &server.log);
-        let app = db.namespace(b"app").unwrap().unwrap();
-        for id in confirmed {
-            assert!(app.get(&id.to_be_bytes()).unwrap().is_some(), "lost {id}");
-        }
+            }
+            (client, confirmed, failed)
+        }));
     }
-    assert!(failed_in_total > 0);
+    let (mut clients, mut confirmed, mut failed) = (Vec::new(), Vec::new(), 0);
+    for thread in threads {
+        let (client, ids, errors) = thread.join().unwrap();
+        clients.push(client);
+        confirmed.extend(ids);
+        failed += errors;
+    }
+    assert_eq!(confirmed.len() + failed, (CLIENTS * REQUESTS) as usize);
+    (clients, confirmed, failed)
+}
+
+/// Stops the server, which has no more answers to give, and closes the database.
+fn stop_without_answers(server: &mut Running, clients: Vec<Client>) -> Result<(), Error> {
+    let stopping = server.stop(true);
+    for mut client in clients {
+        client.expect_end();
+    }
+    stopping.join().unwrap().close()
+}
+
+fn check_confirmed(server: &Running, confirmed: Vec<u64>) {
+    let db = open(&server.data, &server.log);
+    let app = db.namespace(b"app").unwrap().unwrap();
+    for id in confirmed {
+        let value = app.get(&id.to_be_bytes()).unwrap();
+        assert_eq!(value.as_deref(), Some(&b"new"[..]), "lost {id}");
+    }
+}
+
+/// Many clients, a disk that starts to fail between any two answers, and a stop. Each
+/// request has one answer, and each success is in the database afterwards.
+#[test]
+fn every_request_has_one_answer_whenever_the_disk_fails() {
+    const ROUNDS: u64 = 12;
+    // Even if every client sent all it can, some requests are only sent after this.
+    const LAST: u64 = CLIENTS * (REQUESTS - AT_ONCE) - 1;
+    for round in 0..ROUNDS {
+        let fails_after = (round % 3 != 0).then_some(1 + (LAST - 1) * round / (ROUNDS - 1));
+        let mut server = start(Settings::default());
+        let (clients, confirmed, failed) = write_until_answered(&server, fails_after);
+        let closed = stop_without_answers(&mut server, clients);
+        let failures = server.log.0.gate.failures.load(Ordering::Relaxed);
+        if fails_after.is_some() {
+            assert!(failures > 0, "round {round}: the disk did not fail");
+            assert!(closed.is_err(), "round {round}: the database hid a failure");
+            assert!(failed > 0, "round {round}: no request failed");
+        } else {
+            assert_eq!((failures, failed), (0, 0), "round {round}");
+            closed.unwrap();
+        }
+        server.release(false);
+        check_confirmed(&server, confirmed);
+    }
+}
+
+/// With all requests answered, only whoever closes the database can hear of a failure.
+#[test]
+fn a_disk_that_fails_only_while_closing_is_not_hidden() {
+    // One at a time, because the failure of one could hide that the other was ignored.
+    // The log has nothing left to write.
+    for file in ["data", "control"] {
+        let mut server = start(Settings::default());
+        let (clients, confirmed, failed) = write_until_answered(&server, None);
+        assert_eq!(failed, 0);
+        let gate = Arc::clone(&server.data.0.gate);
+        *lock(&gate.only) = Some(file);
+        gate.set(false, true);
+        let closed = stop_without_answers(&mut server, clients);
+        let failures = gate.failures.load(Ordering::Relaxed);
+        assert!(failures > 0, "the {file} file did not fail");
+        assert!(
+            closed.is_err(),
+            "the database hid a failure of the {file} file"
+        );
+        gate.set(false, false);
+        check_confirmed(&server, confirmed);
+    }
 }
 
 /// A client that leaves with writes on their way gives back all it held.
