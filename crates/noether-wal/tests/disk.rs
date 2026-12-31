@@ -2,6 +2,11 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::thread;
+
 use common::{Disk, Rng};
 use noether_wal::{Dir, LogFile};
 
@@ -82,6 +87,122 @@ fn the_power_goes_out_before_a_sync() {
     let first = |seed| disk.crash(&mut Rng(seed)).contents("a")[0];
     let seen: std::collections::BTreeSet<_> = (0..20).map(first).collect();
     assert_eq!(seen, [1, 2].into());
+}
+
+/// The crash starts in the middle of a write, and the sync comes right after it. In this
+/// order, the crash always finds the write on its way.
+#[test]
+fn a_crash_finds_a_write_on_its_way() {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..50 {
+        let disk = Disk::default();
+        let file = file(&disk);
+        disk.hold_write();
+        let (could_start, after) = thread::scope(|scope| {
+            scope.spawn(|| {
+                file.write_all_at(&[2; 1024], 0).unwrap();
+                file.sync().unwrap();
+            });
+            disk.wait_for_held_write();
+            let could_start = !disk.is_busy();
+            let crash = scope.spawn(|| disk.crash(&mut Rng(seed)));
+            while !disk.is_busy() {
+                thread::yield_now();
+            }
+            // The crash waits for the write, and the sync for the crash.
+            disk.release_write();
+            (could_start, crash.join().unwrap())
+        });
+        assert!(could_start, "the write does not let the crash start");
+        let bytes = after.contents("a");
+        seen.insert((bytes[0], bytes[512]));
+        assert_eq!(first_bytes(&disk), [2, 2]);
+    }
+    // Each sector arrived or not, whatever the other one did.
+    assert_eq!(seen, [(1, 1), (1, 2), (2, 1), (2, 2)].into());
+}
+
+fn first_bytes(disk: &Disk) -> [u8; 2] {
+    let bytes = disk.crash(&mut Rng(1)).contents("a");
+    [bytes[0], bytes[512]]
+}
+
+/// A sync cuts the power while other threads change files on both disks of the computer.
+/// It stays off, and nothing changes from then on.
+#[test]
+fn the_power_stays_off() {
+    type Change = fn(&Disk, u32) -> std::io::Result<()>;
+    let changes: [(&str, Change); 5] = [
+        ("write", |disk, n| {
+            disk.open("a")?.write_all_at(&n.to_le_bytes(), 0)
+        }),
+        ("set_size", |disk, n| {
+            disk.open("a")?.set_size(2000 + u64::from(n % 9))
+        }),
+        ("create", |disk, n| disk.create(&n.to_string()).map(drop)),
+        ("remove", |disk, n| {
+            disk.create(&n.to_string())?;
+            disk.remove(&n.to_string())
+        }),
+        ("sync", |disk, n| {
+            let file = disk.open("a")?;
+            file.write_all_at(&n.to_le_bytes(), 0)?;
+            file.sync()?;
+            Dir::sync(disk)
+        }),
+    ];
+    let (mut on_again, mut changed) = (BTreeMap::new(), BTreeMap::new());
+    for round in 0..500 {
+        for (what, change) in changes {
+            let (one, other) = <(Disk, Disk)>::default();
+            other.join(&one);
+            one.start_trace();
+            drop((file(&one), file(&other)));
+            let last = one.create("last").unwrap();
+            let (started, is_cut) = (Barrier::new(3), AtomicBool::new(false));
+            let at_cut = thread::scope(|scope| {
+                for disk in [&one, &other] {
+                    let (started, is_cut) = (&started, &is_cut);
+                    scope.spawn(move || {
+                        started.wait();
+                        let mut after = 0;
+                        for n in 0.. {
+                            let _ = change(disk, n);
+                            after += u32::from(is_cut.load(SeqCst));
+                            if after == 20 {
+                                return;
+                            }
+                        }
+                    });
+                }
+                started.wait();
+                // At another moment each time.
+                (0..round).for_each(|_| std::hint::spin_loop());
+                one.cut_power_at_sync(0);
+                last.sync().unwrap_err();
+                let at_cut = (one.trace(), all_contents(&one), all_contents(&other));
+                is_cut.store(true, SeqCst);
+                at_cut
+            });
+            *on_again.entry(what).or_insert(0) += u32::from(!one.is_off());
+            let at_end = (one.trace(), all_contents(&one), all_contents(&other));
+            *changed.entry(what).or_insert(0) += u32::from(at_cut != at_end);
+        }
+    }
+    let is_right = |counts: &BTreeMap<_, u32>| counts.values().all(|count| *count == 0);
+    assert!(
+        is_right(&on_again) && is_right(&changed),
+        "on again: {on_again:?}, changed: {changed:?}"
+    );
+}
+
+fn all_contents(disk: &Disk) -> Vec<(String, Vec<u8>)> {
+    // At one moment, since files come and go.
+    let disk = disk.snapshot();
+    let names = disk.names().into_iter();
+    names
+        .map(|name| (name.clone(), disk.contents(&name)))
+        .collect()
 }
 
 #[test]
